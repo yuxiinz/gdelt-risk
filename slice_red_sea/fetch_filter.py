@@ -17,6 +17,7 @@ so the script can be stopped and re-run: finished days are skipped.
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -45,6 +46,27 @@ _SESSION: requests.Session | None = None
 def load_config() -> dict:
     with open(CONFIG_PATH, encoding="utf-8") as handle:
         return yaml.safe_load(handle)
+
+
+def check_candidate_box(config: dict) -> None:
+    """The candidate box is a download pre-filter, so it must contain everything a location
+    can match: each circle (radius_km around lat / lon) and each region box. Otherwise the
+    slice silently misses events that the full archive (e.g. on the cluster) contains.
+    Gazetteer features and country centroids are not checked here; name_patterns cover them."""
+    box = config["candidate_filter"]
+    (lat0, lat1), (lon0, lon1) = box["lat"], box["lon"]
+    problems = []
+    for loc in config["locations"]:
+        dlat = loc["radius_km"] / 111.2
+        dlon = loc["radius_km"] / (111.2 * math.cos(math.radians(abs(loc["lat"]) + dlat)))
+        need = {"circle": ((loc["lat"] - dlat, loc["lat"] + dlat), (loc["lon"] - dlon, loc["lon"] + dlon)),
+                "region box": (tuple(loc["region_bbox"]["lat"]), tuple(loc["region_bbox"]["lon"]))}
+        for what, ((a0, a1), (o0, o1)) in need.items():
+            if a0 < lat0 or a1 > lat1 or o0 < lon0 or o1 > lon1:
+                problems.append(f"{loc['id']} {what} spans lat {a0:.2f}..{a1:.2f}, lon {o0:.2f}..{o1:.2f}")
+    if problems:
+        raise ValueError(f"candidate_filter box lat {lat0}..{lat1}, lon {lon0}..{lon1} is too small: "
+                         + "; ".join(problems))
 
 
 def init_worker(config: dict, candidate_ids: frozenset[int]) -> None:
@@ -130,6 +152,7 @@ def main() -> None:
     args = parser.parse_args()
 
     config = load_config()
+    check_candidate_box(config)
     start = date.fromisoformat(args.start or config["period"]["start"])
     end = date.fromisoformat(args.end or config["period"]["end"])
     candidate_ids = load_candidate_ids() if args.kind == "mentions" else frozenset()

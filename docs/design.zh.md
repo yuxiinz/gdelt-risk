@@ -81,6 +81,7 @@ v0 → v1 → v2 的演变和原因见 [findings_red_sea.md](findings_red_sea.zh
 | `test_live_matches_batch.py`（3 项） | 回放 36 天、3,456 个批次，经过 Kafka、Streaming、Redis、MongoDB，结果与批处理逐点一致 | Docker 服务 |
 | `test_warm_start.py`（3 项） | "批处理到 12-05 + 快照 + 实时续跑"等于一次批处理跑完；同时验证规则只用 t 时刻之前的数据 | Docker 服务 |
 | `test_ingest.py`（3 项） | 分布式下载与切片读取的文件、行数相同；用全量 canonical 数据评分，与用切片候选数据评分逐点一致 | `RUN_NETWORK_TESTS=1` |
+| `test_config.py`（3 项） | 案例研究的下载框包含所有地点的圆圈和区域框（止于东经 32° 的框曾悄悄漏掉 Suez 事件，由集群运行发现） | — |
 
 在 NYU Dataproc 上，`dataproc/run_smoke.sh` 用同样的比较方法验证 YARN 与 local 模式结果一致。
 

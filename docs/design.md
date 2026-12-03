@@ -83,6 +83,7 @@ Deliberately not stored: historical raw zips; raw events in MongoDB (they duplic
 | `test_live_matches_batch.py` (3 tests) | A replay of 36 days (3,456 batches) through Kafka, Spark Streaming, Redis and MongoDB matches batch point by point | Docker services |
 | `test_warm_start.py` (3 tests) | Batch up to Dec 5 + snapshot + live continuation equals one batch run over the whole period; this also confirms the rules use only data available at time t | Docker services |
 | `test_ingest.py` (3 tests) | The distributed downloader reads the same files and rows as the case study, and scoring the full canonical data matches scoring the case-study candidates | `RUN_NETWORK_TESTS=1` |
+| `test_config.py` (3 tests) | The case-study download box contains every location circle and region box (a box ending at 32°E silently dropped Suez events; found by the cluster run) | — |
 
 On NYU Dataproc, `dataproc/run_smoke.sh` uses the same comparison to confirm that YARN and local mode give identical results.
 

@@ -25,6 +25,8 @@ The question: **does the GDELT risk score rise before PortWatch traffic falls?**
 | region + country: box + country-level Yemen / Djibouti | 17 | 1 | 3.3 / 8.1 days | 28.9 days |
 | Suez circle (control) | 16 | 9 | 10.2 / 10.2 days | 25.2 days |
 
+**Known issue (found 2026-12-03):** the download pre-filter box started at 32°E, but the 90 km Suez circle reaches 31.4°E. The slice therefore missed Suez-circle events in towns such as Zagazig (about 45 events in Nov–Dec 2023), and the Suez row above is slightly understated. The Bab el-Mandeb rows are unaffected: all their location matches lie inside the box. The box is now 31–52°E and checked automatically; the Suez row will be updated after the slice is downloaded again.
+
 The full comparison of the three signals (incident-weighted, event-weighted, plain article count) across all location matches is written to `slice_red_sea/data/results/summary.csv` when the pipeline runs.
 
 **Conclusion: the signal does lead the traffic drop, but matching news to locations needs a gazetteer.** The 50 km radius alone gives the cleanest result: no false alarms in the quiet period and a 21.6-day lead. It misses most of the crisis coverage, though. Adding named sea areas gives earlier warnings at the cost of more false alarms.

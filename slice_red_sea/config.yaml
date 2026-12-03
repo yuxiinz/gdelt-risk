@@ -9,10 +9,12 @@ period:
 
 # Pass 1 keeps every event whose ActionGeo falls in this box (or whose place
 # name matches a pattern), whatever its CAMEO code, so location and category
-# rules can be tuned without downloading again.
+# rules can be tuned without downloading again. The box must contain every location's
+# circle and region box (checked by fetch_filter.check_candidate_box): the Suez circle
+# reaches 31.4E, so a box starting at 32E silently dropped towns such as Zagazig.
 candidate_filter:
   lat: [10.0, 31.5]
-  lon: [32.0, 52.0]
+  lon: [31.0, 52.0]
   name_patterns: ["Red Sea", "Aden", "Mandab", "Mandeb", "Hodeidah", "Hudaydah", "Suez"]
 
 locations:

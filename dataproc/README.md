@@ -63,11 +63,11 @@ SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_month.sh 2023-11-01 2023-1
 ```
 
 - Downloads two months (about 2 GB) into the canonical layer and writes the scores to `features_<START>_<END>`.
-- If `dataproc/expected/<START>_<END>/` exists, the result is compared with it point by point. The repository includes the expected result for 2023-11-01 to 12-31, computed locally from the case-study data: 140 alerts and 140,544 score points.
+- If `dataproc/expected/<START>_<END>/` exists, the result is compared with it point by point. The repository includes the expected result for 2023-11-01 to 12-31, computed locally with the pandas reference from a fresh download of that period: 136 alerts and 140,544 score points.
 - Downloading mostly waits on the network, so a few extra executors for the duration speed it up.
 - Re-running a period overwrites only the partitions of the days it covers. `SKIP_INGEST=1` skips the download and re-scores what is already in HDFS.
 
-**Status:** ingest done on 2026-12-03 (8 × 4 cores): 11,712 files per table, 11.89M events and 32.17M mentions, 9 batches missing upstream, 0 failures, 607 s; 0.67 GB events + 1.2 GB mentions in HDFS. Scoring and comparison pending.
+**Status:** ingest done on 2026-12-03 (8 × 4 cores): 11,712 files per table, 11.89M events and 32.17M mentions, 9 batches missing upstream, 0 failures, 607 s; 0.67 GB events + 1.2 GB mentions in HDFS. The first comparison found 90 Suez events missing from the reference, because the case-study download box ended at 32°E (see [findings](../docs/findings_red_sea.md)). With the box widened and the expected result rebuilt, a local Spark run matches it exactly; the cluster comparison is to be re-run.
 
 ## Capacity
 

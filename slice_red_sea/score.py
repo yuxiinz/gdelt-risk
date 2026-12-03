@@ -23,6 +23,7 @@ relevant_events.parquet.
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -35,7 +36,8 @@ from common.scoring import (add_baseline, evaluate, find_alerts, global_factor, 
                             haversine_km, normalise)
 
 ROOT = Path(__file__).resolve().parent
-DATA = ROOT / "data"
+# RISK_DATA points the reference at another candidate set (as in fetch_filter.py).
+DATA = Path(os.environ.get("RISK_DATA", ROOT / "data"))
 OUT = DATA / "results"
 BIN = pd.Timedelta(minutes=15)
 

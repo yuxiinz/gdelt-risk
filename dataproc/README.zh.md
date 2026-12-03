@@ -61,11 +61,11 @@ dataproc/run_smoke.sh            # → dataproc/smoke_report.txt
 SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_month.sh 2023-11-01 2023-12-31   # → dataproc/month_report.txt
 ```
 
-下载两个月数据（约 2 GB）写入 canonical 层，评分结果写到 `features_<START>_<END>`。如果 `dataproc/expected/<START>_<END>/` 存在，会自动与它逐点比较。仓库里带了 2023-11-01 至 12-31 的预期结果，由本机用切片数据算出：140 条 alert、140,544 个分数点。
+下载两个月数据（约 2 GB）写入 canonical 层，评分结果写到 `features_<START>_<END>`。如果 `dataproc/expected/<START>_<END>/` 存在，会自动与它逐点比较。仓库里带了 2023-11-01 至 12-31 的预期结果，由本机用 pandas 参考实现、对该时段重新下载的数据算出：136 条 alert、140,544 个分数点。
 
 下载主要是在等网络，所以临时多要一些 executor 会更快。重跑同一区间只覆盖对应日期的分区。加 `SKIP_INGEST=1` 可以跳过下载，直接对 HDFS 里已有的数据重新评分。
 
-**状态：** 2026-12-03 下载完成（8 × 4 核）：每张表 11,712 个文件，事件 1,189 万行、报道 3,217 万行，上游缺 9 批，0 失败，用时 607 秒；HDFS 中事件 0.67 GB、报道 1.2 GB。评分与比较待完成。
+**状态：** 2026-12-03 下载完成（8 × 4 核）：每张表 11,712 个文件，事件 1,189 万行、报道 3,217 万行，上游缺 9 批，0 失败，用时 607 秒；HDFS 中事件 0.67 GB、报道 1.2 GB。第一次比较发现参考结果少了 90 条 Suez 事件，原因是案例研究的下载框止于东经 32°（见 [findings](../docs/findings_red_sea.zh.md)）。放宽框并重建预期结果后，本机 Spark 与之完全一致；集群上的比较待重跑。
 
 ## 容量
 

@@ -10,7 +10,7 @@ candidate_filter:
   - 10.0
   - 31.5
   lon:
-  - 32.0
+  - 31.0   # must contain the Suez circle (reaches 31.4E)
   - 52.0
   name_patterns:
   - Red Sea
