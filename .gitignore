@@ -7,7 +7,9 @@ __pycache__/
 .claude/
 
 # Data and run state (all reproducible; see README "复现")
-slice_red_sea/data/
+slice_red_sea/data/*
+# PortWatch disruption labels: tiny, and the cluster scripts need them
+!slice_red_sea/data/disruptions.csv
 slice_red_sea/logs/
 live/data/
 live/run/

@@ -5,6 +5,7 @@
 # If dataproc/expected/<START>_<END>/ exists (computed locally from the slice data), the
 # cluster result is compared with it point by point.
 # Writes dataproc/month_report.txt (send it back).
+# SKIP_INGEST=1 reuses the canonical layer already in HDFS and only re-scores.
 # Downloads are I/O bound: more executors make ingest faster, e.g.
 #   SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_month.sh 2023-11-01 2023-12-31
 set -euo pipefail
@@ -16,6 +17,8 @@ CONFIG=dataproc/config_${START}_${END}.yaml
 FEATURES="$HDFS_BASE/features_${START}_${END}"
 EXPECTED=dataproc/expected/${START}_${END}
 OUT=dataproc/month_report.txt
+DISRUPTIONS=slice_red_sea/data/disruptions.csv
+[[ -f $DISRUPTIONS ]] || { echo "missing $DISRUPTIONS (run git pull, or slice_red_sea/portwatch_labels.py)"; exit 1; }
 $PY - "$START" "$END" "$CONFIG" <<'PY'
 import sys, yaml
 c = yaml.safe_load(open("slice_red_sea/config.yaml"))
@@ -25,11 +28,15 @@ PY
 {
   echo "== $(date -u)  user $USER  range $START .. $END"
   echo "   executors ${SPARK_EXECUTORS:-4} x ${SPARK_EXECUTOR_CORES:-2} cores x ${SPARK_EXECUTOR_MEMORY:-4g}"
-  echo "== 1. ingest"
-  t=$(date +%s)
-  dataproc/submit.sh batch/ingest_spark.py --start "$START" --end "$END" --out "hdfs://$HDFS_BASE" 2>&1 \
-    | grep -E "files,|Error|Exception" | sort -u || true
-  echo "ingest seconds: $(( $(date +%s) - t ))"
+  if [[ ${SKIP_INGEST:-0} == 1 ]]; then
+    echo "== 1. ingest skipped (SKIP_INGEST=1): reusing $HDFS_BASE/canonical"
+  else
+    echo "== 1. ingest"
+    t=$(date +%s)
+    dataproc/submit.sh batch/ingest_spark.py --start "$START" --end "$END" --out "hdfs://$HDFS_BASE" 2>&1 \
+      | grep -E "files,|Error|Exception" | sort -u || true
+    echo "ingest seconds: $(( $(date +%s) - t ))"
+  fi
   hdfs dfs -du -s -h "$HDFS_BASE/canonical/gdelt_events" "$HDFS_BASE/canonical/gdelt_mentions"
   hdfs dfs -count -q -h "/user/$USER"
 
@@ -37,7 +44,7 @@ PY
   t=$(date +%s)
   dataproc/submit.sh batch/score_spark.py --config "$CONFIG" \
     --events "hdfs://$HDFS_BASE/canonical/gdelt_events" --mentions "hdfs://$HDFS_BASE/canonical/gdelt_mentions" \
-    --counts "hdfs://$HDFS_BASE/counts/gdelt_events" --disruptions slice_red_sea/data/disruptions.csv \
+    --counts "hdfs://$HDFS_BASE/counts/gdelt_events" --disruptions "$DISRUPTIONS" \
     --out "hdfs://$FEATURES" 2>&1 | grep -vE "^\s*$|WARN|INFO" | tail -26
   echo "score seconds: $(( $(date +%s) - t ))"
 
