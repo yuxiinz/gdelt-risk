@@ -1,0 +1,180 @@
+"""Spark Structured Streaming scorer: Kafka -> per-location risk scores -> MongoDB / Redis.
+
+Each micro-batch (foreachBatch):
+  1. Spark parses the chunk envelopes, explodes rows, and runs the SAME event preparation
+     and location join as the batch job (batch.score_spark.prepare_events / assign_locations).
+  2. Spark keeps only mentions of registered events (Redis registry + this micro-batch's events).
+  3. The driver applies the (small) results to LiveState in GDELT timestamp order and scores
+     every batch whose marker has arrived. Rules and decisions come from common.scoring.
+
+Kafka offsets and the Spark checkpoint give replay after a crash; LiveState makes
+re-delivered chunks and batches idempotent.
+
+    .venv/bin/python stream/scorer.py                       # keep running, poll every 30 s
+    .venv/bin/python stream/scorer.py --once                # process what is in Kafka, then exit
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+from collections import defaultdict
+from pathlib import Path
+
+import redis
+import yaml
+from pymongo import MongoClient
+from pyspark.sql import DataFrame, SparkSession
+from pyspark.sql import functions as F
+from pyspark.sql import types as T
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from batch.score_spark import assign_locations, locations_frame, prepare_events, ship_common  # noqa: E402
+from common.gdelt import EVENT_KEEP, MENTION_KEEP  # noqa: E402
+from live.producer import ensure_topics  # noqa: E402
+from stream.state import LiveState  # noqa: E402
+
+KAFKA_PACKAGE = "org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.3"
+
+
+def envelope(fields: list[str]) -> T.StructType:
+    row = T.StructType([T.StructField(f, T.StringType()) for f in fields])
+    return T.StructType([T.StructField("stamp", T.StringType()), T.StructField("stream", T.StringType()),
+                         T.StructField("chunk", T.IntegerType()), T.StructField("n_chunks", T.IntegerType()),
+                         T.StructField("rows", T.ArrayType(row))])
+
+
+MARKER = T.StructType([T.StructField("stamp", T.StringType()), T.StructField("global_events", T.LongType())])
+
+
+def build_session(shuffle_partitions: int) -> SparkSession:
+    builder = SparkSession.builder
+    if "PYSPARK_GATEWAY_PORT" not in os.environ:
+        os.environ.setdefault("PYSPARK_PYTHON", sys.executable)
+        builder = builder.master("local[*]")
+    spark = (builder.appName("gdelt-risk-stream")
+             .config("spark.jars.packages", KAFKA_PACKAGE)
+             # Spark ships commons-logging; a pom-only copy in ~/.m2 otherwise breaks resolution
+             .config("spark.jars.excludes", "commons-logging:commons-logging")
+             .config("spark.sql.session.timeZone", "UTC")
+             .config("spark.sql.shuffle.partitions", str(shuffle_partitions))
+             .config("spark.ui.showConsoleProgress", "false")
+             .getOrCreate())
+    spark.sparkContext.setLogLevel("WARN")
+    ship_common(spark)
+    return spark
+
+
+class Handler:
+    def __init__(self, spark: SparkSession, config: dict, state: LiveState) -> None:
+        self.spark, self.config, self.state = spark, config, state
+        self.rules = config["rules"]
+        self.locations = locations_frame(spark, config).cache()
+        self.scored = 0
+        self.pending: list[str] = []
+
+    def chunks(self, frame: DataFrame, topic: str, fields: list[str]) -> DataFrame:
+        parsed = (frame.where(F.col("kind") == topic)
+                  .select(F.from_json("value", envelope(fields)).alias("m")).select("m.*"))
+        names = {f"{topic}|{r.stamp}|{r.stream}|{r.chunk}": r for r in parsed.select("stamp", "stream", "chunk").collect()}
+        fresh = [r for name, r in names.items() if not self.state.applied(name)]
+        self.pending.extend(f"{topic}|{r.stamp}|{r.stream}|{r.chunk}" for r in fresh)
+        if not fresh:
+            return None
+        keep = self.spark.createDataFrame([(r.stamp, r.stream, r.chunk) for r in fresh],
+                                          "stamp string, stream string, chunk int")
+        return (parsed.join(F.broadcast(keep), ["stamp", "stream", "chunk"])
+                .select("stamp", "stream", F.explode("rows").alias("r")).select("stamp", "stream", "r.*"))
+
+    def __call__(self, batch: DataFrame, batch_id: int) -> None:
+        began = time.time()
+        self.pending = []
+        frame = (batch.select(F.col("value").cast("string").alias("value"))
+                 .withColumn("kind", F.get_json_object("value", "$.kind")).cache())
+
+        tied_by_stamp: dict[str, list] = defaultdict(list)
+        events = self.chunks(frame, "events", EVENT_KEEP)
+        if events is not None:
+            prepared = prepare_events(events, self.rules)
+            tied = assign_locations(prepared, self.locations, self.rules)
+            # Times leave Spark as epoch seconds / UTC strings: collect() would turn a timestamp into
+            # a naive datetime in the MACHINE's time zone, ignoring spark.sql.session.timeZone.
+            # DATEADDED is the 15-minute batch stamp (checked: 100% of 3.9M slice events).
+            for row in tied.select("event_id", "location_id", "loc_variant", "weight", "EventRootCode",
+                                   "Actor1Code", "Actor2Code", "SOURCEURL",
+                                   F.col("added").cast("long").alias("added_epoch"),
+                                   F.date_format("added", "yyyyMMddHHmmss").alias("stamp")).collect():
+                tied_by_stamp[row["stamp"]].append(row.asDict())
+
+        mentions_by_stamp: dict[str, list] = defaultdict(list)
+        mentions = self.chunks(frame, "mentions", MENTION_KEEP)
+        if mentions is not None:
+            mentions = mentions.select("stamp", F.col("GLOBALEVENTID").cast("long").alias("event_id"),
+                                       F.col("MentionIdentifier").alias("url")).cache()
+            ids = [r.event_id for r in mentions.select("event_id").distinct().collect() if r.event_id is not None]
+            known = self.state.registered(ids) | {r["event_id"] for rows in tied_by_stamp.values() for r in rows}
+            if known:
+                keep = self.spark.createDataFrame([(int(e),) for e in known], "event_id long")
+                for row in mentions.join(F.broadcast(keep), "event_id").collect():
+                    mentions_by_stamp[row.stamp].append((row.event_id, row.url))
+            mentions.unpersist()
+
+        markers = {r.stamp: r.global_events for r in
+                   frame.where(F.col("kind") == "marker")
+                   .select(F.from_json("value", MARKER).alias("m")).select("m.*").collect()}
+        frame.unpersist()
+
+        for stamp in sorted(set(tied_by_stamp) | set(mentions_by_stamp) | set(markers)):
+            self.state.apply_events(tied_by_stamp.get(stamp, []))
+            self.state.apply_mentions(stamp, mentions_by_stamp.get(stamp, []))
+            if stamp in markers:
+                self.state.score(stamp, int(markers[stamp] or 0))
+                self.scored += 1
+        # Mark chunks applied only after they were processed: a crash before this line means
+        # the micro-batch is re-run from the Kafka checkpoint and nothing is lost.
+        self.state.mark_applied(self.pending)
+        print(f"micro-batch {batch_id}: {len(markers)} GDELT batches scored "
+              f"(total {self.scored}) in {time.time() - began:.1f}s", flush=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--config", default=str(ROOT / "slice_red_sea" / "config.yaml"))
+    parser.add_argument("--bootstrap", default="localhost:9092")
+    parser.add_argument("--topic-prefix", default="gdelt")
+    parser.add_argument("--redis", default="redis://localhost:6379/0")
+    parser.add_argument("--redis-prefix", default="risk:")
+    parser.add_argument("--mongo", default="mongodb://localhost:27017")
+    parser.add_argument("--mongo-db", default="gdelt_risk")
+    parser.add_argument("--checkpoint", default=str(ROOT / "stream" / "checkpoints" / "scorer"))
+    parser.add_argument("--max-messages", type=int, default=600, help="Kafka messages per micro-batch")
+    parser.add_argument("--once", action="store_true", help="process everything available, then stop")
+    parser.add_argument("--trigger-seconds", type=int, default=30, help="micro-batch interval when running")
+    parser.add_argument("--shuffle-partitions", type=int, default=8)
+    args = parser.parse_args()
+
+    config = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+    ensure_topics(args.bootstrap, args.topic_prefix)   # the scorer may start before the producer
+    spark = build_session(args.shuffle_partitions)
+    state = LiveState(config, redis.Redis.from_url(args.redis, decode_responses=True),
+                      MongoClient(args.mongo)[args.mongo_db], prefix=args.redis_prefix)
+
+    stream = (spark.readStream.format("kafka")
+              .option("kafka.bootstrap.servers", args.bootstrap)
+              .option("subscribe", f"{args.topic_prefix}.batches")   # one partition: total order
+              .option("startingOffsets", "earliest")
+              .option("maxOffsetsPerTrigger", args.max_messages)
+              .option("failOnDataLoss", "false")
+              .load())
+    writer = stream.writeStream.foreachBatch(Handler(spark, config, state)) \
+        .option("checkpointLocation", args.checkpoint)
+    writer = writer.trigger(availableNow=True) if args.once else writer.trigger(processingTime=f"{args.trigger_seconds} seconds")
+    writer.start().awaitTermination()
+    spark.stop()
+
+
+if __name__ == "__main__":
+    main()
