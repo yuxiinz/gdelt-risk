@@ -1,5 +1,7 @@
 # 在 NYU Dataproc 上运行
 
+[English](README.md) · 中文（组内沟通用；正式文档以英文版为准）
+
 依据 NYU 文档：[登录](https://services.rt.nyu.edu/docs/cloud/dataproc/intro/)、[数据上传](https://services.rt.nyu.edu/docs/cloud/dataproc/data_management/)、[Spark/YARN](https://services.rt.nyu.edu/docs/cloud/dataproc/computation/)。
 
 ## 集群情况（2026-12-03 环境检查）
@@ -80,4 +82,4 @@ SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_month.sh 2023-11-01 2023-1
 | `run_slice.sh` | 可选：把本机的切片数据传上去，与 pandas 参考实现比较 |
 | `build_env.sh`、`requirements-cluster.txt`、`package_code.sh` | 备用：打包 Python 环境、打包代码 |
 
-实时层（Kafka、Redis、MongoDB、scorer、dashboard）不在集群上运行，原因见 [docs/design.md](../docs/design.md) 第 6 节。
+实时层（Kafka、Redis、MongoDB、scorer、dashboard）不在集群上运行，原因见 [docs/design.md](../docs/design.zh.md) 第 6 节。

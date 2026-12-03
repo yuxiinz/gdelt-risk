@@ -1,10 +1,12 @@
 # Global Supply Chain Risk Early-Warning Platform
 
+[English](README.md) · 中文（组内沟通用；正式文档以英文版为准）
+
 用 GDELT 新闻流为港口和海运咽喉点计算**风险预警分数**，并用 IMF PortWatch 的实际流量检验分数能否提前预警。分数衡量的是"相对该地点自身历史的异常程度"（异常检测，不是预测）。NYU 大数据课程期末项目。
 
 - 原始提案与最初的架构草稿：[docs/background/](docs/background/)
-- 已实现的架构、规则、关键决策：[docs/design.md](docs/design.md)
-- 红海切片实验的结果：[docs/findings_red_sea.md](docs/findings_red_sea.md)
+- 已实现的架构、规则、关键决策：[docs/design.md](docs/design.zh.md)
+- 红海切片实验的结果：[docs/findings_red_sea.md](docs/findings_red_sea.zh.md)
 
 ## 当前进度（2026-12-03）
 
@@ -116,7 +118,7 @@ RISK_CONFIG=live/config_live.yaml RISK_TRAFFIC=live/data/portwatch_daily.parquet
 
 ### 6. NYU Dataproc
 
-见 [dataproc/README.md](dataproc/README.md)：环境检查 → 2 天端到端 → 两个月真实数据。代码通过 `git clone` 上集群。
+见 [dataproc/README.md](dataproc/README.zh.md)：环境检查 → 2 天端到端 → 两个月真实数据。代码通过 `git clone` 上集群。
 
 ## 数据来源
 

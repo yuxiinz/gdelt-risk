@@ -1,5 +1,7 @@
 # live：Kafka producer 与真实数据运行
 
+[English](README.md) · 中文（组内沟通用；正式文档以英文版为准）
+
 ## producer.py
 
 每个 GDELT 15 分钟批次按以下顺序发布到 Kafka 的 `<prefix>.batches`（一个分区，保证总有序）：
@@ -33,4 +35,4 @@ unset RISK_CONFIG RISK_DATA
 - `lastupdate` 中列出的文件，下载时仍可能是 404；
 - 有的文件会迟到几分钟。
 
-因此有了"按顺序发布 + 宽限期"的规则。端到端延迟主要取决于 GDELT 翻译流，而不是本系统；迟到的数据由每晚批处理加快照来补（见 [docs/design.md](../docs/design.md) 第 4 节）。
+因此有了"按顺序发布 + 宽限期"的规则。端到端延迟主要取决于 GDELT 翻译流，而不是本系统；迟到的数据由每晚批处理加快照来补（见 [docs/design.md](../docs/design.zh.md) 第 4 节）。

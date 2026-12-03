@@ -1,6 +1,8 @@
 # slice_red_sea：红海纵向切片
 
-一个地点（Bab el-Mandeb，另加 Suez 作对照），8 个月（2023-08 至 2024-03）。在搭建基础设施之前，先验证分数能否领先流量下降。结果与发现见 [docs/findings_red_sea.md](../docs/findings_red_sea.md)。
+[English](README.md) · 中文（组内沟通用；正式文档以英文版为准）
+
+一个地点（Bab el-Mandeb，另加 Suez 作对照），8 个月（2023-08 至 2024-03）。在搭建基础设施之前，先验证分数能否领先流量下降。结果与发现见 [docs/findings_red_sea.md](../docs/findings_red_sea.zh.md)。
 
 `score.py` 同时是**参考实现**：Spark 批处理和实时链路都以它为标准做逐点比较。
 
@@ -21,7 +23,7 @@
 .venv/bin/python slice_red_sea/plot.py
 ```
 
-环境变量 `RISK_CONFIG` 和 `RISK_DATA` 可以让同一套脚本填充另一份数据，实时运行时就是这样用的（见 [live/README.md](../live/README.md)）。
+环境变量 `RISK_CONFIG` 和 `RISK_DATA` 可以让同一套脚本填充另一份数据，实时运行时就是这样用的（见 [live/README.md](../live/README.zh.md)）。
 
 输出位置（`data/` 不进 git）：
 - `data/candidates/{events,mentions}/`

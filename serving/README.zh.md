@@ -1,5 +1,7 @@
 # serving：API 与 dashboard
 
+[English](README.md) · 中文（组内沟通用；正式文档以英文版为准）
+
 `api.py`（FastAPI）只读取流水线已经维护好的数据，不做计算：
 - Redis：当前排名、alert 推送；
 - MongoDB：分数历史、alert、批次日志；

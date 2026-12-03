@@ -1,5 +1,7 @@
 # stream：实时 scorer
 
+[English](README.md) · 中文（组内沟通用；正式文档以英文版为准）
+
 `scorer.py` 是一个 Spark Structured Streaming 任务，订阅 Kafka 的 `<prefix>.batches`（一个分区）。每个 micro-batch 的处理过程：
 
 1. Spark 解析消息，用与批处理相同的 `prepare_events`、`assign_locations` 处理事件；
@@ -27,4 +29,4 @@
 
 **已知限制**：一个 micro-batch 中途失败后整体重跑时，部分新报道计数可能被重复累加。彻底解决需要把每个批次的 Redis 写入放进一个事务。
 
-性能：每个 15 分钟批次评分的中位数为 41 ms，p95 为 83 ms。设计决策和发现的问题见 [docs/design.md](../docs/design.md)。
+性能：每个 15 分钟批次评分的中位数为 41 ms，p95 为 83 ms。设计决策和发现的问题见 [docs/design.md](../docs/design.zh.md)。
