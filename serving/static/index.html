@@ -1,0 +1,388 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Supply Chain Risk Monitor</title>
+<style>
+:root {
+  --page: #f9f9f7; --surface: #fcfcfb; --ink: #0b0b0b; --ink-2: #52514e; --ink-3: #8a8984;
+  --grid: #e7e6e2; --border: #dddcd7; --hover: #f0efec;
+  --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a;
+  --critical: #d03b3b; --serious: #ec835a; --good: #0ca30c;
+  --seq-0: #e3eefb; --seq-1: #2a78d6;
+  --shade: rgba(236, 131, 90, 0.16);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --page: #0d0d0d; --surface: #1a1a19; --ink: #f0efec; --ink-2: #c3c2b7; --ink-3: #8f8e86;
+    --grid: #2c2c2a; --border: #383835; --hover: #252523;
+    --s1: #3987e5; --s2: #d95926; --s3: #199e70;
+    --seq-0: #1d2a3a; --seq-1: #3987e5; --shade: rgba(236, 131, 90, 0.18);
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink);
+  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+header { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; padding: 14px 20px;
+  border-bottom: 1px solid var(--border); background: var(--surface); }
+header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+.status { color: var(--ink-2); font-size: 12px; display: flex; gap: 14px; flex-wrap: wrap; }
+.status b { color: var(--ink); font-weight: 600; }
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--good); margin-right: 6px; }
+.dot.stale { background: var(--ink-3); }
+main { display: grid; grid-template-columns: minmax(260px, 320px) 1fr; gap: 16px; padding: 16px 20px; }
+@media (max-width: 860px) { main { grid-template-columns: 1fr; padding: 12px 16px; } }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 14px; min-width: 0; }
+.card h2 { font-size: 13px; margin: 0 0 10px; font-weight: 600; color: var(--ink-2); text-transform: uppercase; letter-spacing: .03em; }
+table { width: 100%; border-collapse: collapse; }
+th { text-align: left; font-size: 11px; color: var(--ink-3); font-weight: 500; padding: 4px 6px; }
+td { padding: 8px 6px; border-top: 1px solid var(--grid); vertical-align: middle; }
+tr.loc { cursor: pointer; }
+tr.loc:hover td { background: var(--hover); }
+tr.loc.selected td { background: var(--hover); }
+tr.loc.selected td:first-child { box-shadow: inset 3px 0 0 var(--s1); }
+.num { font-variant-numeric: tabular-nums; text-align: right; }
+.bar { height: 6px; border-radius: 3px; background: var(--seq-0); overflow: hidden; min-width: 50px; }
+.bar > span { display: block; height: 100%; background: var(--seq-1); border-radius: 3px; }
+.badge { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 600; padding: 2px 7px;
+  border-radius: 10px; white-space: nowrap; }
+.badge.alert { color: var(--critical); border: 1px solid var(--critical); }
+.badge.ok { color: var(--ink-3); border: 1px solid var(--border); font-weight: 500; }
+.filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 12px; }
+.filters label { font-size: 12px; color: var(--ink-2); display: flex; gap: 6px; align-items: center; }
+select, button { font: inherit; font-size: 13px; color: var(--ink); background: var(--surface);
+  border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; }
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+.seg button { border: 0; border-radius: 0; padding: 4px 10px; background: transparent; cursor: pointer; }
+.seg button.on { background: var(--hover); font-weight: 600; }
+.tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
+@media (max-width: 600px) { .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.tile { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+.tile .k { font-size: 11px; color: var(--ink-2); }
+.tile .v { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; margin-top: 2px; }
+.tile .s { font-size: 11px; color: var(--ink-3); }
+.chart { position: relative; margin-top: 6px; }
+.chart .title { font-size: 12px; color: var(--ink-2); display: flex; gap: 14px; flex-wrap: wrap; align-items: center; }
+.chart .title b { color: var(--ink); font-weight: 600; }
+.key { display: inline-flex; align-items: center; gap: 5px; }
+.key i { display: inline-block; width: 14px; height: 2px; background: currentColor; }
+.key i.dash { background: repeating-linear-gradient(90deg, currentColor 0 4px, transparent 4px 7px); }
+.key i.box { width: 10px; height: 10px; border-radius: 2px; }
+svg { display: block; width: 100%; overflow: visible; }
+svg text { fill: var(--ink-3); font-size: 10px; }
+.tip { position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 6px; padding: 6px 8px; font-size: 12px; box-shadow: 0 2px 8px rgba(0,0,0,.08); white-space: nowrap; z-index: 2; }
+.tip .t { color: var(--ink-2); font-size: 11px; }
+.alerts { list-style: none; margin: 0; padding: 0; }
+.alerts li { border-top: 1px solid var(--grid); padding: 10px 0; }
+.alerts li:first-child { border-top: 0; }
+.alerts .head { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+.alerts .when { font-weight: 600; }
+.alerts .meta { color: var(--ink-2); font-size: 12px; }
+.ev { margin: 6px 0 0; padding: 0; list-style: none; font-size: 12px; }
+.ev li { border: 0; padding: 3px 0; color: var(--ink-2); }
+.ev a { color: var(--s1); text-decoration: none; word-break: break-all; }
+.ev a:hover { text-decoration: underline; }
+.empty { color: var(--ink-3); font-size: 13px; padding: 8px 0; }
+.toast { position: fixed; right: 16px; bottom: 16px; background: var(--surface); border: 1px solid var(--critical);
+  border-radius: 8px; padding: 10px 14px; box-shadow: 0 4px 16px rgba(0,0,0,.15); font-size: 13px; display: none; z-index: 5; }
+.toast b { color: var(--critical); }
+.note { font-size: 11px; color: var(--ink-3); margin-top: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Supply Chain Risk Monitor</h1>
+  <div class="status" id="status">Loading…</div>
+</header>
+<main>
+  <section class="card">
+    <h2>Locations</h2>
+    <table>
+      <thead><tr><th>Location</th><th class="num">z</th><th>Long-run level</th><th>Status</th></tr></thead>
+      <tbody id="ranking"></tbody>
+    </table>
+    <p class="note" id="rank-note"></p>
+  </section>
+  <section class="card">
+    <div class="filters">
+      <label>Location <select id="f-loc"></select></label>
+      <label>Location match <select id="f-var"></select></label>
+      <label>Signal <select id="f-sig"></select></label>
+      <span class="seg" id="f-range">
+        <button data-d="3">3d</button><button data-d="14">14d</button><button data-d="30" class="on">30d</button><button data-d="120">120d</button>
+      </span>
+    </div>
+    <div class="tiles" id="tiles"></div>
+    <div class="chart" id="c-z"></div>
+    <div class="chart" id="c-level"></div>
+    <div class="chart" id="c-traffic"></div>
+    <h2 style="margin-top:18px">Alerts and evidence</h2>
+    <ul class="alerts" id="alerts"></ul>
+  </section>
+</main>
+<div class="toast" id="toast"></div>
+
+<script>
+const CAMEO = {"13": "Threaten", "14": "Protest", "15": "Military posture", "17": "Coerce",
+               "18": "Assault", "19": "Fight", "20": "Mass violence"};
+const VARIANT_LABEL = {"gazetteer": "Gazetteer (radius + named sea areas)", "circle": "Radius only",
+                       "region": "Region box", "region+country": "Region box + country"};
+const SIGNAL_LABEL = {"incident": "Incident-weighted", "event": "Event-weighted", "count": "Article count"};
+const state = { loc: null, variant: null, signal: null, days: 30, meta: null, latest: null, hoverT: null };
+const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const $ = id => document.getElementById(id);
+const fmt = (v, d = 1) => v == null || Number.isNaN(v) ? "–" : Number(v).toFixed(d);
+const fmtTime = s => s ? new Date(s).toISOString().slice(0, 16).replace("T", " ") + " UTC" : "–";
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+const api = path => fetch(path).then(r => r.json());
+
+// ---------------------------------------------------------------- charts (SVG, shared x axis)
+const charts = [];
+function lineChart(el, opts) {
+  const width = el.clientWidth || 600, height = opts.height || 150;
+  const m = {l: 40, r: 12, t: 8, b: 20}, w = width - m.l - m.r, h = height - m.t - m.b;
+  const [x0, x1] = state.xDomain;
+  const x = t => m.l + (t - x0) / (x1 - x0) * w;
+  let [y0, y1] = opts.yDomain;
+  const y = v => m.t + h - (v - y0) / (y1 - y0) * h;
+  const ticks = niceTicks(y0, y1, 4);
+  let svg = `<svg viewBox="0 0 ${width} ${height}" height="${height}">`;
+  for (const band of opts.bands || [])
+    svg += `<rect x="${x(band[0])}" y="${m.t}" width="${Math.max(1, x(band[1]) - x(band[0]))}" height="${h}" fill="var(--shade)"/>`;
+  for (const v of ticks)
+    svg += `<line x1="${m.l}" x2="${m.l + w}" y1="${y(v)}" y2="${y(v)}" stroke="var(--grid)"/>` +
+           `<text x="${m.l - 6}" y="${y(v) + 3}" text-anchor="end">${opts.yFormat ? opts.yFormat(v) : v}</text>`;
+  for (const t of timeTicks(x0, x1, Math.max(2, Math.floor(w / 90))))
+    svg += `<text x="${x(t.v)}" y="${height - 4}" text-anchor="middle">${t.label}</text>`;
+  for (const ref of opts.refs || [])
+    svg += `<line x1="${m.l}" x2="${m.l + w}" y1="${y(ref.v)}" y2="${y(ref.v)}" stroke="var(--ink-2)" stroke-dasharray="4 3"/>` +
+           `<text x="${m.l + 4}" y="${y(ref.v) - 4}" text-anchor="start" style="paint-order:stroke" stroke="var(--surface)" stroke-width="3">${ref.label}</text>`;
+  for (const s of opts.series) {
+    let d = "", pen = false;
+    for (const p of s.points) {
+      if (p.v == null || p.t < x0 || p.t > x1) { pen = false; continue; }
+      d += `${pen ? "L" : "M"}${x(p.t).toFixed(1)},${y(Math.min(Math.max(p.v, y0), y1)).toFixed(1)}`; pen = true;
+    }
+    svg += `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="${s.width || 2}" stroke-linejoin="round"
+             ${s.dash ? 'stroke-dasharray="4 3"' : ""}/>`;
+  }
+  for (const mk of opts.markers || []) if (mk.t >= x0 && mk.t <= x1)
+    svg += `<path d="M${x(mk.t)},${m.t + h + 1} l-5,8 h10 z" fill="var(--critical)" stroke="var(--surface)" stroke-width="2"/>`;
+  svg += `<line class="xh" y1="${m.t}" y2="${m.t + h}" stroke="var(--ink-3)" visibility="hidden"/>`;
+  svg += `<rect class="hit" x="${m.l}" y="${m.t}" width="${w}" height="${h + 12}" fill="transparent"/></svg>`;
+  el.innerHTML = `<div class="title">${opts.title}</div>${svg}<div class="tip" hidden></div>`;
+  const chart = { el, x, m, w, opts };
+  el.querySelector(".hit").addEventListener("mousemove", e => {
+    const box = el.querySelector("svg").getBoundingClientRect();
+    const px = (e.clientX - box.left) * (width / box.width);
+    setHover(x0 + (px - m.l) / w * (x1 - x0));
+  });
+  el.querySelector(".hit").addEventListener("mouseleave", () => setHover(null));
+  charts.push(chart);
+}
+function setHover(t) { state.hoverT = t; for (const c of charts) drawHover(c); }
+function drawHover(c) {
+  const line = c.el.querySelector(".xh"), tip = c.el.querySelector(".tip");
+  if (!line) return;
+  if (state.hoverT == null) { line.setAttribute("visibility", "hidden"); tip.hidden = true; return; }
+  const rows = [];
+  let at = null;
+  for (const s of c.opts.series) {
+    const p = nearest(s.points, state.hoverT, c.opts.snapMs);
+    if (p) { at = at ?? p.t; rows.push(`<div><span style="color:${s.color}">■</span> ${s.name}: <b>${p.v == null ? "–" : c.opts.tipFormat(p.v)}</b></div>`); }
+  }
+  const mk = (c.opts.markers || []).find(mk => Math.abs(mk.t - state.hoverT) < (c.opts.snapMs || 9e5) * 2);
+  if (mk) rows.push(`<div style="color:var(--critical)">▲ ${mk.label}</div>`);
+  if (at == null) { line.setAttribute("visibility", "hidden"); tip.hidden = true; return; }
+  const px = c.x(at), svgEl = c.el.querySelector("svg"), scale = svgEl.getBoundingClientRect().width / svgEl.viewBox.baseVal.width;
+  line.setAttribute("x1", px); line.setAttribute("x2", px); line.setAttribute("visibility", "visible");
+  tip.innerHTML = `<div class="t">${fmtTime(new Date(at).toISOString())}</div>${rows.join("")}`;
+  tip.hidden = false;
+  const left = px * scale + 12, maxLeft = c.el.clientWidth - tip.offsetWidth - 4;
+  tip.style.left = `${left > maxLeft ? px * scale - tip.offsetWidth - 12 : left}px`;
+  tip.style.top = "22px";
+}
+function nearest(points, t, snap = 9e5) {
+  let best = null, bd = Infinity;
+  for (const p of points) { const d = Math.abs(p.t - t); if (d < bd) { bd = d; best = p; } }
+  return bd <= snap ? best : null;
+}
+function niceTicks(a, b, n) {
+  const step = Math.pow(10, Math.floor(Math.log10((b - a) / n))), err = (b - a) / n / step;
+  const s = step * (err >= 7.5 ? 10 : err >= 3.5 ? 5 : err >= 1.5 ? 2 : 1);
+  const out = []; for (let v = Math.ceil(a / s) * s; v <= b + 1e-9; v += s) out.push(+v.toFixed(6)); return out;
+}
+function timeTicks(a, b, n) {
+  const day = 864e5, span = b - a, out = [];
+  const step = span / day <= 3 ? day / 4 : Math.ceil(span / day / n) * day;
+  for (let t = Math.ceil(a / step) * step; t <= b; t += step) {
+    const d = new Date(t);
+    const label = step < day ? `${String(d.getUTCHours()).padStart(2, "0")}:00`
+      : d.toLocaleDateString("en-US", {month: "short", day: "numeric", timeZone: "UTC"});
+    out.push({v: t, label});
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- data + rendering
+async function init() {
+  state.meta = await api("/api/meta");
+  state.variant = state.meta.primary.loc_variant; state.signal = state.meta.primary.signal;
+  $("f-loc").innerHTML = state.meta.locations.map(l => `<option value="${l.id}">${esc(l.name)}</option>`).join("");
+  $("f-var").innerHTML = state.meta.variants.map(v => `<option value="${v}">${VARIANT_LABEL[v]}</option>`).join("");
+  $("f-sig").innerHTML = state.meta.signals.map(s => `<option value="${s}">${SIGNAL_LABEL[s]}</option>`).join("");
+  $("f-var").value = state.variant; $("f-sig").value = state.signal;
+  $("f-loc").onchange = e => select(e.target.value);
+  $("f-var").onchange = e => { state.variant = e.target.value; renderDetail(); };
+  $("f-sig").onchange = e => { state.signal = e.target.value; renderDetail(); };
+  for (const b of $("f-range").querySelectorAll("button")) b.onclick = () => {
+    $("f-range").querySelectorAll("button").forEach(x => x.classList.toggle("on", x === b));
+    state.days = +b.dataset.d; renderDetail();
+  };
+  $("rank-note").textContent = `Ranked by z of the ${SIGNAL_LABEL[state.meta.primary.signal].toLowerCase()} signal, ` +
+    `${VARIANT_LABEL[state.meta.primary.loc_variant].toLowerCase()}. Rules ${state.meta.rules_version}.`;
+  await refresh(true);
+  setInterval(() => refresh(false), 15000);
+  const es = new EventSource("/api/stream");
+  es.addEventListener("alert", e => onAlert(JSON.parse(e.data)));
+  addEventListener("resize", () => renderDetail(true));
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => renderDetail(true));
+}
+
+async function refresh(first) {
+  const [status, ranking] = await Promise.all([api("/api/status"), api("/api/ranking")]);
+  renderStatus(status); renderRanking(ranking);
+  if (first) select(ranking[0]?.id || state.meta.locations[0].id);
+  else if (status.latest !== state.latest) renderDetail();
+  state.latest = status.latest;
+}
+
+function renderStatus(s) {
+  if (!s.latest) { $("status").textContent = "No scored batches yet."; return; }
+  const replay = s.lag_seconds > 86400;
+  $("status").innerHTML = `<span><span class="dot ${replay ? "stale" : ""}"></span>Latest GDELT batch <b>${fmtTime(s.latest)}</b></span>` +
+    `<span>${replay ? "Replaying history" : `Lag <b>${Math.round(s.lag_seconds / 60)} min</b>`}</span>` +
+    `<span>Scoring <b>${fmt(s.processing_ms_median, 0)} ms</b> median per batch</span>` +
+    `<span>${s.batches_scored.toLocaleString()} batches live` +
+    `${s.bootstrap_until ? ` · history from batch up to ${s.bootstrap_until.slice(0, 8)}` : ""}</span>`;
+}
+
+function renderRanking(rows) {
+  $("ranking").innerHTML = rows.map(r => `<tr class="loc ${r.id === state.loc ? "selected" : ""}" data-id="${r.id}">
+      <td>${esc(r.name)}</td>
+      <td class="num">${fmt(r.z)}</td>
+      <td><div class="bar" title="${fmt(r.level_pct, 0)}th percentile of history"><span style="width:${r.level_pct ?? 0}%"></span></div></td>
+      <td>${r.alert_24h ? '<span class="badge alert">▲ Alert</span>' : '<span class="badge ok">Normal</span>'}</td></tr>`).join("");
+  for (const tr of $("ranking").querySelectorAll("tr")) tr.onclick = () => select(tr.dataset.id);
+}
+
+function select(id) {
+  state.loc = id; $("f-loc").value = id;
+  for (const tr of $("ranking").querySelectorAll("tr")) tr.classList.toggle("selected", tr.dataset.id === id);
+  renderDetail();
+}
+
+let cache = {};
+async function renderDetail(redrawOnly) {
+  if (!state.loc) return;
+  if (!redrawOnly || !cache.series) {
+    const q = `location=${state.loc}&variant=${encodeURIComponent(state.variant)}&signal=${state.signal}`;
+    const series = await api(`/api/series?${q}&days=${state.days}`);
+    const end = series.points.length ? series.points.at(-1).time.slice(0, 10) : "";
+    const [traffic, alerts] = await Promise.all([api(`/api/traffic?location=${state.loc}&days=${state.days}&end=${end}`),
+                                                 api(`/api/alerts?${q}&limit=50`)]);
+    cache = {series, traffic, alerts};
+  }
+  const {series, traffic, alerts} = cache;
+  const pts = series.points.map(p => ({...p, t: Date.parse(p.time)}));
+  charts.length = 0;
+  if (!pts.length) { for (const id of ["c-z", "c-level", "c-traffic"]) $(id).innerHTML = ""; $("tiles").innerHTML = '<p class="empty">No data for this series yet.</p>'; return; }
+  state.xDomain = [pts[0].t, pts.at(-1).t + 9e5];
+  const inWindow = alerts.filter(a => Date.parse(a.time) >= state.xDomain[0]);
+  const last = pts.at(-1);
+  $("tiles").innerHTML = [
+    ["Current z", fmt(last.z), `alert at z ≥ ${state.meta.alert_z}`],
+    ["Long-run level", last.level_pct == null ? "–" : `${fmt(last.level_pct, 0)}%`, "percentile of all history"],
+    ["Relevant events", last.n_events ?? "–", "with a mention in the last 24 h"],
+    ["Alerts in view", inWindow.length, inWindow.length ? `latest ${fmtTime(inWindow[0].time).slice(0, 10)}` : "none in this window"],
+  ].map(([k, v, s]) => `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${s}</div></div>`).join("");
+
+  const markers = inWindow.map(a => ({t: Date.parse(a.time), label: `Alert, z ${fmt(a.z)}`}));
+  const zs = pts.map(p => p.z).filter(v => v != null);
+  const zMax = Math.max(state.meta.alert_z + 1, Math.min(30, Math.max(...zs, 0) * 1.1));
+  const snap = state.days > 30 ? 36e5 : 9e5;
+  lineChart($("c-z"), {
+    title: `<b>Risk z</b><span class="key" style="color:${css("--s1")}"><i></i>${SIGNAL_LABEL[state.signal]}</span>
+            <span class="key" style="color:var(--critical)">▲ alert</span><span>clipped at 30</span>`,
+    height: 170, yDomain: [Math.min(-2, ...zs), zMax], snapMs: snap, tipFormat: v => fmt(v, 2),
+    series: [{name: "z", color: css("--s1"), points: pts.map(p => ({t: p.t, v: p.z}))}],
+    refs: [{v: state.meta.alert_z, label: `alert threshold z = ${state.meta.alert_z}`}], markers,
+  });
+  lineChart($("c-level"), {
+    title: `<b>Long-run risk level</b><span>percentile of the current score among all earlier scores; stays high while risk persists</span>`,
+    height: 110, yDomain: [0, 100], yFormat: v => `${v}%`, snapMs: snap, tipFormat: v => `${fmt(v, 0)}%`,
+    series: [{name: "level", color: css("--ink"), points: pts.map(p => ({t: p.t, v: p.level_pct}))}],
+  });
+  const tp = traffic.points.map(p => ({...p, t: Date.parse(p.time)}));
+  const bands = [];
+  for (const p of tp) if (p.disrupted) {
+    const lastBand = bands.at(-1);
+    if (lastBand && p.t - lastBand[1] <= 864e5) lastBand[1] = p.t + 864e5; else bands.push([p.t, p.t + 864e5]);
+  }
+  if (!tp.length) {
+    $("c-traffic").innerHTML = `<div class="title"><b>PortWatch daily transits</b></div>
+      <p class="empty">No PortWatch data in this window yet: PortWatch publishes weekly, about a week behind.
+      Pick a longer range to compare with traffic.</p>`;
+    renderAlerts(alerts);
+    return;
+  }
+  const tMax = Math.max(1, ...tp.map(p => Math.max(p.transits, p.baseline || 0)));
+  lineChart($("c-traffic"), {
+    title: `<b>PortWatch daily transits</b> <span>(ground truth, published weekly)</span>
+            <span class="key" style="color:${css("--ink")}"><i></i>3-day mean</span>
+            <span class="key" style="color:${css("--ink-2")}"><i class="dash"></i>baseline</span>
+            <span class="key" style="color:${css("--serious")}"><i class="box" style="background:var(--shade)"></i>disruption</span>`,
+    height: 130, yDomain: [0, tMax * 1.1], snapMs: 864e5, tipFormat: v => fmt(v, 0), bands,
+    series: [{name: "3-day mean", color: css("--ink"), points: tp.map(p => ({t: p.t, v: p.smooth}))},
+             {name: "baseline", color: css("--ink-2"), dash: true, width: 1.5, points: tp.map(p => ({t: p.t, v: p.baseline}))}],
+  });
+  renderAlerts(alerts);
+}
+
+function describeUnit(unit) {
+  // incident ids look like  location|variant|root|ACTOR1~ACTOR2#n ; event ids are numbers
+  if (/^\d+$/.test(unit)) return `GDELT event ${unit}`;
+  const [key] = unit.split("#"), parts = key.split("|");
+  const root = parts[2], actors = (parts[3] || "").split("~").filter(Boolean).join(" · ");
+  return `${CAMEO[root] || "CAMEO " + root}${actors ? " — " + actors : ""}`;
+}
+
+function renderAlerts(alerts) {
+  if (!alerts.length) { $("alerts").innerHTML = '<li class="empty">No alerts for this series.</li>'; return; }
+  $("alerts").innerHTML = alerts.slice(0, 15).map(a => `<li>
+    <div class="head"><span class="badge alert">▲ Alert</span><span class="when">${fmtTime(a.time)}</span>
+      <span class="meta">z ${fmt(a.z)} · long-run level ${fmt(a.level_pct, 0)}% · ${a.n_events} relevant events in 24 h
+      ${a.source === "batch" ? " · from batch history" : ""}</span></div>
+    ${(a.evidence || []).length ? `<ul class="ev">${a.evidence.map(e => `<li><b>${esc(describeUnit(e.unit))}</b>
+        — contribution ${fmt(e.contribution, 2)}, ${e.new_urls_24h} new articles in 24 h
+        ${(e.sample_urls || []).filter(Boolean).map(u => `<br><a href="${esc(u)}" target="_blank" rel="noopener">${esc(u)}</a>`).join("")}</li>`).join("")}</ul>`
+      : '<div class="meta" style="margin-top:4px">Imported from batch history: contributing incidents are recorded only for alerts raised live.</div>'}
+  </li>`).join("");
+}
+
+function onAlert(a) {
+  const name = state.meta.locations.find(l => l.id === a.location_id)?.name || a.location_id;
+  if (a.loc_variant !== state.meta.primary.loc_variant || a.signal !== state.meta.primary.signal) return;
+  const toast = $("toast");
+  toast.innerHTML = `<b>▲ New alert</b> ${esc(name)} · z ${fmt(a.z)} · ${fmtTime(a.time)}`;
+  toast.style.display = "block"; clearTimeout(onAlert.timer);
+  onAlert.timer = setTimeout(() => (toast.style.display = "none"), 8000);
+  refresh(false).then(() => { if (a.location_id === state.loc) renderDetail(); });
+}
+
+init();
+</script>
+</body>
+</html>
