@@ -1,0 +1,83 @@
+# 在 NYU Dataproc 上运行
+
+依据 NYU 文档：[登录](https://services.rt.nyu.edu/docs/cloud/dataproc/intro/)、[数据上传](https://services.rt.nyu.edu/docs/cloud/dataproc/data_management/)、[Spark/YARN](https://services.rt.nyu.edu/docs/cloud/dataproc/computation/)。
+
+## 集群情况（2026-12-03 环境检查）
+
+| 项目 | 情况 | 对本项目的影响 |
+| --- | --- | --- |
+| 登录 | 用 NYU Google 账号打开 https://dataproc.hpc.nyu.edu/ssh，得到主节点 `nyu-dataproc-m` 上的终端；用户名为 `<NetID>_nyu_edu` | 所有命令在这个终端里运行 |
+| 软件 | Spark 3.5.3、Python 3.11；driver 和 executor 均有 pandas 2.1.4、pyarrow 16.1.0、yaml、requests；所有节点都是 UTC | 不需要另外打包 Python 环境 |
+| 网络 | 登录节点和 executor 都能访问 GDELT 和 GitHub | 用 `git clone` 拿代码；集群直接下载数据 |
+| HDFS 配额 | 空间 500 GB，**文件数 30 万个** | 输出改为每个分区一个文件 |
+| 节点 | 4 到 43 个（自动伸缩），每个 56 GB 内存、16 vCore | 空闲后第一个任务会等 3 到 5 分钟扩容，期间出现 `Initial job has not accepted any resources` 属于正常 |
+| Spark 默认值 | cluster 模式，每个任务 2 × 1 核 × 2 GB | 必须通过 `submit.sh` 提交：client 模式，默认 4 × 2 核 × 4 GB，可以用 `SPARK_EXECUTORS`、`SPARK_EXECUTOR_CORES`、`SPARK_EXECUTOR_MEMORY`、`SPARK_SHUFFLE_PARTITIONS` 覆盖 |
+
+## 第 0 步：拿到代码
+
+```bash
+git clone https://github.com/yuxiinz/gdelt-risk.git ~/gdelt-risk && cd ~/gdelt-risk
+```
+
+以后用 `git pull` 更新。如果是私有仓库，需要用 GitHub token 或 SSH key。路径中不要有空格。
+
+备用方式：在本机运行 `dataproc/package_code.sh`，生成 `dist/gdelt-risk-code.zip`，在网页终端里用 "Upload File" 上传后执行 `unzip -o`。
+
+## 第 1 步：环境检查
+
+```bash
+dataproc/check_env.sh            # → dataproc/env_report.txt
+```
+
+如果 executor 缺少依赖，运行 `dataproc/build_env.sh`（venv 加 venv-pack，之后 `submit.sh` 会自动分发）。如果 executor 不能访问外网，在命令前加 `SPARK_MASTER='local[*]'`，改在登录节点上下载。
+
+## 第 2 步：最小端到端（约 10 分钟，不需要上传数据）
+
+```bash
+dataproc/run_smoke.sh            # → dataproc/smoke_report.txt
+```
+
+1. 集群下载 2023-12-14 至 15 两天的 GDELT 到 HDFS；
+2. 在 YARN 上评分；
+3. 在登录节点上用 `local[2]` 再评一次；
+4. 两者逐点比较。
+
+**2026-12-03 结果：通过。**
+
+| 步骤 | 结果 | 耗时 |
+| --- | --- | --- |
+| 下载 | 768 个文件，45.7 万事件、124.8 万报道，0 缺失，HDFS 上 64 MB | 231 秒 |
+| YARN 评分 | 1,720 条地点关联、4,608 个分数点 | 237 秒 |
+| 登录节点 local[2] 评分 | 同上 | 200 秒 |
+| 比较 | 全部一致 | — |
+
+数据这么小时，时间主要花在固定开销上，所以单机更快。这可以作为基准测试的第一个数据点。
+
+## 第 3 步：一段有意义的区间
+
+```bash
+SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_month.sh 2023-11-01 2023-12-31   # → dataproc/month_report.txt
+```
+
+下载两个月数据（约 2 GB）写入 canonical 层，评分结果写到 `features_<START>_<END>`。如果 `dataproc/expected/<START>_<END>/` 存在，会自动与它逐点比较。仓库里带了 2023-11-01 至 12-31 的预期结果，由本机用切片数据算出：140 条 alert、140,544 个分数点。
+
+下载主要是在等网络，所以临时多要一些 executor 会更快。重跑同一区间只覆盖对应日期的分区。
+
+**状态：在集群上运行中。**
+
+## 容量
+
+每天约 30 MB（events 14 MB + mentions 16 MB），每年约 11 GB。2019 年至今约 87 GB，按 3 副本约 260 GB，在 500 GB 空间配额内；每个"流 × 日期"一个文件，8 年约 2.3 万个文件，在 30 万个的上限内。
+
+## 文件
+
+| 文件 | 作用 |
+| --- | --- |
+| `submit.sh` | spark-submit 封装：YARN client 模式、UTC、资源参数；如果存在 `env.tar.gz` 就一并分发 |
+| `check_env.sh`、`env_probe.py` | 第 1 步 |
+| `run_smoke.sh`、`compare_outputs.py` | 第 2 步；`compare_outputs.py` 可以与 pandas 参考结果（`--pandas-out`）或另一份 Spark 输出（`--spark-ref`）比较 |
+| `run_month.sh`、`expected/` | 第 3 步 |
+| `run_slice.sh` | 可选：把本机的切片数据传上去，与 pandas 参考实现比较 |
+| `build_env.sh`、`requirements-cluster.txt`、`package_code.sh` | 备用：打包 Python 环境、打包代码 |
+
+实时层（Kafka、Redis、MongoDB、scorer、dashboard）不在集群上运行，原因见 [docs/design.md](../docs/design.md) 第 6 节。
