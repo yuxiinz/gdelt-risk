@@ -1,0 +1,99 @@
+# 设计与关键决策
+
+本文描述**已经实现的系统**，以及每个决定背后的原因。原始提案和最初的架构草稿见 [background/](background/)。
+
+## 1. 架构
+
+```
+                    ┌──────────── 批处理层（NYU Dataproc：HDFS + YARN）──────────────┐
+GDELT 存档 ──► batch/ingest_spark.py ──► HDFS canonical 层 ──► batch/score_spark.py ──► 分数 / alert / 回测结果
+                                                                       │
+                                                         batch/bootstrap_live.py（快照）
+                                                                       ▼
+GDELT 每 15 分钟 ──► live/producer.py ──► Kafka ──► stream/scorer.py ──► Redis（当前状态）
+                    按顺序补齐、等迟到文件   单分区     Spark Streaming    MongoDB（历史、alert）
+                                                                       │
+                                                         serving/api.py + dashboard
+                    └──────────── 实时层（一台常开的机器：笔记本或小 VM）──────────────┘
+```
+
+| 原设计中的 pipeline | 实现 |
+| --- | --- |
+| P1 实时监测与报警 | `live/producer.py` → Kafka → `stream/scorer.py` → Redis / MongoDB |
+| P2 历史数据与基线 | `batch/ingest_spark.py`（存档）、`batch/score_spark.py`（分数、基线）、`batch/bootstrap_live.py`（交给实时层） |
+| P3 回测与评估 | `batch/score_spark.py` 一次批处理算出全部历史分数，再与 PortWatch disruption 匹配。只要规则只用 t 时刻之前的数据，这与逐条回放等价，而且快几个数量级 |
+
+三条路径（pandas 参考实现、Spark 批处理、实时 scorer）共用同一份规则代码 `common/scoring.py`，由 `tests/` 保证逐点一致（见第 5 节）。
+
+## 2. 评分规则（v2）
+
+规则和地点都在 `slice_red_sea/config.yaml` 中，按 `rules.version` 管理版本。输出按 `rules_version=` 分区，不同版本的结果可以并存。
+
+1. **事件筛选**：CAMEO 根类别 13、14、15、17、18、19、20，各有严重度权重（例如 20 为 1.0，13 为 0.3；143 罢工为 0.7，191 封锁为 1.0）。去掉 GDELT 事件日期比入库早 7 天以上的事件。
+2. **地点关联**，四种方式并行计算，便于比较：
+   - circle：50 km 半径，城市级编码；
+   - gazetteer：circle 加上 FeatureID 白名单，**这是主变体**；
+   - region：区域方框；
+   - region + country：方框加上国家级编码。
+3. **incident**：同一地点、同一 CAMEO 根类别、同一 actor 对，相邻事件间隔不超过 6 小时，合并为一个 incident。**权重取 incident 第一个事件的权重。**
+4. **报道计数**：(incident, URL) 第一次出现时算一篇新报道；同一 URL 超过 30 天未出现后再次出现，也算新报道。只统计已登记、且入库不超过 30 天的事件的报道。可用时间取报道所在的 15 分钟批次。
+5. **信号**：`S(t) = Σ s_i · ln(1 + n_i(t))`，n_i(t) 为过去 24 小时内的新报道数。另外计算 event 加权和只数 URL 两种信号作对照。
+6. **归一化**：`S_norm = S / factor`。factor 等于过去 24 小时全球事件量除以"前 28 天滚动值的中位数"（每天更新），下限 0.25。
+7. **基线**：每天 00:00 UTC，用前 28 天（不含最近 24 小时）的 `S_norm` 计算中位数和 1.4826 × MAD，σ 的下限为 ln 2。`z = (S_norm − μ) / σ`。
+8. **长期水平** `level_pct`：当前值在全部更早历史中的百分位。风险持续时不会像 z 那样回落。
+9. **报警**：z ≥ 3、且窗口内至少 2 个事件时触发；z 回落到 2 以下才重新武装（滞回）。
+10. **评估**：PortWatch 日流量的 3 日均值低于"前 8 周同一星期几"基线的 75%，连续至少 3 天，算一次 disruption；间隔不超过 7 天的两段合并。lead time 分别在起始前 14 天和 30 天两个窗口中计算。
+
+v0 → v1 → v2 的演变和原因见 [findings_red_sea.md](findings_red_sea.md#规则演变)。v2 的要点是：**每个定义都只能用 t 时刻之前的数据**。v1 中有三处会用到之后的数据：全期间中位数、incident 最大权重、无限期的 URL 去重。实时系统不可能复现这样的结果。
+
+## 3. 存储：每一种都对应具体的读取方
+
+| 存储 | 内容 | 谁读、为什么需要它 |
+| --- | --- | --- |
+| HDFS（Parquet） | canonical Events/Mentions（按 `stream=`、`dt=` 分区，每个分区一个文件）；`relevant_events`、`score_15min`、`alerts` | Spark 全量扫描：回测、基线、基准测试。数据量超过单机。原始 zip 不存，GDELT 本身就是永久存档 |
+| Kafka | 一个 topic、一个分区，消息分 `events`、`mentions`、`marker` 三种 | 多个消费者解耦；消费者失败后从 offset 续读；可以回放 |
+| Redis | 事件登记表、incident 链式状态、(单位, URL) 最后出现时间、每个分箱的计数、全球量、报警状态、当前排名；pub/sub 推送 alert | scorer 每批需要几千次毫秒级读写；可以从批处理快照重建，丢失不怕 |
+| MongoDB | 分数历史、alert 和证据、批次日志 | 夜间基线和长期水平需要历史；dashboard 按地点和时间范围查询；alert 是嵌套文档 |
+
+不存的数据：历史 raw zip、MongoDB 中的原始事件（与 HDFS 重复，也没有人查询）、全量 GKG（尚未使用）。
+
+## 4. 实现过程中发现的问题与对应设计
+
+| 问题 | 怎么发现的 | 设计 |
+| --- | --- | --- |
+| 三个 Kafka topic 之间没有顺序保证：Spark 按积压量分配每个 micro-batch 的读取额度，会先读到批次 t 的报道和 marker，后读到它的事件 | 实时等于批处理测试中有 13,864 处不一致 | 一个 topic、一个分区，总有序；收到 marker 才评分 |
+| PySpark 的 `collect()` 按**本机时区**转换 timestamp，无视 Spark 会话时区，事件被提前 5 小时登记 | 同一测试中有 2,178 处不一致 | 时间以 epoch 秒或 UTC 字符串离开 Spark；`dataproc/submit.sh` 强制所有节点使用 UTC |
+| 批处理规则会用到之后的数据（见第 2 节） | 设计实时链路时逐条核对 | 规则 v2 |
+| 处理失败重跑时会丢数据：Kafka chunk 先标记为已处理、后处理 | 冒烟测试中的一次失败 | 处理完成后才标记 |
+| 真实 GDELT 数据：批次时间戳可能早于当前时间发布；翻译流常常延迟一小时以上；`lastupdate` 中列出的文件下载仍是 404；有的文件迟到几分钟 | 第一次接入真实数据（2026-12-03） | producer 严格按顺序发布，等 4 个文件都到齐；超过 45 分钟宽限期仍缺的文件记为 missing |
+| NYU HDFS 配额除了 500 GB 空间，还限制**文件数 30 万个** | Dataproc 环境检查 | 每个"流 × 日期"分区只写一个文件，8 年约 2.3 万个 |
+| NYU Dataproc 默认用 cluster 部署模式，每个任务只有 2 × 1 核 × 2 GB | 同上 | `submit.sh` 改用 client 模式，默认 4 × 2 核 × 4 GB，可以调整 |
+
+**延迟与完整性的取舍**：宽限期短，分数及时，但会漏掉迟到的翻译文件；宽限期长，数据完整，但 dashboard 会落后。处理方式是 lambda 架构：实时层给出及时但可能不完整的分数；批处理层每晚基于完整存档重算，再通过快照刷新实时状态。
+
+## 5. 一致性保证（`tests/`）
+
+| 测试 | 保证什么 | 运行条件 |
+| --- | --- | --- |
+| `test_spark_matches_pandas.py`（5 项） | Spark 批处理与 pandas 参考实现逐点一致：地点关联、incident 分组、56 万个分数点、alert、summary | 切片数据 |
+| `test_live_matches_batch.py`（3 项） | 回放 36 天、3,456 个批次，经过 Kafka、Streaming、Redis、MongoDB，结果与批处理逐点一致 | Docker 服务 |
+| `test_warm_start.py`（3 项） | "批处理到 12-05 + 快照 + 实时续跑"等于一次批处理跑完；同时验证规则只用 t 时刻之前的数据 | Docker 服务 |
+| `test_ingest.py`（3 项） | 分布式下载与切片读取的文件、行数相同；用全量 canonical 数据评分，与用切片候选数据评分逐点一致 | `RUN_NETWORK_TESTS=1` |
+
+在 NYU Dataproc 上，`dataproc/run_smoke.sh` 用同样的比较方法验证 YARN 与 local 模式结果一致。
+
+## 6. 云上部署与团队协作
+
+**部署**：批处理层（HDFS 存档、评分、回测、基准测试）在 Dataproc 上。实时层不放在课程集群上：没有 Kafka，常驻的流处理任务会长期占用共享资源，浏览器 SSH 关闭后进程也会结束。实时层放在一台常开的机器上，与集群通过快照连接。
+
+**Redis** 与 scorer 放在同一台机器（低延迟，可以重建）。**MongoDB** 放在云上供全组共享，可以用课程提供的账号，用 `serving/check_mongo.py` 检查。实测每个分数文档约 220 字节，**一个序列一年约 8 MB**：免费档（512 MB）只够写主序列，对比变体留在 HDFS。连接串只放在环境变量里。
+
+**协作约定**：
+
+| 事项 | 约定 |
+| --- | --- |
+| 代码 | GitHub 仓库，每人在自己的分支上开发，合并前运行 `pytest tests/`；在集群上用 `git clone` 和 `git pull` 同步，不再上传 zip |
+| HDFS 原始数据 | 只由一个人下载一次，再用 ACL 开放读权限：`hdfs dfs -setfacl -R -m user:<队友>_nyu_edu:r-x <目录>`，上级目录加 `--x` |
+| 实验结果 | 每人使用自己的输出目录；改规则就改 `rules.version` |
+| 共享服务 | MongoDB 按用途分库（`gdelt_risk_demo` 只由一人写入，个人实验各用一个库）；Redis 和 Kafka 用个人前缀（`--redis-prefix`、`--topic-prefix`） |
+| 密钥 | 不提交到 git |
