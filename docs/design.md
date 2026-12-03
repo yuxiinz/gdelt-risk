@@ -97,9 +97,28 @@ On NYU Dataproc, `dataproc/run_smoke.sh` uses the same comparison to confirm tha
 - a long-running streaming job would hold shared executors indefinitely;
 - processes end when the browser SSH session closes.
 
-Instead, the speed layer runs on an always-on machine and connects to the cluster through snapshots.
+Instead, the speed layer runs on a PC (or a small cloud VM) that only needs to be on while it should score: after a restart the producer catches up in order.
 
-**Redis** runs on the same machine as the scorer: it needs low latency and can be rebuilt. **MongoDB** lives in the cloud so the whole team can share it; the course-provided account can be checked with `serving/check_mongo.py`. A score document measures about 220 bytes, so **one series for one year is about 8 MB**. A free tier (512 MB) therefore only fits the primary series, and the comparison variants stay in HDFS. Connection strings live in environment variables only.
+**Hand-off through MongoDB Atlas (decided 2026-12-03; implementation pending).** The cluster cannot reach the PC and the PC cannot read HDFS, so the two meet in an Atlas M0 cluster (512 MB), which both can reach:
+
+```
+GDELT archive ─▶ cluster: HDFS canonical ─▶ Spark scoring / backtest ─▶ publish (driver only) ─┐
+PortWatch ─────▶ cluster: daily traffic, disruption labels ─────────────────────────────────────┤
+                                                                                                 ▼
+GDELT 15-min feed ─▶ PC: producer ─▶ Kafka ─▶ scorer ─▶ Redis           Atlas: snapshot, scores, alerts, traffic
+                                                   └──── appends ───────▶        ▲
+                                    PC: API + dashboard ◀── reads ──────────────┘ (and Redis for ranking / SSE)
+```
+
+- **The cluster publishes from the driver (master node) only**, so the Atlas access list holds one cluster IP instead of the changing executor IPs. A few hundred MB is small enough for one writer.
+- **Batch overwrites live.** Score documents are keyed by series and time; live points are marked `source: live` and replaced when the cluster republishes the same times with complete data (late GDELT files).
+- **Snapshot as of T**: the PC loads the latest snapshot into Redis, then replays from T to now from the GDELT archive. A new snapshot means reset and replay, which is deterministic (the warm-start test checks exactly this).
+- **The course MongoDB account cannot be used**: its host only resolves inside the course JupyterHub, so neither the PC nor the cluster can reach it.
+- **Measured 2026-12-03**: Atlas reachable from the PC and from the Dataproc master (after adding the master's egress IP); 1,000 score documents written in about 2.9 s; an indexed range read of 1,000 in 13 to 29 ms.
+
+**Storage budget.** One document per 15-minute point is about 220 bytes, i.e. **8 MB per series-year**. Planned scope: 10 locations × about 5 years. Scores will be stored as **one document per series per day** holding the 96 values as arrays (about 1.6 MB per series-year, still updated every 15 minutes). This fits the primary variant's three signals plus the circle variant at full 15-minute resolution, the alerts, the PortWatch traffic and the snapshot in roughly 360 MB, leaving headroom for live appends. All other variants stay in HDFS.
+
+**Redis** runs on the same machine as the scorer: it needs low latency and can be rebuilt from a snapshot. Connection strings live in environment variables or `.env` only.
 
 **Team conventions**
 
