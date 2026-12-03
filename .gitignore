@@ -1,0 +1,27 @@
+# Python and tooling
+.venv/
+**/.venv/
+__pycache__/
+.pytest_cache/
+.DS_Store
+.claude/
+
+# Data and run state (all reproducible; see README "复现")
+slice_red_sea/data/
+slice_red_sea/logs/
+live/data/
+live/run/
+live/state/
+stream/checkpoints/
+serving/demo_run/
+
+# Cluster artefacts
+dist/
+dataproc/venv/
+dataproc/env.tar.gz
+dataproc/*_report.txt
+dataproc/*_out/
+dataproc/config_*.yaml
+
+# Secrets
+.env
