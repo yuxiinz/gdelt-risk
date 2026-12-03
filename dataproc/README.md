@@ -83,6 +83,7 @@ SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_month.sh 2023-11-01 2023-1
 | `check_env.sh`, `env_probe.py` | Step 1 |
 | `run_smoke.sh`, `compare_outputs.py` | Step 2; `compare_outputs.py` compares against the pandas reference (`--pandas-out`) or another Spark output (`--spark-ref`) |
 | `run_month.sh`, `expected/` | Step 3 |
+| `diagnose_diff.py` | When a comparison fails: which events and score points differ, by location, variant and day |
 | `run_slice.sh` | Optional: upload the local case-study data and compare with the pandas reference |
 | `build_env.sh`, `requirements-cluster.txt`, `package_code.sh` | Fallbacks: package a Python environment, package the code |
 

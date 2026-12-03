@@ -79,6 +79,7 @@ SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_month.sh 2023-11-01 2023-1
 | `check_env.sh`、`env_probe.py` | 第 1 步 |
 | `run_smoke.sh`、`compare_outputs.py` | 第 2 步；`compare_outputs.py` 可以与 pandas 参考结果（`--pandas-out`）或另一份 Spark 输出（`--spark-ref`）比较 |
 | `run_month.sh`、`expected/` | 第 3 步 |
+| `diagnose_diff.py` | 比较失败时用：按地点、变体、日期列出哪些事件和分数点不一致 |
 | `run_slice.sh` | 可选：把本机的切片数据传上去，与 pandas 参考实现比较 |
 | `build_env.sh`、`requirements-cluster.txt`、`package_code.sh` | 备用：打包 Python 环境、打包代码 |
 
