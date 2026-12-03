@@ -11,7 +11,9 @@ consumer can read batch t's mentions or marker before its events (seen in testin
 Spark splits each micro-batch's quota across topics by backlog). Other consumers
 (archive, embeddings) subscribe to the same topic in their own group and filter by kind.
 
-Per batch the order is: events (english, translated) -> flush -> mentions -> flush -> marker.
+Per batch the order is: events (each configured stream) -> flush -> mentions -> flush -> marker.
+Streams come from the config's `streams` key (default both); the marker lists them and its
+global_events counts only those streams, so the scorer can refuse a mismatched producer.
 
 Modes:
   live    Poll GDELT's lastupdate.txt. Publish every batch after the last published one,
@@ -37,6 +39,7 @@ from pathlib import Path
 
 import pandas as pd
 import requests
+import yaml
 from kafka import KafkaProducer
 from kafka.admin import KafkaAdminClient, NewTopic
 from kafka.errors import TopicAlreadyExistsError
@@ -44,7 +47,7 @@ from kafka.errors import TopicAlreadyExistsError
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from common.gdelt import (EVENT_COLUMNS, EVENT_KEEP, MENTION_COLUMNS, MENTION_KEEP,  # noqa: E402
-                          STAMP_FORMAT, STREAMS, fetch_table, latest_stamp, stamp_after)
+                          STAMP_FORMAT, STREAMS, config_streams, fetch_table, latest_stamp, stamp_after)
 
 CHUNK = 1500   # rows per message; keeps messages well under Kafka's 1 MB default
 
@@ -70,7 +73,7 @@ def build_producer(bootstrap: str) -> KafkaProducer:
 
 def publish_batch(producer: KafkaProducer, topic: str, stamp: str,
                   events: dict[str, pd.DataFrame], mentions: dict[str, pd.DataFrame],
-                  global_events: int, missing: list[str]) -> int:
+                  global_events: int, missing: list[str], streams: list[str]) -> int:
     sent = 0
     for table, frames, keep in (("events", events, EVENT_KEEP), ("mentions", mentions, MENTION_KEEP)):
         for stream, frame in frames.items():
@@ -83,7 +86,7 @@ def publish_batch(producer: KafkaProducer, topic: str, stamp: str,
                 sent += len(chunk)
         producer.flush()   # all events of the batch are durable before any mention / the marker
     producer.send(topic, key=stamp.encode(), value=json.dumps({
-        "kind": "marker", "stamp": stamp, "global_events": int(global_events), "missing": missing,
+        "kind": "marker", "stamp": stamp, "global_events": int(global_events), "missing": missing, "streams": streams,
         "produced_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}).encode())
     producer.flush()
     return sent
@@ -99,29 +102,32 @@ def publish_batch(producer: KafkaProducer, topic: str, stamp: str,
 # So a 404 is NOT "missing" until the batch is older than --grace-minutes. Batches are
 # published strictly in order; a batch waits until all four files are there or the grace
 # period has passed, then goes out with the still-absent files listed in `missing`.
+# With streams: [english] the translated files are never waited for.
 
-FILES = [(stream, prefix, table) for stream, prefix in STREAMS.items() for table in ("export", "mentions")]
+
+def files_for(streams: list[str]) -> list[tuple[str, str, str]]:
+    return [(stream, STREAMS[stream], table) for stream in streams for table in ("export", "mentions")]
 
 
 def stamp_time(stamp: str) -> datetime:
     return datetime.strptime(stamp, STAMP_FORMAT).replace(tzinfo=timezone.utc)
 
 
-def try_batch(session: requests.Session, stamp: str, cache: dict, grace: timedelta):
+def try_batch(session: requests.Session, stamp: str, cache: dict, grace: timedelta, files: list):
     """Fetch what is not cached yet. Returns the batch when complete or past grace, else None."""
-    todo = [job for job in FILES if (stamp, job) not in cache]
+    todo = [job for job in files if (stamp, job) not in cache]
     with ThreadPoolExecutor(4) as pool:
         frames = list(pool.map(lambda job: fetch_table(
             session, stamp, job[1], job[2], EVENT_COLUMNS if job[2] == "export" else MENTION_COLUMNS), todo))
     for job, frame in zip(todo, frames):
         if frame is not None:
             cache[(stamp, job)] = frame
-    absent = [job for job in FILES if (stamp, job) not in cache]
+    absent = [job for job in files if (stamp, job) not in cache]
     overdue = datetime.now(timezone.utc) - stamp_time(stamp) > grace
     if absent and not overdue:
         return None
     events, mentions, global_events = {}, {}, 0
-    for stream, prefix, table in FILES:
+    for stream, prefix, table in files:
         columns = EVENT_COLUMNS if table == "export" else MENTION_COLUMNS
         frame = cache.pop((stamp, (stream, prefix, table)), pd.DataFrame(columns=columns))
         if table == "export":
@@ -132,23 +138,24 @@ def try_batch(session: requests.Session, stamp: str, cache: dict, grace: timedel
     return events, mentions, global_events, [f"{s}.{t}" for s, _, t in absent]
 
 
-def run_live(args, producer, topic) -> None:
+def run_live(args, producer, topic, streams: list[str]) -> None:
+    files = files_for(streams)
     state = Path(args.state)
     session = requests.Session()
     grace = timedelta(minutes=args.grace_minutes)
     cache: dict = {}
     while True:
         try:
-            latest = max(latest_stamp(session, stream) for stream in STREAMS)
+            latest = max(latest_stamp(session, stream) for stream in streams)
             last = state.read_text().strip() if state.exists() else stamp_after(latest, -1)
             stamp = stamp_after(last)
             while stamp <= latest:
-                batch = try_batch(session, stamp, cache, grace)
+                batch = try_batch(session, stamp, cache, grace, files)
                 if batch is None:
                     print(f"{stamp}: waiting for files (not yet {args.grace_minutes} min old)", flush=True)
                     break
                 events, mentions, global_events, missing = batch
-                sent = publish_batch(producer, topic, stamp, events, mentions, global_events, missing)
+                sent = publish_batch(producer, topic, stamp, events, mentions, global_events, missing, streams)
                 state.parent.mkdir(parents=True, exist_ok=True)
                 state.write_text(stamp)
                 lag = (datetime.now(timezone.utc) - stamp_time(stamp)).total_seconds() / 60
@@ -162,11 +169,11 @@ def run_live(args, producer, topic) -> None:
 
 # ---------------------------------------------------------------- replay
 
-def run_replay(args, producer, topic) -> None:
+def run_replay(args, producer, topic, streams: list[str]) -> None:
     data = Path(args.data)
     lo = args.start.replace("-", "") + "000000"
     hi = (datetime.fromisoformat(args.end) + timedelta(days=1)).strftime(STAMP_FORMAT)
-    window = [("batch", ">=", lo), ("batch", "<", hi)]
+    window = [("batch", ">=", lo), ("batch", "<", hi), ("stream", "in", streams)]
     events = pd.read_parquet(data / "candidates" / "events", filters=window)
     mentions = pd.read_parquet(data / "candidates" / "mentions", filters=window)
     counts = pd.read_parquet(data / "counts" / "events", filters=window)
@@ -180,10 +187,10 @@ def run_replay(args, producer, topic) -> None:
 
     stamp, n, began = lo, 0, time.time()
     while stamp < hi:
-        ev = {s: ev_groups.get((stamp, s), empty_e) for s in STREAMS}
-        mn = {s: mn_groups.get((stamp, s), empty_m) for s in STREAMS}
+        ev = {s: ev_groups.get((stamp, s), empty_e) for s in streams}
+        mn = {s: mn_groups.get((stamp, s), empty_m) for s in streams}
         publish_batch(producer, topic, stamp, ev, mn, int(global_by_stamp.get(stamp, 0)),
-                      list(missing_by_stamp.get(stamp, [])))
+                      list(missing_by_stamp.get(stamp, [])), streams)
         n += 1
         if n % 500 == 0:
             print(f"replayed {n} batches up to {stamp} ({n / (time.time() - began):.0f}/s)", flush=True)
@@ -196,6 +203,8 @@ def run_replay(args, producer, topic) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("mode", choices=["live", "replay"])
+    parser.add_argument("--config", help="the scorer's config; its `streams` key picks the GDELT streams "
+                        "(default: both)")
     parser.add_argument("--bootstrap", default="localhost:9092")
     parser.add_argument("--topic-prefix", default="gdelt")
     parser.add_argument("--state", default=str(ROOT / "live" / "state" / "last_stamp.txt"))
@@ -208,11 +217,16 @@ def main() -> None:
     parser.add_argument("--pace", type=float, default=0.0, help="replay: seconds to sleep between batches")
     args = parser.parse_args()
 
+    streams = config_streams(yaml.safe_load(Path(args.config).read_text()) if args.config else {})
+    print(f"streams: {', '.join(streams)}", flush=True)
     ensure_topics(args.bootstrap, args.topic_prefix)
     producer = build_producer(args.bootstrap)
     topic = topic_name(args.topic_prefix)
     try:
-        run_live(args, producer, topic) if args.mode == "live" else run_replay(args, producer, topic)
+        if args.mode == "live":
+            run_live(args, producer, topic, streams)
+        else:
+            run_replay(args, producer, topic, streams)
     finally:
         producer.close()
 

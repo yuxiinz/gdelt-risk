@@ -53,6 +53,6 @@ echo "3/4 live scorer (log: $RUN/scorer.log)"
 nohup $PY stream/scorer.py --config $CONFIG --checkpoint $RUN/checkpoint --trigger-seconds 30 \
   > $RUN/scorer.log 2>&1 & echo $! > $RUN/scorer.pid
 echo "4/4 producer, live GDELT feed from $UNTIL (log: $RUN/producer.log)"
-nohup $PY live/producer.py live --state $RUN/last_stamp.txt --poll-seconds 60 \
+nohup $PY live/producer.py live --config $CONFIG --state $RUN/last_stamp.txt --poll-seconds 60 \
   > $RUN/producer.log 2>&1 & echo $! > $RUN/producer.pid
 echo "dashboard: RISK_CONFIG=$CONFIG RISK_TRAFFIC=$D/portwatch_daily.parquet $PY -m uvicorn serving.api:app --port 8000"

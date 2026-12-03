@@ -67,11 +67,13 @@ Deliberately not stored: historical raw zips; raw events in MongoDB (they duplic
 | PySpark's `collect()` converts timestamps using the **machine's time zone**, ignoring the session time zone, so events were registered 5 hours early | 2,178 mismatches in the same test | Times leave Spark as epoch seconds or UTC strings; `dataproc/submit.sh` forces UTC on every node |
 | Batch rules used later data (section 2) | Checking each rule while designing the live path | Rules v2 |
 | A failed micro-batch could lose data, because Kafka chunks were marked as applied before they were processed | One failed smoke test | Chunks are marked applied only after processing |
-| The real GDELT feed: batch stamps can be published before their wall-clock time; the translated feed often lags by more than an hour; files listed in `lastupdate` can still return 404; some files arrive minutes late | First run on the real feed (2026-12-03) | The producer publishes strictly in order and waits until all four files are available; a file still missing after a 45-minute grace period is recorded as missing |
+| The real GDELT feed: batch stamps can be published before their wall-clock time; the translated feed often lags by more than an hour; files listed in `lastupdate` can still return 404; some files arrive minutes late | First run on the real feed (2026-12-03) | The producer publishes strictly in order and waits until all files of the configured streams are available; a file still missing after a 45-minute grace period is recorded as missing |
 | Besides 500 GB of space, the NYU HDFS quota limits each user to **300,000 files** | Dataproc environment check | One file per (stream, day) partition: about 23,000 files for 8 years |
 | NYU Dataproc defaults to cluster deploy mode with 2 executors × 1 core × 2 GB per job | Same check | `submit.sh` uses client mode with 4 × 2 cores × 4 GB by default, adjustable |
 
-**Latency versus completeness.** A short grace period gives timely scores but drops late translated files; a long one gives complete data but makes the dashboard lag. The answer is a lambda architecture:
+**Latency versus completeness.** A short grace period gives timely scores but drops late translated files; a long one gives complete data but makes the dashboard lag. Two levers address this:
+- **`streams` in the config** chooses the GDELT streams for every component (batch, snapshot, producer, live scorer). With `[english]` the live path never waits for the translated feed, so a batch is scored minutes after GDELT publishes it instead of up to an hour later. The cost is non-English coverage: about 25% of Bab el-Mandeb's and 50% of Suez's relevant events in the case study. On that case, English only left the lead times unchanged (circle 21.6 days, gazetteer 28.9 vs 28.8) and changed quiet-period false alarms by at most one for Bab el-Mandeb. The live config uses English only; the case study keeps both, and the full backtest compares the two per location. The marker carries the producer's streams and the scorer refuses a mismatch, because the global volume used for normalisation depends on them.
+- a lambda architecture:
 - the speed layer gives timely but possibly incomplete scores;
 - the batch layer recomputes from the complete archive every night and refreshes the live state through a snapshot.
 
@@ -80,9 +82,10 @@ Deliberately not stored: historical raw zips; raw events in MongoDB (they duplic
 | Test | What it guarantees | Requires |
 | --- | --- | --- |
 | `test_spark_matches_pandas.py` (5 tests) | The Spark batch job matches the pandas reference: location matches, incident grouping, 562k score points, alerts, summary | Case-study data |
-| `test_live_matches_batch.py` (3 tests) | A replay of 36 days (3,456 batches) through Kafka, Spark Streaming, Redis and MongoDB matches batch point by point | Docker services |
+| `test_live_matches_batch.py` (3 tests × 2 stream settings) | A replay of 36 days (3,456 batches) through Kafka, Spark Streaming, Redis and MongoDB matches batch point by point, with both streams and with English only | Docker services |
 | `test_warm_start.py` (3 tests) | Batch up to Dec 5 + snapshot + live continuation equals one batch run over the whole period; this also confirms the rules use only data available at time t | Docker services |
 | `test_ingest.py` (3 tests) | The distributed downloader reads the same files and rows as the case study, and scoring the full canonical data matches scoring the case-study candidates | `RUN_NETWORK_TESTS=1` |
+| `test_streams.py` (3 tests) | With `streams: [english]`, pandas and Spark still agree point by point, and the English-only inputs are a strict subset of the two-stream inputs; `test_live_matches_batch.py` runs for both settings | Slice data |
 | `test_config.py` (3 tests) | The case-study download box contains every location circle and region box (a box ending at 32°E silently dropped Suez events; found by the cluster run) | — |
 
 On NYU Dataproc, `dataproc/run_smoke.sh` uses the same comparison to confirm that YARN and local mode give identical results.

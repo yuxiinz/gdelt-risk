@@ -32,6 +32,7 @@ import pandas as pd
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from common.gdelt import config_streams  # noqa: E402
 from common.scoring import (add_baseline, evaluate, find_alerts, global_factor,  # noqa: E402
                             haversine_km, normalise)
 
@@ -46,15 +47,16 @@ def load_config(path: Path) -> dict:
     return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
-def period_filter(period: dict) -> list[tuple]:
-    """Only batches inside the period are inputs, like a live system started at period start."""
+def period_filter(period: dict, streams: list[str]) -> list[tuple]:
+    """Only batches inside the period, from the configured streams, are inputs,
+    like a live system started at period start."""
     lo = period["start"].replace("-", "") + "000000"
     hi = (pd.Timestamp(period["end"]) + pd.Timedelta(days=1)).strftime("%Y%m%d%H%M%S")
-    return [("batch", ">=", lo), ("batch", "<", hi)]
+    return [("batch", ">=", lo), ("batch", "<", hi), ("stream", "in", streams)]
 
 
-def load_events(rules: dict, period: dict) -> pd.DataFrame:
-    events = pd.read_parquet(DATA / "candidates" / "events", filters=period_filter(period))
+def load_events(rules: dict, period: dict, streams: list[str]) -> pd.DataFrame:
+    events = pd.read_parquet(DATA / "candidates" / "events", filters=period_filter(period, streams))
     events["stream"] = events["stream"].astype(str)
     events["event_id"] = pd.to_numeric(events["GLOBALEVENTID"], errors="coerce").astype("int64")
     events["lat"] = pd.to_numeric(events["ActionGeo_Lat"], errors="coerce")
@@ -179,8 +181,8 @@ def build_signals(tied: pd.DataFrame, mentions: pd.DataFrame, grid: pd.DatetimeI
     return pd.concat(out, ignore_index=True)
 
 
-def global_rows_per_bin(grid: pd.DatetimeIndex) -> np.ndarray:
-    counts = pd.read_parquet(DATA / "counts" / "events")
+def global_rows_per_bin(grid: pd.DatetimeIndex, streams: list[str]) -> np.ndarray:
+    counts = pd.read_parquet(DATA / "counts" / "events", filters=[("stream", "in", streams)])
     counts = counts[counts["rows"] > 0]
     counts["time"] = pd.to_datetime(counts["batch"], format="%Y%m%d%H%M%S")
     return counts.groupby("time")["rows"].sum().reindex(grid, fill_value=0).to_numpy()
@@ -197,14 +199,15 @@ def main() -> None:
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
 
-    events = load_events(rules, config["period"])
+    streams = config_streams(config)
+    events = load_events(rules, config["period"], streams)
     tied = assign_locations(events, config)
     tied = assign_incidents(tied, rules)
     tied.to_parquet(out / "relevant_events.parquet", index=False)
     print(tied.groupby(["location_id", "loc_variant"]).agg(events=("event_id", "size"), incidents=("incident", "nunique")))
 
     mentions = pd.read_parquet(DATA / "candidates" / "mentions", columns=["GLOBALEVENTID", "MentionIdentifier", "batch"],
-                               filters=period_filter(config["period"]))
+                               filters=period_filter(config["period"], streams))
     mentions = pd.DataFrame({
         "event_id": pd.to_numeric(mentions["GLOBALEVENTID"], errors="coerce").astype("int64"),
         "url": mentions["MentionIdentifier"],
@@ -215,7 +218,7 @@ def main() -> None:
     signals = build_signals(tied, mentions, grid, rules)
 
     window = int(pd.Timedelta(hours=rules["window_hours"]) / BIN)
-    factor = global_factor(global_rows_per_bin(grid), grid.to_numpy(), window, rules)
+    factor = global_factor(global_rows_per_bin(grid, streams), grid.to_numpy(), window, rules)
     scored, alert_rows, summary = [], [], []
     disruptions = pd.read_csv(DATA / "disruptions.csv", parse_dates=["start", "end"])
     for key, frame in signals.groupby(["location_id", "loc_variant", "signal"], sort=False):

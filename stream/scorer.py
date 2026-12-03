@@ -33,7 +33,7 @@ from pyspark.sql import types as T
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from batch.score_spark import assign_locations, locations_frame, prepare_events, ship_common  # noqa: E402
-from common.gdelt import EVENT_KEEP, MENTION_KEEP  # noqa: E402
+from common.gdelt import EVENT_KEEP, MENTION_KEEP, STREAMS, config_streams  # noqa: E402
 from live.producer import ensure_topics  # noqa: E402
 from stream.state import LiveState  # noqa: E402
 
@@ -47,7 +47,8 @@ def envelope(fields: list[str]) -> T.StructType:
                          T.StructField("rows", T.ArrayType(row))])
 
 
-MARKER = T.StructType([T.StructField("stamp", T.StringType()), T.StructField("global_events", T.LongType())])
+MARKER = T.StructType([T.StructField("stamp", T.StringType()), T.StructField("global_events", T.LongType()),
+                       T.StructField("streams", T.ArrayType(T.StringType()))])
 
 
 def build_session(shuffle_partitions: int) -> SparkSession:
@@ -72,6 +73,7 @@ class Handler:
     def __init__(self, spark: SparkSession, config: dict, state: LiveState) -> None:
         self.spark, self.config, self.state = spark, config, state
         self.rules = config["rules"]
+        self.streams = config_streams(config)
         self.locations = locations_frame(spark, config).cache()
         self.scored = 0
         self.pending: list[str] = []
@@ -122,9 +124,16 @@ class Handler:
                     mentions_by_stamp[row.stamp].append((row.event_id, row.url))
             mentions.unpersist()
 
-        markers = {r.stamp: r.global_events for r in
-                   frame.where(F.col("kind") == "marker")
-                   .select(F.from_json("value", MARKER).alias("m")).select("m.*").collect()}
+        markers = {}
+        for r in (frame.where(F.col("kind") == "marker")
+                  .select(F.from_json("value", MARKER).alias("m")).select("m.*").collect()):
+            # The global volume in the marker covers the producer's streams; scoring it against
+            # another stream set would silently change every normalised score.
+            produced = list(r.streams) if r.streams is not None else list(STREAMS)
+            if produced != self.streams:
+                raise RuntimeError(f"batch {r.stamp} was produced from streams {produced}, but this scorer's "
+                                   f"config says {self.streams}; start the producer with the same --config")
+            markers[r.stamp] = r.global_events
         frame.unpersist()
 
         for stamp in sorted(set(tied_by_stamp) | set(mentions_by_stamp) | set(markers)):

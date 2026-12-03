@@ -6,13 +6,15 @@
 
 每个 GDELT 15 分钟批次按以下顺序发布到 Kafka 的 `<prefix>.batches`（一个分区，保证总有序）：
 
-1. events（英文、翻译）分块消息，每条最多 1,500 行，gzip 压缩；
+1. 配置项 `streams` 中每条流（英文、翻译）的 events 分块消息，每条最多 1,500 行，gzip 压缩；
 2. mentions 分块消息；
-3. 一条 `marker`：`{stamp, global_events, missing}`。
+3. 一条 `marker`：`{stamp, global_events, missing, streams}`。marker 中的 `streams` 与 scorer 自己的配置不一致时，scorer 会拒绝处理。
+
+用 `--config` 传入与 scorer 相同的配置，两边才会使用同样的流（不传时默认两条流）。
 
 | 模式 | 用途 |
 | --- | --- |
-| `live` | 轮询 `lastupdate.txt`，从 `--state` 中记录的最后一个批次之后**按顺序**补齐。一个批次要等 4 个文件都能下载才发布；超过 `--grace-minutes`（默认 45 分钟）仍缺的文件记为 missing |
+| `live` | 轮询 `lastupdate.txt`，从 `--state` 中记录的最后一个批次之后**按顺序**补齐。一个批次要等所配置的流的文件都能下载才发布；超过 `--grace-minutes`（默认 45 分钟）仍缺的文件记为 missing |
 | `replay --start --end [--pace]` | 用 `--data` 中的历史数据发送同样格式的消息，用于演示和测试 |
 
 ## 接入真实 GDELT
@@ -35,4 +37,4 @@ unset RISK_CONFIG RISK_DATA
 - `lastupdate` 中列出的文件，下载时仍可能是 404；
 - 有的文件会迟到几分钟。
 
-因此有了"按顺序发布 + 宽限期"的规则。端到端延迟主要取决于 GDELT 翻译流，而不是本系统；迟到的数据由每晚批处理加快照来补（见 [docs/design.md](../docs/design.zh.md) 第 4 节）。
+因此有了"按顺序发布 + 宽限期"的规则。使用两条流时，端到端延迟（约 45 分钟）主要取决于 GDELT 翻译流，而不是本系统，所以 `config_live.yaml` 改为 `streams: [english]`（取舍见 [docs/design.md](../docs/design.zh.md) 第 4 节）；迟到的数据由每晚批处理加快照来补（见 [docs/design.md](../docs/design.zh.md) 第 4 节）。

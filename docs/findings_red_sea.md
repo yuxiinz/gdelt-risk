@@ -47,6 +47,7 @@ The full comparison of the three signals (incident-weighted, event-weighted, pla
 6. **A 14-day matching window is too short.** Several of the cleanest circle alerts came 15 to 22 days before traffic fell, outside the window. Results are therefore reported for both a 14-day and a 30-day window.
 7. **Non-local causes reach downstream locations through the coverage.** Suez's peak on Dec 18 comes from reports on the Red Sea attacks that mention the Suez Canal, 25 days before Suez traffic fell.
 8. **Traffic labels are only good for onsets.** After about five weeks the traffic baseline absorbs the new low level, and the disruption is declared "over" on Jan 23.
+9. **English alone is enough for this case, so the live path can skip the translated feed's lag.** Translated articles carry about 25% of Bab el-Mandeb's and 50% of Suez's relevant events. Scored from the English stream only, the incident signal keeps its lead times (Bab circle 21.6 days, gazetteer 28.9 vs 28.8 days) and Bab el-Mandeb's quiet-period false alarms change by at most one (gazetteer 4 → 5). Suez's region match even loses false alarms (9 → 5), likely because the 1973-war retrospectives came largely through the Arabic press. The Red Sea crisis was heavily covered in English, so this needs checking per location in the full backtest (e.g. Shanghai, Odesa, Panama).
 
 ## Spot check
 

@@ -17,6 +17,11 @@ candidate_filter:
   lon: [31.0, 52.0]
   name_patterns: ["Red Sea", "Aden", "Mandab", "Mandeb", "Hodeidah", "Hudaydah", "Suez"]
 
+# GDELT streams the scores use. english alone avoids the translated feed's lag in the live
+# path (often 15-60+ min) but drops non-English coverage (about 25% of Bab el-Mandeb and 50%
+# of Suez relevant events in this slice). Every component reads this key.
+streams: [english, translated]
+
 locations:
   - id: bab_el_mandeb
     name: Bab el-Mandeb Strait

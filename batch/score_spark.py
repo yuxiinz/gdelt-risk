@@ -44,6 +44,7 @@ from pyspark.sql import types as T
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from common.gdelt import config_streams  # noqa: E402
 from common.scoring import add_baseline, evaluate, find_alerts, global_factor, normalise  # noqa: E402
 
 BIN_SECONDS = 15 * 60
@@ -216,11 +217,11 @@ def build_signals(mentions: DataFrame, tied: DataFrame, start: datetime, n_bins:
 
 
 def global_factor_frame(spark: SparkSession, counts_path: str, start: datetime, n_bins: int, window: int,
-                        rules: dict) -> DataFrame:
+                        rules: dict, streams: list[str]) -> DataFrame:
     """Global events per 15-minute bin are aggregated in Spark (one row per GDELT batch file);
     the resulting n_bins-long series goes through the shared causal normalisation."""
     start_epoch = int((start - datetime(1970, 1, 1)).total_seconds())
-    counts = (spark.read.parquet(counts_path).where(F.col("rows") > 0)
+    counts = (spark.read.parquet(counts_path).where((F.col("rows") > 0) & F.col("stream").isin(*streams))
               .withColumn("bin", F.floor((F.to_timestamp("batch", "yyyyMMddHHmmss").cast("long") - start_epoch)
                                          / BIN_SECONDS))
               .groupBy("bin").agg(F.sum("rows").alias("rows"))).toPandas()
@@ -294,7 +295,8 @@ def main() -> None:
     # Only batches inside the period are inputs, like a live system started at period start.
     lo = period["start"].replace("-", "") + "000000"
     hi = (datetime.fromisoformat(period["end"]) + timedelta(days=1)).strftime("%Y%m%d%H%M%S")
-    in_period = (F.col("batch") >= lo) & (F.col("batch") < hi)
+    streams = config_streams(config)
+    in_period = (F.col("batch") >= lo) & (F.col("batch") < hi) & F.col("stream").isin(*streams)
     events = prepare_events(spark.read.parquet(args.events).where(in_period), rules)
     tied = assign_incidents(assign_locations(events, locations_frame(spark, config), rules), rules).cache()
     # few output files: the NYU HDFS quota counts files (300k), not only bytes
@@ -305,7 +307,7 @@ def main() -> None:
                         F.col("MentionIdentifier").alias("url"),
                         F.to_timestamp("batch", "yyyyMMddHHmmss").alias("available")))
     signals = build_signals(mentions, tied, start, n_bins, window, rules)
-    factor = global_factor_frame(spark, args.counts, start, n_bins, window, rules)
+    factor = global_factor_frame(spark, args.counts, start, n_bins, window, rules, streams)
     start_epoch = int((start - datetime(1970, 1, 1)).total_seconds())
     series = (signals.join(F.broadcast(factor), "bin")
               .withColumn("S_norm", F.lit(None).cast("double"))   # set per series by normalise()

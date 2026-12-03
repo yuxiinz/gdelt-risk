@@ -6,13 +6,15 @@ English · [中文](README.zh.md)
 
 Each GDELT 15-minute batch is published to the Kafka topic `<prefix>.batches` (one partition, so the order is total) in this order:
 
-1. events (English, translated) as chunk messages, up to 1,500 rows each, gzip-compressed;
+1. events of each stream in the config's `streams` (English, translated) as chunk messages, up to 1,500 rows each, gzip-compressed;
 2. mentions as chunk messages;
-3. one `marker`: `{stamp, global_events, missing}`.
+3. one `marker`: `{stamp, global_events, missing, streams}`. The scorer refuses a marker whose `streams` differ from its own config.
+
+Pass `--config` with the scorer's config so both use the same streams (default without it: both).
 
 | Mode | Use |
 | --- | --- |
-| `live` | Polls `lastupdate.txt` and catches up **in order** from the last batch recorded in `--state`. A batch is published only when all four of its files can be downloaded; a file still missing after `--grace-minutes` (default 45) is recorded as missing |
+| `live` | Polls `lastupdate.txt` and catches up **in order** from the last batch recorded in `--state`. A batch is published only when all files of the configured streams can be downloaded; a file still missing after `--grace-minutes` (default 45) is recorded as missing |
 | `replay --start --end [--pace]` | Sends historical data from `--data` in the same message format, for demos and tests |
 
 ## Running on the real GDELT feed
@@ -35,4 +37,4 @@ The first run on the real feed (2026-12-03) showed that:
 - files listed in `lastupdate` can still return 404;
 - some files arrive minutes late.
 
-That is why batches are published in order with a grace period. End-to-end latency is set mostly by GDELT's translated feed, not by this system. Late data is filled in by the nightly batch run and snapshot (see [docs/design.md](../docs/design.md), section 4).
+That is why batches are published in order with a grace period. With both streams, end-to-end latency was set mostly by GDELT's translated feed, not by this system (about 45 minutes); `config_live.yaml` therefore uses `streams: [english]` (see [docs/design.md](../docs/design.md), section 4, for the trade-off). Late data is filled in by the nightly batch run and snapshot (see [docs/design.md](../docs/design.md), section 4).

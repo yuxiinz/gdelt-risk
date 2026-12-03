@@ -17,6 +17,19 @@ import requests
 BASE_URL = "https://data.gdeltproject.org/gdeltv2/"
 STREAMS = {"english": "", "translated": "translation."}
 
+
+def config_streams(config: dict) -> list[str]:
+    """GDELT streams the scores are built from: config key `streams`, default both.
+
+    English only removes the translated feed's lag (often 15-60+ min) from the live path at
+    the cost of non-English coverage. Every component (batch, snapshot, producer, live
+    scorer) reads the same key, so live == batch still holds for either choice."""
+    chosen = list(config.get("streams", list(STREAMS)))
+    unknown = sorted(set(chosen) - set(STREAMS))
+    if unknown or not chosen:
+        raise ValueError(f"streams must be a non-empty subset of {list(STREAMS)}, got {chosen}")
+    return [s for s in STREAMS if s in chosen]
+
 EVENT_COLUMNS = [
     "GLOBALEVENTID", "SQLDATE", "MonthYear", "Year", "FractionDate",
     "Actor1Code", "Actor1Name", "Actor1CountryCode", "Actor1KnownGroupCode", "Actor1EthnicCode",

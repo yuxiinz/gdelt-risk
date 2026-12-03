@@ -41,14 +41,15 @@ pytestmark = pytest.mark.skipif(
     reason="needs docker compose services and slice data")
 
 
-@pytest.fixture(scope="module")
-def run(tmp_path_factory):
+@pytest.fixture(scope="module", params=[["english", "translated"], ["english"]], ids=["both-streams", "english-only"])
+def run(request, tmp_path_factory):
     import redis
     from pymongo import MongoClient
 
     tmp = tmp_path_factory.mktemp("live")
     config = yaml.safe_load((SLICE / "config.yaml").read_text())
     config["period"]["start"], config["period"]["end"] = START, END
+    config["streams"] = request.param
     config_path = tmp / "config.yaml"
     config_path.write_text(yaml.safe_dump(config))
     tag = f"t{int(time.time())}"
@@ -56,7 +57,8 @@ def run(tmp_path_factory):
     subprocess.run([sys.executable, str(SLICE / "score.py"), "--config", str(config_path), "--out", str(tmp / "batch")],
                    check=True, capture_output=True)
     began = time.time()
-    subprocess.run([sys.executable, str(ROOT / "live" / "producer.py"), "replay", "--topic-prefix", tag,
+    subprocess.run([sys.executable, str(ROOT / "live" / "producer.py"), "replay", "--config", str(config_path),
+                    "--topic-prefix", tag,
                     "--start", START, "--end", END], check=True, capture_output=True)
     produced = time.time()
     scorer = subprocess.run([sys.executable, str(ROOT / "stream" / "scorer.py"), "--once", "--config", str(config_path),

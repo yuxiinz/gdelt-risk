@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -31,6 +32,9 @@ from fastapi.staticfiles import StaticFiles
 from pymongo import MongoClient
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from common.gdelt import config_streams  # noqa: E402
+
 CONFIG = yaml.safe_load(Path(os.environ.get("RISK_CONFIG", ROOT / "slice_red_sea" / "config.yaml")).read_text())
 REDIS_URL = os.environ.get("RISK_REDIS", "redis://localhost:6379/0")
 PREFIX = os.environ.get("RISK_REDIS_PREFIX", "risk:")
@@ -67,7 +71,7 @@ def index():
 def meta():
     return {"locations": [{"id": k, "name": v["name"], "portwatch_id": v["portwatch_id"]} for k, v in LOCATIONS.items()],
             "variants": ["gazetteer", "circle", "region", "region+country"], "signals": ["incident", "event", "count"],
-            "primary": PRIMARY, "rules_version": CONFIG["rules"]["version"],
+            "primary": PRIMARY, "rules_version": CONFIG["rules"]["version"], "streams": config_streams(CONFIG),
             "alert_z": CONFIG["rules"]["alert_z"], "rearm_z": CONFIG["rules"]["alert_rearm_z"]}
 
 

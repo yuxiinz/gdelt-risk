@@ -43,6 +43,7 @@ from pyspark.sql import types as T
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from batch.score_spark import BIN_SECONDS, build_session, new_sightings  # noqa: E402
+from common.gdelt import config_streams  # noqa: E402
 from common.scoring import alert_step  # noqa: E402
 
 WINDOW_BINS = 96
@@ -112,6 +113,7 @@ def main() -> None:
 
     config = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
     rules, period, version = config["rules"], config["period"], config["rules"]["version"]
+    streams = config_streams(config)
     origin = datetime.fromisoformat(period["start"])
     end = datetime.fromisoformat(period["end"]) + timedelta(days=1)          # exclusive
     last_bin = int((end - origin).total_seconds() // BIN_SECONDS) - 1
@@ -154,6 +156,7 @@ def main() -> None:
     hi = end.strftime("%Y%m%d%H%M%S")
     age = F.col("available") - F.col("added_epoch")
     m = (spark.read.parquet(args.mentions).where((F.col("batch") >= lo) & (F.col("batch") < hi)
+                                                 & F.col("stream").isin(*streams)
                                                  & (F.col("batch") >= origin.strftime("%Y%m%d%H%M%S")))
          .select(F.col("GLOBALEVENTID").cast("long").alias("event_id"), F.col("MentionIdentifier").alias("url"),
                  F.to_timestamp("batch", "yyyyMMddHHmmss").cast("long").alias("available"))
@@ -190,6 +193,7 @@ def main() -> None:
 
     # 4. global volume per bin (whole period) and its trailing 24 h sum, as the live scorer keeps them
     counts = (spark.read.parquet(args.counts).where((F.col("rows") > 0) & (F.col("batch") < hi)
+                                                    & F.col("stream").isin(*streams)
                                                     & (F.col("batch") >= origin.strftime("%Y%m%d%H%M%S")))
               .groupBy("batch").agg(F.sum("rows").alias("rows")).toPandas())
     counts["bin"] = ((pd.to_datetime(counts["batch"], format="%Y%m%d%H%M%S") - origin) // pd.Timedelta(minutes=15))
@@ -232,8 +236,13 @@ def main() -> None:
         r.zadd(p + "rank:z", {row["location_id"]: z})
         r.zadd(p + "rank:level", {row["location_id"]: level})
         t = (datetime(1970, 1, 1) + timedelta(seconds=row["time_epoch"])).isoformat()
-        r.hset(p + f"current:{row['location_id']}", mapping={"time": t, "z": row["z"], "level_pct": row["level_pct"],
-                                                              "S": row["S"], "n_events": row["n_events"]})
+        # A series without a baseline yet has z / level None; store NaN like stream/state.py does
+        # (Redis rejects None, and the API reads "nan" back as null).
+        nan = float("nan")
+        r.hset(p + f"current:{row['location_id']}", mapping={
+            "time": t, "z": nan if row["z"] is None else row["z"],
+            "level_pct": nan if row["level_pct"] is None else row["level_pct"],
+            "S": nan if row["S"] is None else row["S"], "n_events": row["n_events"] or 0})
     until = (end - timedelta(minutes=15)).strftime("%Y%m%d%H%M%S")
     r.set(p + "bootstrap_until", until)
     print(f"bootstrapped live state up to {until}: registry {registry.count()} events, "
