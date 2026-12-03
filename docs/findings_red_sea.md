@@ -11,7 +11,7 @@ The question: **does the GDELT risk score rise before PortWatch traffic falls?**
 | Item | Value |
 | --- | --- |
 | GDELT | 2023-08-01 to 2024-03-31, English and translated feeds; 48.8M events; 21 of the 15-minute batches are missing |
-| Regional candidate events (filtered only by bounding box and place name, any CAMEO category) | 3.92M, 473 MB including their mentions |
+| Regional candidate events (filtered only by bounding box and place name, any CAMEO category) | 4.17M, about 500 MB including their mentions |
 | PortWatch | Daily transits `n_total` for `chokepoint4` (Bab el-Mandeb) and `chokepoint1` (Suez) |
 | Disruptions | Bab el-Mandeb from **2023-12-19** (down to 42% of baseline); Suez from **2024-01-11** |
 
@@ -23,9 +23,9 @@ The question: **does the GDELT risk score rise before PortWatch traffic falls?**
 | **gazetteer: 50 km radius + named sea areas (primary)** | 17 | 4 | 3.2 / 8.5 days | 28.8 days; first signs from Oct 18 |
 | region: bounding box, city-level geocodes | 14 | 1 | 3.3 / 5.6 days | 28.5 days |
 | region + country: box + country-level Yemen / Djibouti | 17 | 1 | 3.3 / 8.1 days | 28.9 days |
-| Suez circle (control) | 16 | 9 | 10.2 / 10.2 days | 25.2 days |
+| Suez circle (control) | 16 | 8 | 10.2 / 10.2 days | 25.2 days |
 
-**Known issue (found 2026-12-03):** the download pre-filter box started at 32°E, but the 90 km Suez circle reaches 31.4°E. The slice therefore missed Suez-circle events in towns such as Zagazig (about 45 events in Nov–Dec 2023), and the Suez row above is slightly understated. The Bab el-Mandeb rows are unaffected: all their location matches lie inside the box. The box is now 31–52°E and checked automatically; the Suez row will be updated after the slice is downloaded again.
+**Correction (2026-12-03):** the first download kept only events inside 32–52°E, but the 90 km Suez circle reaches 31.4°E, so Suez-circle events in towns such as Zagazig were missing (found when the cluster run, which reads the full archive, disagreed with the reference). The box is now 31–52°E and checked automatically, and the slice was downloaded again: Suez circle gained 158 events and one quiet-period false alarm fewer (9 → 8); lead times are unchanged. The Bab el-Mandeb results are identical.
 
 The full comparison of the three signals (incident-weighted, event-weighted, plain article count) across all location matches is written to `slice_red_sea/data/results/summary.csv` when the pipeline runs.
 
