@@ -1,0 +1,89 @@
+# Running on NYU Dataproc
+
+English · [中文](README.zh.md)
+
+Based on NYU's documentation: [access](https://services.rt.nyu.edu/docs/cloud/dataproc/intro/), [data transfer](https://services.rt.nyu.edu/docs/cloud/dataproc/data_management/), [Spark / YARN](https://services.rt.nyu.edu/docs/cloud/dataproc/computation/).
+
+## The cluster (environment check, 2026-12-03)
+
+| Item | Finding | Impact on this project |
+| --- | --- | --- |
+| Access | Sign in with an NYU Google account at https://dataproc.hpc.nyu.edu/ssh for a terminal on the master node `nyu-dataproc-m`; the user name is `<NetID>_nyu_edu` | All commands run in this terminal |
+| Software | Spark 3.5.3, Python 3.11; pandas 2.1.4, pyarrow 16.1.0, yaml and requests on the driver and all executors; every node runs in UTC | No custom Python environment needed |
+| Network | The master node and executors can reach GDELT and GitHub | Code arrives by `git clone`; the cluster downloads the data itself |
+| HDFS quota | 500 GB of space and **300,000 files** | Outputs are written as one file per partition |
+| Nodes | 4 to 43 (autoscaling), each with 56 GB of memory and 16 vCores | After an idle period the first job waits 3 to 5 minutes for nodes; `Initial job has not accepted any resources` during that time is normal |
+| Spark defaults | Cluster deploy mode; 2 executors × 1 core × 2 GB per job | Always submit through `submit.sh`: client mode, 4 × 2 cores × 4 GB by default; override with `SPARK_EXECUTORS`, `SPARK_EXECUTOR_CORES`, `SPARK_EXECUTOR_MEMORY`, `SPARK_SHUFFLE_PARTITIONS` |
+
+## Step 0: get the code
+
+```bash
+git clone https://github.com/yuxiinz/gdelt-risk.git ~/gdelt-risk && cd ~/gdelt-risk
+```
+
+Update later with `git pull`. A private repository needs a GitHub token or SSH key. Keep the path free of spaces.
+
+Alternative: run `dataproc/package_code.sh` locally to build `dist/gdelt-risk-code.zip`, upload it with "Upload File" in the web terminal, and `unzip -o` it.
+
+## Step 1: environment check
+
+```bash
+dataproc/check_env.sh            # -> dataproc/env_report.txt
+```
+
+- If executors lack dependencies, run `dataproc/build_env.sh` (venv plus venv-pack); `submit.sh` then ships the environment automatically.
+- If executors cannot reach the internet, prefix commands with `SPARK_MASTER='local[*]'` to download on the master node instead.
+
+## Step 2: minimal end-to-end run (about 10 minutes, no data upload)
+
+```bash
+dataproc/run_smoke.sh            # -> dataproc/smoke_report.txt
+```
+
+1. The cluster downloads two days of GDELT (2023-12-14 and 15) into HDFS;
+2. scores them on YARN;
+3. scores them again with `local[2]` on the master node;
+4. compares the two point by point.
+
+**Result on 2026-12-03: passed.**
+
+| Step | Result | Time |
+| --- | --- | --- |
+| Download | 768 files; 457k events and 1.248M mentions; nothing missing; 64 MB in HDFS | 231 s |
+| Scoring on YARN | 1,720 location matches, 4,608 score points | 237 s |
+| Scoring with local[2] on the master node | Same | 200 s |
+| Comparison | Identical | — |
+
+With this little data, fixed overheads dominate the run time, so one machine is faster. This is the first data point for the benchmarks.
+
+## Step 3: a meaningful period
+
+```bash
+SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_month.sh 2023-11-01 2023-12-31   # -> dataproc/month_report.txt
+```
+
+- Downloads two months (about 2 GB) into the canonical layer and writes the scores to `features_<START>_<END>`.
+- If `dataproc/expected/<START>_<END>/` exists, the result is compared with it point by point. The repository includes the expected result for 2023-11-01 to 12-31, computed locally from the case-study data: 140 alerts and 140,544 score points.
+- Downloading mostly waits on the network, so a few extra executors for the duration speed it up.
+- Re-running a period overwrites only the partitions of the days it covers.
+
+**Status: running on the cluster.**
+
+## Capacity
+
+- About 30 MB per day (events 14 MB + mentions 16 MB), or about 11 GB per year.
+- 2019 to the present is about 87 GB, or about 260 GB with 3 replicas, inside the 500 GB space quota.
+- One file per (stream, day) gives about 23,000 files for 8 years, well under the 300,000-file limit.
+
+## Files
+
+| File | Purpose |
+| --- | --- |
+| `submit.sh` | spark-submit wrapper: YARN client mode, UTC, resource settings; ships `env.tar.gz` if present |
+| `check_env.sh`, `env_probe.py` | Step 1 |
+| `run_smoke.sh`, `compare_outputs.py` | Step 2; `compare_outputs.py` compares against the pandas reference (`--pandas-out`) or another Spark output (`--spark-ref`) |
+| `run_month.sh`, `expected/` | Step 3 |
+| `run_slice.sh` | Optional: upload the local case-study data and compare with the pandas reference |
+| `build_env.sh`, `requirements-cluster.txt`, `package_code.sh` | Fallbacks: package a Python environment, package the code |
+
+The speed layer (Kafka, Redis, MongoDB, scorer, dashboard) does not run on the cluster; see [docs/design.md](../docs/design.md), section 6.
