@@ -1,0 +1,74 @@
+# Red Sea vertical slice: one chokepoint (plus Suez as a control), one period.
+# Rules here are the v0 candidates for common/rules.yaml in the monorepo.
+
+period:
+  start: "2023-08-01"     # first 28 days are baseline warm-up
+  end: "2024-03-31"
+  portwatch_start: "2023-01-01"   # traffic baseline needs 8 weeks before the news period
+  portwatch_end: "2024-06-30"
+
+# Pass 1 keeps every event whose ActionGeo falls in this box (or whose place
+# name matches a pattern), whatever its CAMEO code, so location and category
+# rules can be tuned without downloading again.
+candidate_filter:
+  lat: [10.0, 31.5]
+  lon: [32.0, 52.0]
+  name_patterns: ["Red Sea", "Aden", "Mandab", "Mandeb", "Hodeidah", "Hudaydah", "Suez"]
+
+locations:
+  - id: bab_el_mandeb
+    name: Bab el-Mandeb Strait
+    portwatch_id: chokepoint4
+    lat: 12.6
+    lon: 43.35
+    radius_km: 50
+    # "region" variant: southern Red Sea + Gulf of Aden, city/landmark-level geocodes only.
+    region_bbox: {lat: [11.0, 20.0], lon: [38.5, 51.5]}
+    # "region+country" variant also keeps events geocoded only to these countries
+    # (FIPS codes: Yemen, Djibouti). Houthi actions are often coded as plain "Yemen".
+    country_fallback: ["YM", "DJ"]
+    # "gazetteer" variant: circle plus named sea features GDELT geocodes far from the
+    # strait. Red Sea (general) sits at 19.0N 39.5E, Gulf of Aden at 12N 48E.
+    feature_ids: ["-2037160", "-3182182"]
+  - id: suez
+    name: Suez Canal
+    portwatch_id: chokepoint1
+    lat: 30.6
+    lon: 32.33
+    radius_km: 90        # covers Port Said, Ismailia and Suez city, not Cairo
+    region_bbox: {lat: [29.8, 31.4], lon: [32.0, 32.8]}
+    feature_ids: ["-303684"]   # Gulf of Suez
+
+# The variant the platform will use; the others stay as comparators.
+primary: {loc_variant: gazetteer, signal: incident}
+
+rules:
+  version: v2   # v0 -> v1: event-age filter, actor-pair incidents, hysteresis, 14/30-day windows
+                # v1 -> v2: causal only (live == batch): trailing global reference, incident
+                #           weight = first event, finite URL de-dup and event horizons
+  # CAMEO root code -> severity weight s_i. 13 (threaten) is included at a low
+  # weight because threats against shipping can precede attacks.
+  root_weights: {"13": 0.3, "14": 0.4, "15": 0.4, "17": 0.5, "18": 0.8, "19": 0.9, "20": 1.0}
+  event_code_overrides: {"143": 0.7, "191": 1.0}   # strike/boycott; impose blockade
+  city_geo_types: [3, 4]            # drop country (1) and state (2, 5) centroids
+  window_hours: 24
+  incident_gap_hours: 6             # same key, gap <= 6h -> same incident
+  incident_key: [root, actors]      # v0 was [root]: chained hundreds of events into one incident
+  max_event_age_days: 7             # drop events GDELT dates > 7 days before the article
+  url_dedupe_days: 30               # a (unit, URL) seen again after > 30 days counts as new
+  event_registry_days: 30           # mentions of events added > 30 days earlier are ignored
+  baseline_days: 28
+  baseline_exclude_hours: 24
+  sigma_floor: 0.69                 # ln(2): one mention of a weight-1 event
+  alert_z: 3.0
+  alert_min_events: 2               # distinct relevant events in the window
+  alert_rearm_z: 2.0                # hysteresis: one alert per excursion above alert_z
+
+disruption:
+  drop_ratio: 0.75                  # traffic <= 75% of baseline
+  min_days: 3
+  baseline_weeks: 8                 # same weekday, previous 8 weeks
+  smooth_days: 3                    # rolling mean before comparing
+  merge_gap_days: 7                 # episodes separated by <= 7 normal days are one disruption
+  match_windows_days: [14, 30]      # report lead time under both windows
+  match_after_days: 1

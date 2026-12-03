@@ -1,0 +1,167 @@
+"""Stream GDELT 2.0 15-minute files for the slice period and keep only what the slice needs.
+
+Pass 1 (events): every event whose ActionGeo is inside the candidate box (or whose
+place name matches a pattern) -> data/candidates/events/stream=*/dt=*.parquet.
+Pass 2 (mentions): every mention of a pass-1 candidate event
+-> data/candidates/mentions/stream=*/dt=*.parquet.
+Both passes also write per-batch global row counts (for volume normalisation) and
+a list of missing files. Nothing else is stored; raw zips stay in memory.
+
+Each (pass, stream, day) is one unit of work whose output file is written last,
+so the script can be stopped and re-run: finished days are skipped.
+
+    .venv/bin/python fetch_filter.py events
+    .venv/bin/python fetch_filter.py mentions
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from datetime import date, datetime, timedelta
+import os
+from pathlib import Path
+
+import pandas as pd
+import requests
+import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from common.gdelt import (EVENT_COLUMNS, EVENT_KEEP, MENTION_COLUMNS, MENTION_KEEP,  # noqa: E402
+                          STREAMS, fetch_table)
+
+ROOT = Path(__file__).resolve().parent
+# RISK_DATA / RISK_CONFIG let the same script fill another data set (e.g. the live run).
+DATA = Path(os.environ.get("RISK_DATA", ROOT / "data"))
+CONFIG_PATH = Path(os.environ.get("RISK_CONFIG", ROOT / "config.yaml"))
+# Set in each worker by init_worker.
+_CONFIG: dict = {}
+_CANDIDATE_IDS: frozenset[int] = frozenset()
+_SESSION: requests.Session | None = None
+
+
+def load_config() -> dict:
+    with open(CONFIG_PATH, encoding="utf-8") as handle:
+        return yaml.safe_load(handle)
+
+
+def init_worker(config: dict, candidate_ids: frozenset[int]) -> None:
+    global _CONFIG, _CANDIDATE_IDS, _SESSION
+    _CONFIG = config
+    _CANDIDATE_IDS = candidate_ids
+    _SESSION = requests.Session()
+
+
+def batch_stamps(day: date) -> list[str]:
+    start = datetime(day.year, day.month, day.day)
+    return [(start + timedelta(minutes=15 * i)).strftime("%Y%m%d%H%M%S") for i in range(96)]
+
+
+def filter_events(frame: pd.DataFrame) -> pd.DataFrame:
+    box = _CONFIG["candidate_filter"]
+    lat = pd.to_numeric(frame["ActionGeo_Lat"], errors="coerce")
+    lon = pd.to_numeric(frame["ActionGeo_Long"], errors="coerce")
+    in_box = lat.between(*box["lat"]) & lon.between(*box["lon"])
+    pattern = "|".join(box["name_patterns"])
+    by_name = frame["ActionGeo_FullName"].str.contains(pattern, case=False, regex=True)
+    return frame.loc[in_box | by_name, EVENT_KEEP]
+
+
+def run_day(kind: str, stream: str, day_text: str) -> tuple[str, int, int, list[str]]:
+    """Process one stream-day. Returns (day, kept rows, missing files, errors)."""
+    prefix = STREAMS[stream]
+    table = "export" if kind == "events" else "mentions"
+    columns = EVENT_COLUMNS if kind == "events" else MENTION_COLUMNS
+    out_dir = DATA / "candidates" / kind / f"stream={stream}"
+    count_dir = DATA / "counts" / kind / f"stream={stream}"
+    out_path = out_dir / f"dt={day_text}.parquet"
+    kept: list[pd.DataFrame] = []
+    counts: list[dict] = []
+    errors: list[str] = []
+    for stamp in batch_stamps(date.fromisoformat(day_text)):
+        try:
+            frame = fetch_table(_SESSION, stamp, prefix, table, columns)
+        except Exception as error:  # noqa: BLE001 - record and continue; coverage report shows it
+            errors.append(str(error))
+            counts.append({"batch": stamp, "rows": -1})
+            continue
+        if frame is None:
+            counts.append({"batch": stamp, "rows": 0, "missing": True})
+            continue
+        counts.append({"batch": stamp, "rows": len(frame), "missing": False})
+        if kind == "events":
+            part = filter_events(frame)
+        else:
+            ids = pd.to_numeric(frame["GLOBALEVENTID"], errors="coerce")
+            part = frame.loc[ids.isin(_CANDIDATE_IDS), MENTION_KEEP]
+        if len(part):
+            part = part.assign(batch=stamp)
+            kept.append(part)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    count_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(counts).to_parquet(count_dir / f"dt={day_text}.parquet", index=False)
+    result = pd.concat(kept, ignore_index=True) if kept else pd.DataFrame(columns=[*(
+        EVENT_KEEP if kind == "events" else MENTION_KEEP), "batch"])
+    if errors:
+        # Leave no output file so a re-run retries this day.
+        return day_text, len(result), sum(1 for c in counts if c.get("missing")), errors
+    tmp = out_path.with_suffix(".tmp")
+    result.to_parquet(tmp, index=False)
+    tmp.replace(out_path)
+    return day_text, len(result), sum(1 for c in counts if c.get("missing")), errors
+
+
+def load_candidate_ids() -> frozenset[int]:
+    paths = sorted((DATA / "candidates" / "events").glob("stream=*/dt=*.parquet"))
+    if not paths:
+        sys.exit("Run the events pass first.")
+    ids = pd.concat(pd.read_parquet(p, columns=["GLOBALEVENTID"]) for p in paths)["GLOBALEVENTID"]
+    return frozenset(pd.to_numeric(ids, errors="coerce").dropna().astype("int64").tolist())
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("kind", choices=["events", "mentions"])
+    parser.add_argument("--workers", type=int, default=16)
+    parser.add_argument("--start")
+    parser.add_argument("--end")
+    args = parser.parse_args()
+
+    config = load_config()
+    start = date.fromisoformat(args.start or config["period"]["start"])
+    end = date.fromisoformat(args.end or config["period"]["end"])
+    candidate_ids = load_candidate_ids() if args.kind == "mentions" else frozenset()
+    if args.kind == "mentions":
+        print(f"{len(candidate_ids):,} candidate event ids", flush=True)
+
+    jobs = []
+    day = start
+    while day <= end:
+        for stream in STREAMS:
+            out = DATA / "candidates" / args.kind / f"stream={stream}" / f"dt={day.isoformat()}.parquet"
+            if not out.exists():
+                jobs.append((args.kind, stream, day.isoformat()))
+        day += timedelta(days=1)
+    print(f"{len(jobs)} stream-days to process", flush=True)
+
+    failed = 0
+    began = time.time()
+    with ProcessPoolExecutor(args.workers, initializer=init_worker, initargs=(config, candidate_ids)) as pool:
+        futures = {pool.submit(run_day, *job): job for job in jobs}
+        for done, future in enumerate(as_completed(futures), start=1):
+            kind, stream, day_text = futures[future]
+            _, rows, missing, errors = future.result()
+            if errors:
+                failed += 1
+                print(f"[{done}/{len(jobs)}] {stream} {day_text}: {len(errors)} errors, will retry on re-run: {errors[0]}", flush=True)
+            elif done % 20 == 0 or missing:
+                rate = done / (time.time() - began)
+                print(f"[{done}/{len(jobs)}] {stream} {day_text}: kept {rows:,}, missing {missing} "
+                      f"({rate * 60:.1f} stream-days/min)", flush=True)
+    print(f"finished; {failed} stream-days failed" if failed else "finished; all stream-days done", flush=True)
+
+
+if __name__ == "__main__":
+    main()
