@@ -1,0 +1,36 @@
+# live：Kafka producer 与真实数据运行
+
+## producer.py
+
+每个 GDELT 15 分钟批次按以下顺序发布到 Kafka 的 `<prefix>.batches`（一个分区，保证总有序）：
+
+1. events（英文、翻译）分块消息，每条最多 1,500 行，gzip 压缩；
+2. mentions 分块消息；
+3. 一条 `marker`：`{stamp, global_events, missing}`。
+
+| 模式 | 用途 |
+| --- | --- |
+| `live` | 轮询 `lastupdate.txt`，从 `--state` 中记录的最后一个批次之后**按顺序**补齐。一个批次要等 4 个文件都能下载才发布；超过 `--grace-minutes`（默认 45 分钟）仍缺的文件记为 missing |
+| `replay --start --end [--pace]` | 用 `--data` 中的历史数据发送同样格式的消息，用于演示和测试 |
+
+## 接入真实 GDELT
+
+```bash
+docker compose up -d
+export RISK_CONFIG=live/config_live.yaml RISK_DATA=live/data
+.venv/bin/python slice_red_sea/fetch_filter.py events && .venv/bin/python slice_red_sea/fetch_filter.py mentions
+.venv/bin/python slice_red_sea/portwatch_labels.py
+unset RISK_CONFIG RISK_DATA
+./live/run_live.sh          # 批处理 → 快照 → scorer（每 30 秒）+ producer（每 60 秒检查一次）
+./live/run_live.sh stop
+```
+
+`config_live.yaml` 中的 `period` 是用于热启动的历史区间，`start` 至少要比 `end` 早 28 天。
+
+2026-12-03 第一次接入时观察到：
+- 批次时间戳可能早于当前时间发布；
+- 翻译流比英文流慢，曾整体延迟一小时以上；
+- `lastupdate` 中列出的文件，下载时仍可能是 404；
+- 有的文件会迟到几分钟。
+
+因此有了"按顺序发布 + 宽限期"的规则。端到端延迟主要取决于 GDELT 翻译流，而不是本系统；迟到的数据由每晚批处理加快照来补（见 [docs/design.md](../docs/design.md) 第 4 节）。
