@@ -91,24 +91,61 @@ def _delete_hadoop_path(spark, path_str: str) -> None:
         fs.delete(p, True)
 
 
-def _promote_staged(spark, stage: str, out: str, tables: list[str]) -> None:
-    """Atomically move verified partition dirs (stream=*/dt=*) from stage into canonical/ and counts/."""
+def _expected_partitions(start: date, end: date, streams: list[str]) -> list[str]:
+    days = []
+    cur = start
+    while cur <= end:
+        days.append(cur.strftime("%Y-%m-%d"))
+        cur += timedelta(days=1)
+    return [f"stream={s}/dt={d}" for s in streams for d in days]
+
+
+def _promote_staged(spark, stage: str, out: str, tables: list[str], streams: list[str],
+                    start: date, end: date) -> None:
+    """Atomically promote staged partitions into canonical/ and counts/ with full backup & rollback.
+
+    Uses the full expected (stream, dt) grid so a re-run day with 0 rows deletes any stale
+    non-empty canonical partition rather than leaving old events paired with new zero counts.
+    """
     fs, HPath = _hadoop_fs(spark, out)
-    for table in tables:
-        for layer in (f"canonical/gdelt_{table}", f"counts/gdelt_{table}"):
-            src_base = HPath(f"{stage}/{layer}")
-            if not fs.exists(src_base):
-                continue
-            statuses = fs.globStatus(HPath(f"{stage}/{layer}/stream=*/dt=*")) or []
-            for st in statuses:
-                src = st.getPath()
-                rel = f"{src.getParent().getName()}/{src.getName()}"
-                dst = HPath(f"{out}/{layer}/{rel}")
-                fs.mkdirs(dst.getParent())
-                if fs.exists(dst):
-                    fs.delete(dst, True)
-                if not fs.rename(src, dst):
-                    raise RuntimeError(f"failed to promote staged partition {src} -> {dst}")
+    backup = f"{out}/_backup_{datetime.now(timezone.utc):%Y%m%d%H%M%S}_{os.getpid()}"
+    rels = _expected_partitions(start, end, streams)
+    backed_up: list[tuple] = []   # (bak_path, dst_path)
+    promoted: list = []           # dst_path moved from stage
+    try:
+        for table in tables:
+            for layer in (f"canonical/gdelt_{table}", f"counts/gdelt_{table}"):
+                for rel in rels:
+                    dst = HPath(f"{out}/{layer}/{rel}")
+                    if fs.exists(dst):
+                        bak = HPath(f"{backup}/{layer}/{rel}")
+                        fs.mkdirs(bak.getParent())
+                        if not fs.rename(dst, bak):
+                            raise RuntimeError(f"failed to back up {dst} -> {bak}")
+                        backed_up.append((bak, dst))
+                    src = HPath(f"{stage}/{layer}/{rel}")
+                    if fs.exists(src):
+                        fs.mkdirs(dst.getParent())
+                        if not fs.rename(src, dst):
+                            raise RuntimeError(f"failed to promote staged partition {src} -> {dst}")
+                        promoted.append(dst)
+    except Exception:
+        rollback_ok = True
+        for dst in reversed(promoted):
+            if fs.exists(dst) and not fs.delete(dst, True):
+                rollback_ok = False
+        for bak, dst in reversed(backed_up):
+            fs.mkdirs(dst.getParent())
+            if fs.exists(bak) and not fs.exists(dst):
+                if not fs.rename(bak, dst):
+                    rollback_ok = False
+        if rollback_ok:
+            _delete_hadoop_path(spark, backup)
+        else:
+            print(f"WARNING: rollback could not restore every partition; backup kept at {backup}",
+                  file=sys.stderr, flush=True)
+        raise
+    _delete_hadoop_path(spark, backup)
 
 
 def main() -> None:
@@ -124,8 +161,9 @@ def main() -> None:
     spark = build_session("gdelt-risk-ingest", None)
     spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
     sc = spark.sparkContext
-    jobs = [(s, stream) for s in stamps(date.fromisoformat(args.start), date.fromisoformat(args.end))
-            for stream in args.streams.split(",")]
+    start_date, end_date = date.fromisoformat(args.start), date.fromisoformat(args.end)
+    streams = args.streams.split(",")
+    jobs = [(s, stream) for s in stamps(start_date, end_date) for stream in streams]
     tasks = args.tasks or min(len(jobs), 4 * sc.defaultParallelism)
     out = args.out.rstrip("/")
     tables = args.tables.split(",")
@@ -160,7 +198,7 @@ def main() -> None:
             _delete_hadoop_path(spark, stage)
             spark.stop()
             sys.exit(f"ingest failed for {summary.failed} {table} file(s); staged output discarded so canonical/counts are untouched")
-    _promote_staged(spark, stage, out, tables)
+    _promote_staged(spark, stage, out, tables, streams, start_date, end_date)
     _delete_hadoop_path(spark, stage)
     spark.stop()
 

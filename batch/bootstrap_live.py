@@ -37,9 +37,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import sys
-from datetime import datetime, timedelta
+import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
@@ -77,7 +79,7 @@ def emit(frame, sink, kind: str, ttl: int | None = GC_SECONDS) -> None:
     sink.flush()
 
 
-def publish_scores(scores, db, series: list[tuple[str, str]]) -> int:
+def publish_scores(scores, db, series: list[tuple[str, str]], publish_id: str | None = None) -> int:
     """Pack the batch scores of the configured series into day documents and upsert them."""
     allowed = F.lit(False)
     for var, sig in series:
@@ -97,6 +99,8 @@ def publish_scores(scores, db, series: list[tuple[str, str]]) -> int:
                    "location_id": row["location_id"], "loc_variant": row["loc_variant"], "signal": row["signal"],
                    "day": day, "source": "batch", "mu": score_store._value(row["mu"]),
                    "sigma": score_store._value(row["sigma"])}
+            if publish_id is not None:
+                doc["publish_id"] = publish_id
             arrays = {f: [None] * score_store.SLOTS for f in score_store.FIELDS}
             for point in row["points"]:
                 for f in score_store.FIELDS:
@@ -107,7 +111,7 @@ def publish_scores(scores, db, series: list[tuple[str, str]]) -> int:
 
 
 def publish_alerts(alerts, db, version: str, location_ids: list[str], series: list[tuple[str, str]],
-                   since_dt: datetime, end_dt: datetime) -> int:
+                   since_dt: datetime, end_dt: datetime, publish_id: str | None = None) -> int:
     """Upsert current alerts in [since_dt, end_dt) and retract any stale ones in that same scope."""
     from pymongo import ReplaceOne
     ops, keep_ids = [], set()
@@ -115,6 +119,8 @@ def publish_alerts(alerts, db, version: str, location_ids: list[str], series: li
         doc = row.asDict()
         doc["time"] = datetime(1970, 1, 1) + timedelta(seconds=doc.pop("time_epoch"))
         doc.update(rules_version=version, source="batch")
+        if publish_id is not None:
+            doc["publish_id"] = publish_id
         doc["_id"] = score_store.alert_id(doc)
         keep_ids.add(doc["_id"])
         ops.append(ReplaceOne({"_id": doc["_id"]}, doc, upsert=True))
@@ -151,6 +157,13 @@ def publish_traffic(path: str, db) -> int:
     return len(ops)
 
 
+def scoring_fingerprint(config: dict, streams: list[str], series: list[tuple[str, str]]) -> str:
+    """Hash everything that changes computed scores (rules, streams, locations, configured series)."""
+    payload = {"rules": config["rules"], "streams": streams, "locations": config["locations"],
+               "series": [list(p) for p in series]}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", required=True)
@@ -170,7 +183,8 @@ def main() -> None:
     parser.add_argument("--publish-since", help="YYYY-MM-DD: only upsert scores_day and alerts from this UTC day "
                         "onward into MongoDB (full batch history is still used for the snapshot and armed state)")
     parser.add_argument("--replace-version", action="store_true",
-                        help="allow overwriting a MongoDB database whose existing snapshot used another rules.version")
+                        help="allow overwriting a MongoDB database whose existing snapshot used another rules.version "
+                             "or changed location/stream definitions (deletes stale old-config docs only after new write)")
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -178,30 +192,69 @@ def main() -> None:
     rules, period, version = config["rules"], config["period"], config["rules"]["version"]
     streams = config_streams(config)
     series = score_store.config_series(config)
+    cfg_fp = scoring_fingerprint(config, streams, series)
     variants = sorted({var for var, _ in series})
     origin = datetime.fromisoformat(period["start"])
     end = datetime.fromisoformat(period["end"]) + timedelta(days=1)          # exclusive
     window_bins = int(rules["window_hours"] * 3600 // BIN_SECONDS)
     last_bin = int((end - origin).total_seconds() // BIN_SECONDS) - 1
     horizon, registry_s = rules["url_dedupe_days"] * 96, rules["event_registry_days"] * 86400
+    since_dt = None
     if args.publish_since:
-        since_dt = datetime.fromisoformat(args.publish_since)
+        try:
+            since_dt = datetime.strptime(args.publish_since, "%Y-%m-%d")
+        except ValueError:
+            sys.exit(f"--publish-since must be YYYY-MM-DD (got {args.publish_since!r})")
         if since_dt < origin or since_dt >= end:
             sys.exit(f"--publish-since {args.publish_since} falls outside scored period {period['start']} .. {period['end']}")
         if args.replace_version:
             sys.exit("--replace-version cannot be combined with --publish-since; version replacement must publish the full period")
-    spark = build_session("gdelt-risk-bootstrap", 8)
-    out = args.batch_out.rstrip("/")
     from pymongo import MongoClient
     db = MongoClient(args.mongo)[args.mongo_db]
     existing_meta = snapshot.load_meta(db) if args.target == "snapshot" else None
-    if existing_meta and existing_meta.get("rules_version") and existing_meta["rules_version"] != version:
-        if not args.replace_version:
-            sys.exit(f"MongoDB database '{args.mongo_db}' holds rules_version={existing_meta['rules_version']}, "
-                     f"refusing to mix with {version}. Use another RISK_MONGO_DB (e.g. gdelt_risk_{version}) "
-                     f"or pass --replace-version.")
-        db[score_store.COLLECTION].delete_many({})
-        db.alerts.delete_many({})
+    pending = db.snapshot_meta.find_one({"_id": "pending_cleanup"}) if args.target == "snapshot" else None
+    if since_dt is not None:
+        if existing_meta is None or not existing_meta.get("until"):
+            sys.exit(f"MongoDB database '{args.mongo_db}' has no existing full snapshot; run without --publish-since first.")
+        if pending is not None:
+            sys.exit(f"MongoDB database '{args.mongo_db}' has an interrupted replacement publish; run full --replace-version first.")
+        if since_dt > origin:
+            prev_day = since_dt - timedelta(days=1)
+            first_var, first_sig = series[0]
+            if db[score_store.COLLECTION].find_one(
+                {"location_id": config["locations"][0]["id"], "loc_variant": first_var, "signal": first_sig,
+                 "day": prev_day}, {"_id": 1}
+            ) is None:
+                sys.exit(f"MongoDB database '{args.mongo_db}' is missing history on {prev_day:%Y-%m-%d} before "
+                         f"--publish-since {args.publish_since}; run a full publish first.")
+
+    replace_needed = False
+    if existing_meta:
+        old_ver = existing_meta.get("rules_version")
+        old_fp = existing_meta.get("config_fingerprint")
+        if not old_fp and existing_meta.get("config_yaml"):
+            old_cfg = yaml.safe_load(existing_meta["config_yaml"]) or {}
+            if "rules" in old_cfg and "locations" in old_cfg:
+                old_fp = scoring_fingerprint(old_cfg, config_streams(old_cfg), score_store.config_series(old_cfg))
+        mismatch = (old_ver and old_ver != version) or (old_fp and old_fp != cfg_fp)
+        if mismatch:
+            if args.publish_since:
+                sys.exit(f"MongoDB database '{args.mongo_db}' holds another rules/locations config "
+                         f"(version={old_ver}, fp={old_fp}); cannot use --publish-since with changed definitions. "
+                         f"Use another RISK_MONGO_DB or pass --replace-version without --publish-since.")
+            if not args.replace_version:
+                sys.exit(f"MongoDB database '{args.mongo_db}' holds version={old_ver}, fp={old_fp}, "
+                         f"refusing to mix with version={version}, fp={cfg_fp}. "
+                         f"Use another RISK_MONGO_DB (e.g. gdelt_risk_{version}) or pass --replace-version.")
+            replace_needed = True
+    if pending is not None:
+        if pending.get("rules_version") != version or pending.get("config_fingerprint") != cfg_fp:
+            if not args.replace_version:
+                sys.exit(f"MongoDB database '{args.mongo_db}' has an interrupted replacement publish; pass --replace-version.")
+        replace_needed = True
+    publish_id = uuid.uuid4().hex if replace_needed else None
+    spark = build_session("gdelt-risk-bootstrap", 8)
+    out = args.batch_out.rstrip("/")
     if args.target == "redis":
         import redis
         sink = RedisSink(redis.Redis.from_url(args.redis), args.redis_prefix)
@@ -306,15 +359,21 @@ def main() -> None:
     alerts = (spark.read.parquet(f"{out}/alerts/rules_version={version}")
               .withColumn("time_epoch", F.col("time").cast("long")).drop("time").where(allowed))
     location_ids = [loc["id"] for loc in config["locations"]]
-    if args.publish_since:
-        since_dt = datetime.fromisoformat(args.publish_since)
+    if publish_id is not None:
+        db.snapshot_meta.replace_one(
+            {"_id": "pending_cleanup"},
+            {"_id": "pending_cleanup", "publish_id": publish_id, "rules_version": version,
+             "config_fingerprint": cfg_fp, "started_at": datetime.now(timezone.utc).replace(tzinfo=None)},
+            upsert=True,
+        )
+    if since_dt is not None:
         since_epoch = epoch(since_dt)
         n_days = publish_scores(scores.where(F.col("time_epoch") >= since_epoch), db, series)
         n_alerts = publish_alerts(alerts.where(F.col("time_epoch") >= since_epoch), db, version,
                                   location_ids, series, since_dt, end)
     else:
-        n_days = publish_scores(scores, db, series)
-        n_alerts = publish_alerts(alerts, db, version, location_ids, series, origin, end)
+        n_days = publish_scores(scores, db, series, publish_id=publish_id)
+        n_alerts = publish_alerts(alerts, db, version, location_ids, series, origin, end, publish_id=publish_id)
     n_traffic = publish_traffic(args.traffic, db) if args.traffic else 0
 
     def final_armed(frame: pd.DataFrame) -> pd.DataFrame:
@@ -346,8 +405,11 @@ def main() -> None:
             "level_pct": nan if row["level_pct"] is None else row["level_pct"],
             "S": nan if row["S"] is None else row["S"], "n_events": row["n_events"] or 0})
     until = (end - timedelta(minutes=15)).strftime("%Y%m%d%H%M%S")
-    digest_row = scores.agg(F.count("*").alias("n"), F.sum("S_norm").alias("s"), F.sum("n_events").alias("e")).first()
-    digest_payload = (f"{until}|{version}|{int(digest_row.n or 0)}|"
+    row_hash = F.xxhash64("location_id", "loc_variant", "signal", "time_epoch",
+                          F.round("S_norm", 6), "n_events")
+    digest_row = scores.agg(F.count("*").alias("n"), F.bit_xor(row_hash).alias("x"),
+                            F.sum(F.round("S_norm", 6)).alias("s"), F.sum("n_events").alias("e")).first()
+    digest_payload = (f"{until}|{version}|{cfg_fp}|{int(digest_row.n or 0)}|{int(digest_row.x or 0)}|"
                       f"{round(float(digest_row.s or 0.0), 6)}|{int(digest_row.e or 0)}")
     bootstrap_id = hashlib.sha256(digest_payload.encode()).hexdigest()[:16]
     sink.add("set", "bootstrap_id", bootstrap_id)
@@ -355,9 +417,13 @@ def main() -> None:
     sink.flush()
     where = f"Redis {args.redis_prefix}*"
     if args.target == "snapshot":
-        meta = sink.save(db, until, config_text, rules_version=version)
+        meta = sink.save(db, until, config_text, rules_version=version, config_fingerprint=cfg_fp)
         where = (f"MongoDB snapshot {meta['sid']} ({meta['ops']} operations, {meta['bytes'] / 1e6:.1f} MB "
                  f"compressed, {meta['raw_bytes'] / 1e6:.1f} MB raw)")
+    if publish_id is not None:
+        db[score_store.COLLECTION].delete_many({"publish_id": {"$ne": publish_id}})
+        db.alerts.delete_many({"publish_id": {"$ne": publish_id}})
+        db.snapshot_meta.delete_one({"_id": "pending_cleanup"})
     print(f"bootstrapped live state up to {until} into {where}: {len(series)} series per location, "
           f"{n_days} score day-documents, {n_alerts} alerts, {n_traffic} PortWatch days", flush=True)
     spark.stop()

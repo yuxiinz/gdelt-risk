@@ -25,7 +25,7 @@ from __future__ import annotations
 import json
 import uuid
 import zlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 CHUNK = 4 * 1024 * 1024
 OPS = ("set", "hset", "sadd", "rpush", "zadd")
@@ -108,18 +108,34 @@ class SnapshotSink:
     def flush(self) -> None:
         pass
 
-    def save(self, db, until: str, config_yaml: str, rules_version: str | None = None) -> dict:
+    def save(self, db, until: str, config_yaml: str, rules_version: str | None = None,
+             config_fingerprint: str | None = None, grace_seconds: int = 600) -> dict:
         self._seal()
         sid = uuid.uuid4().hex[:12]
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        prev = load_meta(db)
         for i, data in enumerate(self.chunks):
-            db.snapshot_chunks.replace_one({"_id": f"{sid}:{i:05d}"}, {"sid": sid, "i": i, "data": data}, upsert=True)
-        meta = {"sid": sid, "until": until, "created_at": datetime.now(timezone.utc).replace(tzinfo=None),
+            db.snapshot_chunks.replace_one({"_id": f"{sid}:{i:05d}"},
+                                           {"sid": sid, "i": i, "data": data, "created_at": now}, upsert=True)
+        meta = {"sid": sid, "until": until, "created_at": now,
                 "ops": self.count, "chunks": len(self.chunks), "bytes": sum(map(len, self.chunks)),
                 "raw_bytes": self.raw_bytes, "config_yaml": config_yaml}
         if rules_version is not None:
             meta["rules_version"] = rules_version
+        if config_fingerprint is not None:
+            meta["config_fingerprint"] = config_fingerprint
         db.snapshot_meta.replace_one({"_id": "current"}, meta, upsert=True)
-        db.snapshot_chunks.delete_many({"sid": {"$ne": sid}})
+        if prev and prev.get("sid") and prev["sid"] != sid:
+            db.snapshot_chunks.update_many(
+                {"sid": prev["sid"], "retired_at": {"$exists": False}},
+                {"$set": {"retired_at": now}},
+            )
+        if grace_seconds <= 0:
+            db.snapshot_chunks.delete_many({"sid": {"$ne": sid}, "retired_at": {"$exists": True}})
+        else:
+            cutoff = now - timedelta(seconds=grace_seconds)
+            db.snapshot_chunks.delete_many({"sid": {"$ne": sid}, "retired_at": {"$lt": cutoff}})
+        db.snapshot_chunks.delete_many({"sid": {"$ne": sid}, "created_at": {"$lt": now - timedelta(days=1)}})
         return meta
 
 
