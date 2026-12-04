@@ -54,7 +54,7 @@ def test_complete_batch_goes_out_at_once(gdelt):
 
 
 def test_young_batch_waits_even_if_gdelt_is_ahead(gdelt):
-    stamp = stamp_minutes_ago(0)
+    stamp = stamp_minutes_ago(-15)      # the next quarter hour: always younger than the 10-minute skip grace
     later = producer.stamp_after(stamp, 2)
     gdelt.update({(stamp, "mentions"), (later, "export"), (later, "mentions")})
     assert run(stamp, later) is None

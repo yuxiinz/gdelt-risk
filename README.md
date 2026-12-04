@@ -47,12 +47,9 @@ Each store has one job: HDFS keeps the full raw data that Spark recomputes from,
    - Build the FeatureID gazetteer for the 8 new locations from the full history, and review their provisional coordinates and radii.
 2. **Score the full history** (2022 to now) on the cluster and publish it to Atlas. Measured at about 1 MB per series-year, four stored series × 10 locations × 5 years is about 200 MB of the 512 MB free tier.
 3. **Full backtest and metrics**:
-   - event precision, using GDACS and PortWatch disruption events;
-   - impact precision and recall;
-   - lead time by event type (predictable escalations versus sudden accidents);
-   - two baselines (random alerts, plain article count);
-   - English only against both streams, per location;
-   - a held-out check of the candidate rule "z plus long-run level": tune on 2022 to 2024, test on 2025 to 2026.
+   - ✅ The evaluation is built and tested ([design.md](docs/design.md), section 2): every disruption, recall, warning / impact / event precision (GDACS), lead times, the random-alert and article-count baselines, tune (2022 to 2024) and test (2025 on) splits, and the candidate rule "z ≥ 3 and long-run level ≥ 90%". On the case study it reproduces the published lead times.
+   - Run it on the full history once the download and the gazetteer are done: `dataproc/run_backtest.sh` scores both stream settings and evaluates them.
+   - Lead time by event type (conflict, weather, accident, slow onset) from the per-disruption output.
 4. **Benchmarks** at 1%, 10% and 100% of the data: one machine against the cluster, Spark against MapReduce and Dask, with BigQuery as a reference point.
 5. **Incremental publishing**: `run_publish.sh` continues from the last published day. Then check on real data that live scores equal the cluster's later recomputation; they should differ only where GDELT files arrived late.
 6. Optional: GKG article titles, embeddings and semantic search.
@@ -79,7 +76,7 @@ serving/         Read-only API and dashboard, replay demo, MongoDB account check
 dataproc/        NYU Dataproc runbook and scripts: environment check, smoke run, month run,
                  full-history ingest, publish to Atlas
 tests/           Consistency tests
-tools/           One-off analyses, e.g. the PortWatch location screening
+tools/           One-off analyses and inputs: PortWatch location screening, GDACS hazard download
 docs/            Design, findings, original proposal
 ```
 

@@ -336,7 +336,7 @@ def main() -> None:
                          & (alert_pdf["signal"] == row.signal)].sort_values("time")
         dis = disruptions[disruptions["location_id"] == row.location_id].sort_values("start")
         summary.append({"location_id": row.location_id, "loc_variant": row.loc_variant, "signal": row.signal,
-                        **evaluate(mine, dis, config["disruption"])})
+                        **evaluate(mine, dis, config["disruption"], config.get("quiet_until"))})
     summary = pd.DataFrame(summary)
     spark.createDataFrame(summary.astype(str)).coalesce(1).write.mode("overwrite").option("header", True) \
         .csv(f"{out}/summary/rules_version={version}")

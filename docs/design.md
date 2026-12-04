@@ -49,7 +49,16 @@ Rules live in `common/rules.yaml` and locations in `common/locations.yaml`. Each
 7. **Baseline**: every day at 00:00 UTC, the median and 1.4826 × MAD of `S_norm` over the previous 28 days, excluding the last 24 hours. σ has a floor of ln 2. `z = (S_norm − μ) / σ`.
 8. **Long-run level** `level_pct`: the percentile of the current value among all earlier values. Unlike z, it does not fall back while risk persists.
 9. **Alerts**: fire when z ≥ 3 with at least 2 events in the window; re-arm only after z drops below 2 (hysteresis).
-10. **Evaluation**: a disruption is at least 3 consecutive days on which the 3-day mean of PortWatch daily traffic is below 75% of the baseline (the same weekday over the previous 8 weeks). Episodes no more than 7 days apart are merged. Lead time is computed for windows of 14 and 30 days before onset.
+10. **Disruption labels**: a disruption is at least 3 consecutive days on which the 3-day mean of PortWatch daily traffic is below 75% of the baseline (the same weekday over the previous 8 weeks). Episodes no more than 7 days apart are merged. Ports, whose daily port calls are small counts, use a 7-day mean, 60% and 5 days.
+11. **Backtest evaluation** (`common/evaluation.py`, run by `batch/evaluate_spark.py`), for every location, variant, signal, alert rule, split and window W (14 and 30 days):
+    - a disruption is **warned** if an alert falls between W days before its onset and 1 day after; recall and lead times (earliest and closest alert) follow;
+    - every alert gets one class: **lead** (a disruption starts within W days), **during** (inside a disruption), **hazard** (a GDACS natural hazard near the location, from 2 days before to 3 days after it), or **false**;
+    - three precisions: warning (lead), impact (lead + during), event (lead + during + hazard); and false alarms per 30 days;
+    - **baselines**: the same number of alerts at random times (200 trials), and the plain article-count signal;
+    - **splits**: tune on 2022 to 2024, test on 2025 onward. Alert-rule variants (the live rule, and candidates such as "z ≥ 3 and long-run level ≥ 90%", an optional condition of the shared alert step) are regenerated from the stored scores and compared on both;
+    - results are pooled over locations (location "ALL") as well as per location.
+
+    The case-study summary (`summary.csv`: lead times for the first disruption, alerts in the run's `quiet_until` period) is kept for continuity.
 
 How the rules evolved from v0 through v2, and why, is in [findings_red_sea.md](findings_red_sea.md#rule-versions). The point of v2 is that **every definition uses only data available at time t**. v1 had three places that used later data: the full-period median, the incident's maximum weight, and URL de-duplication over all history. No live system can reproduce results that depend on the future.
 
@@ -90,6 +99,7 @@ Deliberately not stored: historical raw zips; raw events in MongoDB (they duplic
 | `test_live_matches_batch.py` (3 tests × 2 stream settings) | A replay of 36 days (3,456 batches) through Kafka, Spark Streaming, Redis and MongoDB matches batch point by point, with both streams and with English only | Docker services |
 | `test_warm_start.py` (5 tests × all series / the live subset) | Batch up to Dec 5 + snapshot + live continuation equals one batch run over the whole period, which also confirms the rules use only data available at time t; the snapshot stored in MongoDB and replayed by `load_snapshot.py` gives exactly the Redis contents of writing directly; only the configured series are stored | Docker services |
 | `test_producer_wait.py` (4 tests) | When the live producer releases a batch with a missing GDELT file: at once when complete, after 10 minutes once GDELT is ahead, otherwise after 45 | None (GDELT faked) |
+| `test_evaluation.py` (8 tests) | The backtest definitions on hand-made inputs: alert classes and their priority, lead times, recall with a series that has no alerts, the random baseline at chance level, splits and warm-up, GDACS radius and level, the candidate rule waiting for the long-run level, the configurable quiet period | None |
 | `test_score_store.py` (3 tests) | Day documents give back exactly what was written, for batch publishing and for live 15-minute updates across midnight | Local MongoDB |
 | `test_ingest.py` (3 tests) | The distributed downloader reads the same files and rows as the case study, and scoring the full canonical data matches scoring the case-study candidates | `RUN_NETWORK_TESTS=1` |
 | `test_streams.py` (3 tests) | With `streams: [english]`, pandas and Spark still agree point by point, and the English-only inputs are a strict subset of the two-stream inputs; `test_live_matches_batch.py` runs for both settings | Slice data |

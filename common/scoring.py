@@ -79,10 +79,14 @@ def level_pct(history: np.ndarray, values) -> np.ndarray:
     return 100.0 * (lo + hi) / 2 / len(history)
 
 
-def alert_step(armed: bool, z: float, n_events: int, rules: dict) -> tuple[bool, bool]:
+def alert_step(armed: bool, z: float, n_events: int, rules: dict, level: float | None = None) -> tuple[bool, bool]:
     """Hysteresis. Returns (fire, armed_after): fire when armed and z >= alert_z with
-    enough events; re-arm only after z falls below alert_rearm_z."""
-    if armed and z >= rules["alert_z"] and n_events >= rules["alert_min_events"]:
+    enough events; re-arm only after z falls below alert_rearm_z.
+    Optional rules["alert_min_level"] (a candidate rule, evaluated in backtests only) also requires
+    the long-run level to be at least that percentile; while it is not, the series stays armed."""
+    min_level = rules.get("alert_min_level")
+    level_ok = min_level is None or (level is not None and not np.isnan(level) and level >= min_level)
+    if armed and z >= rules["alert_z"] and n_events >= rules["alert_min_events"] and level_ok:
         return True, False
     if not armed and z < rules["alert_rearm_z"]:
         return False, True
@@ -133,15 +137,17 @@ def find_alerts(frame: pd.DataFrame, rules: dict) -> pd.DataFrame:
     """Run alert_step over a whole series (sorted by time)."""
     alerts, armed = [], True
     for row in frame.itertuples(index=False):
-        fire, armed = alert_step(armed, row.z, row.n_events, rules)
+        fire, armed = alert_step(armed, row.z, row.n_events, rules, row.level_pct)
         if fire:
             alerts.append({"time": row.time, "z": round(row.z, 2), "S": round(row.S, 2),
                            "n_events": row.n_events, "level_pct": round(row.level_pct, 1)})
     return pd.DataFrame(alerts, columns=["time", "z", "S", "n_events", "level_pct"])
 
 
-def evaluate(alerts: pd.DataFrame, disruptions: pd.DataFrame, cfg: dict) -> dict:
-    """Lead times for the first disruption under each match window (days before onset)."""
+def evaluate(alerts: pd.DataFrame, disruptions: pd.DataFrame, cfg: dict, quiet_until: str | None = None) -> dict:
+    """Case-study summary: lead times for the FIRST disruption under each match window (days before
+    onset), and alerts before `quiet_until` (a known quiet period; run config key). The full backtest
+    over every disruption, with precision, recall and baselines, is common/evaluation.py."""
     after = pd.Timedelta(days=cfg["match_after_days"])
     result = {"alerts": len(alerts)}
     start = pd.Timestamp(disruptions["start"].iloc[0]) if len(disruptions) else None
@@ -158,5 +164,6 @@ def evaluate(alerts: pd.DataFrame, disruptions: pd.DataFrame, cfg: dict) -> dict
     widest = max(cfg["match_windows_days"])
     result[f"unmatched_before_{widest}d"] = (int((alerts["time"] < start - pd.Timedelta(days=widest)).sum())
                                               if start is not None else len(alerts))
-    result["alerts_before_oct7"] = int((alerts["time"] < pd.Timestamp("2023-10-07")).sum())
+    result["alerts_in_quiet_period"] = (int((alerts["time"] < pd.Timestamp(quiet_until)).sum())
+                                        if quiet_until else None)
     return result

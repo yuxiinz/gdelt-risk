@@ -78,6 +78,19 @@ tail -f ~/ingest.log
 
 2022 年实测（8 × 4 核）：每月约 400 秒（0 失败，上游偶尔缺几个批次）。5 年约 6.5 小时、55 GB、1.5 万个文件。结束日期用昨天：当天的 GDELT 还不完整。全量的评分和发布要等地点和规则定下来再做，因为二者都会改变分数。
 
+## 回测（全量历史和 gazetteer 完成之后）
+
+```bash
+nohup env SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_backtest.sh 2022-01-01 2026-12-02 > ~/backtest.log 2>&1 &
+```
+
+对平台的全部地点，这个脚本会：
+1. 拉取 PortWatch 标签和 GDACS 灾害；
+2. 对 canonical 层评分两次，分别用两条 GDELT 流和只用英文；
+3. 分别运行 `batch/evaluate_spark.py`。
+
+结果写到 `dataproc/backtest/<流设置>/`（`metrics.csv`、`alerts.csv`、`disruptions.csv`），文件很小，可以提交到仓库供报告使用。
+
 ## 第 4 步：发布到 MongoDB Atlas，供实时层使用
 
 实时层在 PC 上，集群连不到它；两边通过 MongoDB Atlas 交接（见 [docs/design.md](../docs/design.zh.md) 第 6 节）。
@@ -112,6 +125,7 @@ dataproc/run_publish.sh 2026-10-01 2026-12-02             # → dataproc/publish
 | `run_smoke.sh`、`compare_outputs.py` | 第 2 步；`compare_outputs.py` 可以与 pandas 参考结果（`--pandas-out`）或另一份 Spark 输出（`--spark-ref`）比较 |
 | `run_month.sh`、`expected/` | 第 3 步 |
 | `run_ingest.sh` | 全量历史，按月分段 |
+| `run_backtest.sh` | 全部地点的回测，两种流设置 |
 | `run_publish.sh` | 第 4 步 |
 | `diagnose_diff.py` | 比较失败时用：按地点、变体、日期列出哪些事件和分数点不一致 |
 | `run_slice.sh` | 可选：把本机的切片数据传上去，与 pandas 参考实现比较 |

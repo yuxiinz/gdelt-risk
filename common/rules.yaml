@@ -5,6 +5,23 @@
 # The variant the platform uses; the others are computed alongside as comparators.
 primary: {loc_variant: gazetteer, signal: incident}
 
+# Backtest evaluation (common/evaluation.py, batch/evaluate_spark.py).
+evaluation:
+  windows_days: [14, 30]          # an alert warns of a disruption starting within W days
+  after_days: 1                   # ...or up to 1 day after its onset
+  warmup_days: 28                 # no baseline before this: not evaluated
+  splits:                         # tune rules on one, check them on the other
+    tune: ["2022-01-01", "2024-12-31"]
+    test: ["2025-01-01", null]
+  rule_variants:                  # alert rules compared on the same scores
+    z3: {}                                    # the live rule
+    z3_level90: {alert_min_level: 90}         # candidate: also long-run level >= 90%
+  random_trials: 200              # random-alert baseline
+  random_seed: 7
+  hazard_window_days: [2, 3]      # a GDACS hazard explains alerts from 2 days before to 3 after it
+  hazard_radius_km: {TC: 600, EQ: 300, FL: 200, VO: 200, DR: 500}
+  hazard_min_alert: {TC: Green, EQ: Orange, FL: Orange, VO: Orange, DR: Orange}
+
 rules:
   version: v2   # v0 -> v1: event-age filter, actor-pair incidents, hysteresis, 14/30-day windows
                 # v1 -> v2: causal only (live == batch): trailing global reference, incident

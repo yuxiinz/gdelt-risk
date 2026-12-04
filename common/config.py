@@ -4,7 +4,7 @@ A run config (slice_red_sea/config.yaml, live/config_live.yaml, or one generated
 what belongs to the run: period, streams, series, download box. The rules and the locations are
 shared, so they are referenced instead of copied:
 
-    rules_file: common/rules.yaml          -> primary, rules, disruption
+    rules_file: common/rules.yaml          -> primary, rules, disruption, evaluation
     locations_file: common/locations.yaml  -> locations
     location_ids: [bab_el_mandeb, suez]    -> optional subset, in this order
 
@@ -20,7 +20,7 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
-SHARED_RULE_KEYS = ("primary", "rules", "disruption")
+SHARED_RULE_KEYS = ("primary", "rules", "disruption", "evaluation")
 
 
 def resolve(config: dict) -> dict:

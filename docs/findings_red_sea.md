@@ -57,6 +57,30 @@ The full comparison of the three signals (incident-weighted, event-weighted, pla
 | --- | --- | --- | --- | --- |
 | Count | 23 | 8 | 11 | 8 |
 
+## Full evaluation of the case study (2026-12-04)
+
+The backtest evaluation (`common/evaluation.py`, [design.md](design.md), section 2) was run on the case study. It counts every disruption and classifies every alert, against a random-alert baseline with the same number of alerts. On the first disruption it reproduces the lead times above (Bab el-Mandeb: circle 21.6 days, gazetteer 28.8; Suez 25.2). There are three disruptions in the period: Bab el-Mandeb 2023-12-19, Suez 2024-01-11 and 2024-03-04. All three were warned under every location match.
+
+Incident signal, 30-day window:
+
+| Location, match | Rule | Alerts | Warning precision (random) | Impact precision | False alarms / 30 days |
+| --- | --- | --- | --- | --- | --- |
+| Bab el-Mandeb, circle | z ≥ 3 | 13 | **0.54** (0.14) | 0.69 | 0.56 |
+| Bab el-Mandeb, gazetteer | z ≥ 3 | 17 | 0.35 (0.15) | 0.47 | 1.25 |
+| Bab el-Mandeb, gazetteer | z ≥ 3 and level ≥ 90 | 14 | 0.43 (0.14) | 0.57 | 0.83 |
+| Suez, gazetteer | z ≥ 3 | 15 | 0.27 (0.28) | 0.33 | 1.39 |
+| Both, gazetteer (pooled) | z ≥ 3 | 32 | 0.31 (0.21) | 0.41 | 1.32 |
+| Both, gazetteer (pooled) | z ≥ 3 and level ≥ 90 | 28 | 0.36 (0.21) | 0.46 | 1.04 |
+| Baseline: article count, gazetteer (pooled) | z ≥ 3 | 40 | 0.30 (0.21) | 0.43 | 1.60 |
+
+**Notes**
+- **Recall says little here.** There are only three disruptions, and 30 or more alerts. Random alerts warn of 87–98% of the disruptions just as often, so **precision against the random baseline** is the measure to read.
+- **Bab el-Mandeb's alerts carry real information**: 54% of the circle's alerts preceded the traffic drop, against 14% at random (3.8 times).
+- **Suez's do not**: its precision equals chance. Its alerts follow the Red Sea attacks rather than anything at the canal itself (finding 7).
+- **The incident weighting barely beats a plain article count** when pooled (0.31 against 0.30), though it raises fewer false alarms (1.32 against 1.60 per 30 days).
+- **The candidate rule** (z ≥ 3 and long-run level ≥ 90%) keeps every warning and cuts false alarms by a fifth. It was designed on this case, so only the 2025–2026 test split of the full backtest can confirm it.
+- No GDACS hazard falls near either location in the period, so event precision equals impact precision here.
+
 ## Rule versions
 
 | Version | Changes | Why |

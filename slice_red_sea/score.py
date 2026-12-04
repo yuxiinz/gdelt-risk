@@ -233,7 +233,7 @@ def main() -> None:
         alert_rows.append(alerts)
         mine = disruptions[disruptions["location_id"] == location_id].sort_values("start")
         summary.append({"location_id": location_id, "loc_variant": loc_variant, "signal": signal,
-                        **evaluate(alerts, mine, config["disruption"])})
+                        **evaluate(alerts, mine, config["disruption"], config.get("quiet_until"))})
     pd.concat(scored, ignore_index=True).to_parquet(out / "scores.parquet", index=False)
     pd.concat(alert_rows, ignore_index=True).to_csv(out / "alerts.csv", index=False)
     summary = pd.DataFrame(summary)

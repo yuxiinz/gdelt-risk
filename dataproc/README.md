@@ -80,6 +80,19 @@ tail -f ~/ingest.log
 
 Measured on 2022 with 8 × 4 cores: about 400 s per month (0 failures; a few batches missing upstream). Five years is about 6.5 hours, about 55 GB and 15,000 files. End at yesterday: today's GDELT is not complete yet. Scoring and publishing the full history waits until the locations and rules are final, since both change the scores.
 
+## Backtest (after the full history and the gazetteer)
+
+```bash
+nohup env SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_backtest.sh 2022-01-01 2026-12-02 > ~/backtest.log 2>&1 &
+```
+
+For all platform locations, the script:
+1. fetches PortWatch labels and GDACS hazards;
+2. scores the canonical layer twice, with both GDELT streams and with English only;
+3. runs `batch/evaluate_spark.py` on each.
+
+The results go to `dataproc/backtest/<streams>/` (`metrics.csv`, `alerts.csv`, `disruptions.csv`), small enough to commit for the report.
+
 ## Step 4: publish to MongoDB Atlas for the live machine
 
 The live layer runs on a PC, which the cluster cannot reach; the two meet in MongoDB Atlas ([docs/design.md](../docs/design.md), section 6).
@@ -116,6 +129,7 @@ Choose an end date close to today: the PC replays from there to now from the GDE
 | `run_smoke.sh`, `compare_outputs.py` | Step 2; `compare_outputs.py` compares against the pandas reference (`--pandas-out`) or another Spark output (`--spark-ref`) |
 | `run_month.sh`, `expected/` | Step 3 |
 | `run_ingest.sh` | Full history, month by month |
+| `run_backtest.sh` | Backtest of all locations, both stream settings |
 | `run_publish.sh` | Step 4 |
 | `diagnose_diff.py` | When a comparison fails: which events and score points differ, by location, variant and day |
 | `run_slice.sh` | Optional: upload the local case-study data and compare with the pandas reference |

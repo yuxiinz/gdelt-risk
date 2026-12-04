@@ -49,7 +49,16 @@
 7. **基线**：每天 00:00 UTC，用前 28 天（不含最近 24 小时）的 `S_norm` 计算中位数和 1.4826 × MAD，σ 的下限为 ln 2。`z = (S_norm − μ) / σ`。
 8. **长期水平** `level_pct`：当前值在全部更早历史中的百分位。风险持续时不会像 z 那样回落。
 9. **报警**：z ≥ 3、且窗口内至少 2 个事件时触发；z 回落到 2 以下才重新武装（滞回）。
-10. **评估**：PortWatch 日流量的 3 日均值低于"前 8 周同一星期几"基线的 75%，连续至少 3 天，算一次 disruption；间隔不超过 7 天的两段合并。lead time 分别在起始前 14 天和 30 天两个窗口中计算。
+10. **中断标签**：PortWatch 日流量的 3 日均值低于"前 8 周同一星期几"基线的 75%，连续至少 3 天，算一次 disruption；间隔不超过 7 天的两段合并。港口的每日靠港次数数值小，改用 7 日均值、60%、5 天。
+11. **回测评估**（`common/evaluation.py`，由 `batch/evaluate_spark.py` 运行）：对每个地点、变体、信号、alert 规则、时间段和窗口 W（14 天和 30 天）：
+    - 如果在一次中断开始前 W 天到开始后 1 天之间有 alert，这次中断算**被预警**；由此得到召回率和提前量（最早和最近的 alert）；
+    - 每条 alert 只归为一类：**lead**（W 天内有中断开始）、**during**（落在中断期间）、**hazard**（地点附近的 GDACS 自然灾害，灾害前 2 天到结束后 3 天）、**false**；
+    - 三种精确率：预警（lead）、影响（lead + during）、事件（lead + during + hazard）；以及每 30 天的误报数；
+    - **基线**：相同数量、随机时间的 alert（200 次试验的平均），以及单纯计数报道的信号；
+    - **时间段**：2022–2024 年调参，2025 年起检验。各种 alert 规则（实时规则，以及"z ≥ 3 且长期水平 ≥ 90%"等候选规则，后者是共享 alert 步骤的一个可选条件）从存储的分数重新生成 alert，在两个时间段上比较；
+    - 结果既按地点给出，也汇总所有地点（location 为 "ALL"）。
+
+    案例研究的 summary（`summary.csv`：第一次中断的提前量、运行配置 `quiet_until` 之前的 alert 数）保留，便于和之前对照。
 
 v0 → v1 → v2 的演变和原因见 [findings_red_sea.md](findings_red_sea.zh.md#规则演变)。v2 的要点是：**每个定义都只能用 t 时刻之前的数据**。v1 中有三处会用到之后的数据：全期间中位数、incident 最大权重、无限期的 URL 去重。实时系统不可能复现这样的结果。
 
@@ -90,6 +99,7 @@ v0 → v1 → v2 的演变和原因见 [findings_red_sea.md](findings_red_sea.zh
 | `test_live_matches_batch.py`（3 项 × 2 种流设置） | 回放 36 天、3,456 个批次，经过 Kafka、Streaming、Redis、MongoDB，结果与批处理逐点一致；两条流和只用英文各跑一遍 | Docker 服务 |
 | `test_warm_start.py`（5 项 × 全部序列 / 实时子集） | "批处理到 12-05 + 快照 + 实时续跑"等于一次批处理跑完，同时验证规则只用 t 时刻之前的数据；存入 MongoDB、再由 `load_snapshot.py` 回放的快照，与直接写入的 Redis 内容完全相同；只存配置的序列 | Docker 服务 |
 | `test_producer_wait.py`（4 项） | 实时 producer 何时发出缺文件的批次：齐了立即发；GDELT 已经往前走时等 10 分钟；否则等 45 分钟 | 无（模拟 GDELT） |
+| `test_evaluation.py`（8 项） | 用手工构造的输入检验回测定义：alert 分类及优先级、提前量、没有 alert 的序列的召回率、随机基线处于偶然水平、时间段与预热期、GDACS 半径与等级、候选规则等待长期水平、可配置的静默期 | 无 |
 | `test_score_store.py`（3 项） | 按天存储的文档读回的值与写入完全一致，包括批处理发布和跨午夜的实时 15 分钟更新 | 本地 MongoDB |
 | `test_ingest.py`（3 项） | 分布式下载与切片读取的文件、行数相同；用全量 canonical 数据评分，与用切片候选数据评分逐点一致 | `RUN_NETWORK_TESTS=1` |
 | `test_streams.py`（3 项） | `streams: [english]` 时 pandas 与 Spark 仍逐点一致，且只用英文时的输入严格是两条流输入的子集；`test_live_matches_batch.py` 对两种设置各跑一遍 | 切片数据 |
