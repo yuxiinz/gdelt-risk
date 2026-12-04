@@ -24,7 +24,7 @@ MongoDB:
   alerts      one document per alert (deterministic _id), with the top contributing incidents/events
 
 Only the configured series (config key `series`, default every variant x signal) are kept.
-  batches   one document per scored batch: rows, processing time, lag behind GDELT
+  batches   one document per scored batch: rows, processing time, lag behind GDELT (kept 30 days)
 
 All decisions go through common.scoring, the same code the batch job uses.
 """
@@ -49,7 +49,8 @@ from common.scoring import alert_step, day_baseline, global_reference, level_pct
 VARIANTS = ("circle", "gazetteer", "region", "region+country")
 SIGNALS = ("incident", "event", "count")
 WINDOW_BINS = 96
-GC_SECONDS = 40 * 86400   # wall-clock expiry for garbage collection only; logic uses bins
+GC_SECONDS = 40 * 86400
+BATCH_LOG_DAYS = 30   # wall-clock expiry for garbage collection only; logic uses bins
 
 
 class LiveState:
@@ -76,6 +77,8 @@ class LiveState:
         self._history: dict = {}     # series -> (S_norm values, times, first day not loaded yet)
         score_store.ensure_indexes(self.db)
         self.db.alerts.create_index([("time", 1)])
+        # The batch log is operational only (lag, processing time): keep 30 days, not the whole run.
+        self.db.batches.create_index([("scored_at", 1)], expireAfterSeconds=BATCH_LOG_DAYS * 86400)
 
     # ------------------------------------------------------------ helpers
     def k(self, *parts) -> str:
@@ -222,6 +225,11 @@ class LiveState:
     def _day_stats(self, day: datetime, series: tuple):
         key = (day, series)
         if key not in self._baseline:
+            # Batches arrive in time order, so a new day retires every cached day before it. Each entry
+            # holds the series' sorted history (about 1.4 MB per series over 5 years); keeping old days
+            # would grow memory by that much per series every day the scorer runs.
+            self._baseline = {k: v for k, v in self._baseline.items() if k[0] >= day}
+            self._reference = {d: v for d, v in self._reference.items() if d >= day}
             # History is read incrementally: only the days not loaded yet (whole days before `day`).
             values, times, loaded_until = self._history.get(series, (np.empty(0), np.empty(0, "datetime64[ns]"), None))
             if loaded_until is None or loaded_until < day:
