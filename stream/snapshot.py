@@ -108,7 +108,7 @@ class SnapshotSink:
     def flush(self) -> None:
         pass
 
-    def save(self, db, until: str, config_yaml: str) -> dict:
+    def save(self, db, until: str, config_yaml: str, rules_version: str | None = None) -> dict:
         self._seal()
         sid = uuid.uuid4().hex[:12]
         for i, data in enumerate(self.chunks):
@@ -116,6 +116,8 @@ class SnapshotSink:
         meta = {"sid": sid, "until": until, "created_at": datetime.now(timezone.utc).replace(tzinfo=None),
                 "ops": self.count, "chunks": len(self.chunks), "bytes": sum(map(len, self.chunks)),
                 "raw_bytes": self.raw_bytes, "config_yaml": config_yaml}
+        if rules_version is not None:
+            meta["rules_version"] = rules_version
         db.snapshot_meta.replace_one({"_id": "current"}, meta, upsert=True)
         db.snapshot_chunks.delete_many({"sid": {"$ne": sid}})
         return meta

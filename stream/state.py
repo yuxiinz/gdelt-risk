@@ -44,33 +44,34 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from common import score_store  # noqa: E402
-from common.scoring import alert_step, day_baseline, global_reference, level_pct, normalise  # noqa: E402
+from common.score_store import BIN_SECONDS, DEFAULT_PRIMARY, GC_SECONDS, SIGNALS, VARIANTS  # noqa: E402
+from common.scoring import alert_step, day_baseline, global_reference, level_pct, normalise, scale_factor  # noqa: E402
 
-VARIANTS = ("circle", "gazetteer", "region", "region+country")
-SIGNALS = ("incident", "event", "count")
-WINDOW_BINS = 96
-GC_SECONDS = 40 * 86400
 BATCH_LOG_DAYS = 30   # wall-clock expiry for garbage collection only; logic uses bins
 
 
 class LiveState:
-    def __init__(self, config: dict, redis_client, mongo_db, prefix: str = "") -> None:
+    def __init__(self, config: dict, redis_client, mongo_db, prefix: str = "",
+                 history_cache_dir: str | Path | None = None) -> None:
         self.rules = config["rules"]
         self.config = config
         self.r = redis_client
         self.db = mongo_db
         self.p = prefix
+        self.history_cache = Path(history_cache_dir) if history_cache_dir else None
         self.origin = datetime.fromisoformat(config["period"]["start"])
+        self.window_bins = int(self.rules["window_hours"] * 3600 // BIN_SECONDS)
         self.horizon = self.rules["url_dedupe_days"] * 96
         self.registry_seconds = self.rules["event_registry_days"] * 86400
         self.gap_seconds = self.rules["incident_gap_hours"] * 3600
-        self.primary = config.get("primary", {"loc_variant": "gazetteer", "signal": "incident"})
+        self.primary = config.get("primary", DEFAULT_PRIMARY)
         self.pairs = set(score_store.config_series(config))
         self.variants = {var for var, _ in self.pairs}
         self.series = [(loc["id"], var, sig) for loc in config["locations"] for var in VARIANTS for sig in SIGNALS
                        if (var, sig) in self.pairs]
         # Warm start: batch/bootstrap_live.py covered everything up to this stamp.
         self.until = self.r.get(self.k("bootstrap_until")) or ""
+        self.snapshot_id = self.r.get(self.k("bootstrap_id")) or ""
         self.until_epoch = (self.epoch(datetime.strptime(self.until, "%Y%m%d%H%M%S")) if self.until else -1)
         self._reference: dict = {}   # day -> global reference
         self._baseline: dict = {}    # (day, series) -> day_baseline() result
@@ -109,7 +110,48 @@ class LiveState:
             chunk = ids[i:i + 5000]
             values = self.r.mget([self.k("ev", e) for e in chunk])
             found.update(e for e, v in zip(chunk, values) if v is not None)
+        staged = self.r.smembers(self.k("stage_ids"))
+        if staged:
+            found.update(e for e in ids if str(e) in staged)
         return found
+
+    def stage_batch(self, stamp: str, tied_rows: list[dict], mention_rows: list[tuple[int, str]]) -> None:
+        """Buffer events/mentions for a stamp whose marker has not arrived yet across Spark triggers."""
+        if not stamp or stamp <= self.until:
+            return
+        if not tied_rows and not mention_rows:
+            return
+        pipe = self.r.pipeline()
+        pipe.sadd(self.k("staged_stamps"), stamp)
+        if tied_rows:
+            pipe.rpush(self.k("stage_ev", stamp), *[json.dumps(r) for r in tied_rows])
+            pipe.expire(self.k("stage_ev", stamp), GC_SECONDS)
+            pipe.sadd(self.k("stage_ids"), *[str(r["event_id"]) for r in tied_rows])
+        if mention_rows:
+            pipe.rpush(self.k("stage_mn", stamp), *[json.dumps([e, u]) for e, u in mention_rows])
+            pipe.expire(self.k("stage_mn", stamp), GC_SECONDS)
+        pipe.execute()
+
+    def pop_staged(self, stamp: str, tied_rows: list[dict], mention_rows: list[tuple[int, str]]):
+        """Merge previously staged events/mentions for `stamp` with the current micro-batch's rows."""
+        if not self.r.sismember(self.k("staged_stamps"), stamp):
+            return tied_rows, mention_rows
+        pipe = self.r.pipeline()
+        pipe.lrange(self.k("stage_ev", stamp), 0, -1)
+        pipe.lrange(self.k("stage_mn", stamp), 0, -1)
+        ev_raw, mn_raw = pipe.execute()
+        staged_ev = [json.loads(x) for x in (ev_raw or ())]
+        staged_mn = [tuple(json.loads(x)) for x in (mn_raw or ())]
+        return staged_ev + tied_rows, staged_mn + mention_rows
+
+    def clear_staged(self, stamp: str, event_ids) -> None:
+        pipe = self.r.pipeline()
+        pipe.delete(self.k("stage_ev", stamp), self.k("stage_mn", stamp))
+        pipe.srem(self.k("staged_stamps"), stamp)
+        ids = [str(e) for e in set(event_ids)]
+        if ids:
+            pipe.srem(self.k("stage_ids"), *ids)
+        pipe.execute()
 
     # ------------------------------------------------------------ events
     def apply_events(self, tied: list[dict]) -> None:
@@ -117,6 +159,13 @@ class LiveState:
         assign_locations(): event_id, location_id, loc_variant, added_epoch (UTC seconds),
         weight, EventRootCode, Actor1Code, Actor2Code, SOURCEURL."""
         tied = [row for row in tied if int(row["added_epoch"]) > self.until_epoch and row["loc_variant"] in self.variants]
+        if not tied:
+            return
+        event_ids = sorted({row["event_id"] for row in tied})
+        existing_raw = self.r.mget([self.k("ev", e) for e in event_ids])
+        existing_map = {e: (json.loads(v) if v else []) for e, v in zip(event_ids, existing_raw)}
+        already_tied = {(e, entry["loc"], entry["var"]) for e, entries in existing_map.items() for entry in entries}
+        tied = [row for row in tied if (row["event_id"], row["location_id"], row["loc_variant"]) not in already_tied]
         if not tied:
             return
         for row in tied:
@@ -136,7 +185,14 @@ class LiveState:
             added = int(row["added_epoch"])
             st = state[row["_key"]]
             if st is None or added - int(st["last"]) > self.gap_seconds:
-                st = {"last": added, "seq": (int(st["seq"]) + 1) if st else 1, "weight": row["weight"]}
+                if st is None:
+                    seq = f"{added}:1"
+                elif ":" in str(st["seq"]):
+                    prefix, num = str(st["seq"]).rsplit(":", 1)
+                    seq = f"{prefix}:{int(num) + 1}"
+                else:
+                    seq = str(int(st["seq"]) + 1)
+                st = {"last": added, "seq": seq, "weight": row["weight"]}
             else:
                 st = {**st, "last": added}
             state[row["_key"]] = st
@@ -147,13 +203,13 @@ class LiveState:
             pipe.lpush(self.k("incurl", incident), row["SOURCEURL"] or "")
             pipe.ltrim(self.k("incurl", incident), 0, 4)
             pipe.expire(self.k("incurl", incident), GC_SECONDS)
-        existing = self.r.mget([self.k("ev", e) for e in registry])
-        for (event_id, entries), old in zip(registry.items(), existing):
-            merged = (json.loads(old) if old else []) + entries
-            pipe.set(self.k("ev", event_id), json.dumps(merged), ex=GC_SECONDS)
+        for event_id, entries in registry.items():
+            old_by_lv = {(e["loc"], e["var"]): e for e in existing_map.get(event_id, [])}
+            for e in entries:
+                old_by_lv[(e["loc"], e["var"])] = e
+            pipe.set(self.k("ev", event_id), json.dumps(list(old_by_lv.values())), ex=GC_SECONDS)
         for key, st in state.items():
             pipe.hset(self.k("inc", key), mapping=st)
-            pipe.expire(self.k("inc", key), GC_SECONDS)
         pipe.execute()
 
     # ------------------------------------------------------------ mentions
@@ -204,7 +260,7 @@ class LiveState:
 
     # ------------------------------------------------------------ scoring
     def _global_factor(self, b: int, global_events: int) -> float:
-        bins = list(range(max(0, b - WINDOW_BINS + 1), b + 1))
+        bins = list(range(max(0, b - self.window_bins + 1), b + 1))
         self.r.hset(self.k("global"), b, global_events)
         rows = self.r.hmget(self.k("global"), bins)
         rolling = float(sum(int(v) for v in rows if v is not None))
@@ -216,11 +272,45 @@ class LiveState:
             prior = self.r.hmget(self.k("global_rolling"), list(range(lo, hi))) if hi > lo else []
             self._reference[day] = global_reference(np.array([float(v) for v in prior if v is not None]))
         reference = self._reference[day]
-        factor = rolling / reference if not np.isnan(reference) else 1.0
+        factor = float(scale_factor(rolling, reference))
         return max(factor, 0.25)
 
     def bin_of_dt(self, t: datetime) -> int:
         return int((t - self.origin).total_seconds() // 900)
+
+    def _cache_path(self, series: tuple) -> Path | None:
+        if self.history_cache is None:
+            return None
+        db_name = getattr(self.db, "name", "db")
+        loc, var, sig = series
+        return self.history_cache / f"{db_name}__{loc}__{var}__{sig}.npz"
+
+    def _load_cached_history(self, series: tuple):
+        path = self._cache_path(series)
+        if path is None or not path.exists():
+            return np.empty(0), np.empty(0, "datetime64[ns]"), None
+        try:
+            with np.load(path, allow_pickle=False) as data:
+                sid = str(data["snapshot_id"].item()) if "snapshot_id" in data.files else None
+                if (str(data["until"].item()) != self.until
+                        or str(data["version"].item()) != str(self.rules["version"])
+                        or sid != self.snapshot_id):
+                    return np.empty(0), np.empty(0, "datetime64[ns]"), None
+                loaded_until = datetime.fromisoformat(str(data["loaded_until"].item()))
+                return data["values"], data["times"].astype("datetime64[ns]"), loaded_until
+        except Exception:
+            return np.empty(0), np.empty(0, "datetime64[ns]"), None
+
+    def _save_cached_history(self, series: tuple, values: np.ndarray, times: np.ndarray, loaded_until: datetime) -> None:
+        path = self._cache_path(series)
+        if path is None:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.stem + ".tmp.npz")
+        np.savez_compressed(tmp, values=values, times=times.astype("datetime64[ns]"),
+                            loaded_until=loaded_until.isoformat(), until=self.until,
+                            version=str(self.rules["version"]), snapshot_id=self.snapshot_id)
+        tmp.replace(path)
 
     def _day_stats(self, day: datetime, series: tuple):
         key = (day, series)
@@ -230,12 +320,18 @@ class LiveState:
             # would grow memory by that much per series every day the scorer runs.
             self._baseline = {k: v for k, v in self._baseline.items() if k[0] >= day}
             self._reference = {d: v for d, v in self._reference.items() if d >= day}
-            # History is read incrementally: only the days not loaded yet (whole days before `day`).
-            values, times, loaded_until = self._history.get(series, (np.empty(0), np.empty(0, "datetime64[ns]"), None))
+            # History is loaded from local cache when valid, and only days after loaded_until hit MongoDB.
+            if series not in self._history:
+                values, times, loaded_until = self._load_cached_history(series)
+            else:
+                values, times, loaded_until = self._history[series]
             if loaded_until is None or loaded_until < day:
                 new_values, new_times = score_store.read_history(self.db, *series, loaded_until, day)
                 values, times = np.concatenate([values, new_values]), np.concatenate([times, new_times])
                 self._history[series] = (values, times, day)
+                self._save_cached_history(series, values, times, day)
+            else:
+                self._history[series] = (values, times, loaded_until)
             self._baseline[key] = day_baseline(values, times, np.datetime64(day, "ns"),
                                                np.datetime64(self.origin, "ns"), self.rules)
         return self._baseline[key]
@@ -243,37 +339,52 @@ class LiveState:
     def score(self, stamp: str, global_events: int) -> dict:
         """Score every series at this batch. Returns a summary of what was written."""
         began = time.time()
-        if stamp <= self.until or not self.r.sadd(self.k("done"), stamp):
+        if stamp <= self.until or self.r.sismember(self.k("done"), stamp):
             return {"stamp": stamp, "skipped": True}
         b = self.bin_of(stamp)
         t = self.time_of(b)
         day = t.replace(hour=0, minute=0)
         factor = self._global_factor(b, global_events)
-        bins = list(range(max(0, b - WINDOW_BINS + 1), b + 1))
+        bins = list(range(max(0, b - self.window_bins + 1), b + 1))
 
         pipe = self.r.pipeline()
         for loc, var, sig in self.series:
             series = f"{loc}|{var}|{sig}"
             for bb in bins:
                 pipe.hgetall(self.k("win", series, bb))
-            pipe.hgetall(self.k("w", series))
         loc_vars = sorted({(loc, var) for loc, var, _ in self.series})
         for loc, var in loc_vars:
             pipe.sunion([self.k("evbin", f"{loc}|{var}", bb) for bb in bins])
         results = pipe.execute()
 
         n_events = dict(zip(loc_vars, (len(s) for s in results[-len(loc_vars):])))
-        docs, alerts = [], []
-        armed_all = self.r.hgetall(self.k("armed"))
-        armed_updates = {}
-        step = len(bins) + 1
+        step = len(bins)
+        counts_list: list[dict[str, int]] = []
+        active_queries: list[tuple[int, str, list[str]]] = []
         for i, (loc, var, sig) in enumerate(self.series):
             block = results[i * step:(i + 1) * step]
-            weights = block[-1]
             counts: dict[str, int] = defaultdict(int)
-            for h in block[:-1]:
+            for h in block:
                 for unit, n in h.items():
                     counts[unit] += int(n)
+            counts_list.append(counts)
+            if sig != "count" and counts:
+                active_queries.append((i, f"{loc}|{var}|{sig}", sorted(counts)))
+
+        weights_by_idx: dict[int, dict[str, str]] = {}
+        if active_queries:
+            w_pipe = self.r.pipeline()
+            for _, series_name, units in active_queries:
+                w_pipe.hmget(self.k("w", series_name), units)
+            for (i, _, units), vals in zip(active_queries, w_pipe.execute()):
+                weights_by_idx[i] = {u: v for u, v in zip(units, vals) if v is not None}
+
+        docs, alerts, primary_rank = [], [], []
+        armed_all = self.r.hgetall(self.k("armed"))
+        armed_updates = {}
+        for i, (loc, var, sig) in enumerate(self.series):
+            counts = counts_list[i]
+            weights = weights_by_idx.get(i, {})
             if sig == "count":
                 s_raw = float(sum(counts.values()))
                 contributions = {}
@@ -290,7 +401,7 @@ class LiveState:
             ne = n_events[(loc, var)]
             series_key = f"{loc}|{var}|{sig}"
             armed = armed_all.get(series_key, "1") == "1"
-            fire, armed = alert_step(armed, z, ne, self.rules)
+            fire, armed = alert_step(armed, z, ne, self.rules, level)
             armed_updates[series_key] = "1" if armed else "0"
             docs.append({"location_id": loc, "loc_variant": var, "signal": sig, "time": t, "bin": b,
                          "S": s, "n_events": ne, "factor": factor, "S_norm": s_norm, "mu": mu,
@@ -304,15 +415,10 @@ class LiveState:
                                "z": round(z, 2), "S": round(s, 2), "n_events": ne, "level_pct": round(level, 1),
                                "rules_version": self.rules["version"], "evidence": evidence})
             if var == self.primary["loc_variant"] and sig == self.primary["signal"]:
-                rank = self.r.pipeline()
-                rank.zadd(self.k("rank:z"), {loc: 0.0 if np.isnan(z) else z})
-                rank.zadd(self.k("rank:level"), {loc: 0.0 if np.isnan(level) else level})
-                rank.hset(self.k("current", loc), mapping={"time": t.isoformat(), "z": z, "level_pct": level,
-                                                           "S": s, "n_events": ne})
-                rank.execute()
-        if armed_updates:
-            self.r.hset(self.k("armed"), mapping=armed_updates)
+                primary_rank.append((loc, z, level, s, ne))
 
+        # Write MongoDB before updating Redis state / `done`: if MongoDB fails transiently,
+        # the Spark micro-batch retry will re-run score() instead of silently skipping it.
         ops = [op for d in docs for op in score_store.point_updates(
             d["location_id"], d["loc_variant"], d["signal"], d["time"], d, d["mu"], d["sigma"])]
         if ops:
@@ -320,10 +426,22 @@ class LiveState:
         for alert in alerts:
             self.db.alerts.replace_one({"_id": score_store.alert_id(alert)},
                                        {**alert, "_id": score_store.alert_id(alert), "source": "live"}, upsert=True)
-            self.r.publish(self.k("alerts"), json.dumps(alert, default=str))
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         batch_doc = {"stamp": stamp, "time": t, "global_events": global_events, "alerts": len(alerts),
                      "processing_ms": round(1000 * (time.time() - began), 1), "scored_at": now,
                      "lag_seconds": round((now - (datetime.strptime(stamp, "%Y%m%d%H%M%S"))).total_seconds(), 1)}
         self.db.batches.update_one({"stamp": stamp}, {"$set": batch_doc}, upsert=True)
+
+        pipe = self.r.pipeline()
+        if armed_updates:
+            pipe.hset(self.k("armed"), mapping=armed_updates)
+        for loc, z, level, s, ne in primary_rank:
+            pipe.zadd(self.k("rank:z"), {loc: 0.0 if np.isnan(z) else z})
+            pipe.zadd(self.k("rank:level"), {loc: 0.0 if np.isnan(level) else level})
+            pipe.hset(self.k("current", loc), mapping={"time": t.isoformat(), "z": z, "level_pct": level,
+                                                       "S": s, "n_events": ne})
+        for alert in alerts:
+            pipe.publish(self.k("alerts"), json.dumps(alert, default=str))
+        pipe.sadd(self.k("done"), stamp)
+        pipe.execute()
         return batch_doc

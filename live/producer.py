@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -49,6 +50,7 @@ sys.path.insert(0, str(ROOT))
 from common.config import load_config  # noqa: E402
 from common.gdelt import (EVENT_COLUMNS, EVENT_KEEP, MENTION_COLUMNS, MENTION_KEEP,  # noqa: E402
                           STAMP_FORMAT, STREAMS, config_streams, fetch_table, latest_stamp, stamp_after)
+from common.score_store import DEFAULT_TOPIC_PREFIX  # noqa: E402
 
 CHUNK = 1500   # rows per message; keeps messages well under Kafka's 1 MB default
 
@@ -77,19 +79,24 @@ def publish_batch(producer: KafkaProducer, topic: str, stamp: str,
                   global_events: int, missing: list[str], streams: list[str]) -> int:
     sent = 0
     for table, frames, keep in (("events", events, EVENT_KEEP), ("mentions", mentions, MENTION_KEEP)):
+        futures = []
         for stream, frame in frames.items():
             rows = frame[keep].to_dict(orient="records")
             chunks = [rows[i:i + CHUNK] for i in range(0, len(rows), CHUNK)] or [[]]
             for index, chunk in enumerate(chunks):
-                producer.send(topic, key=stamp.encode(),
-                              value=json.dumps({"kind": table, "stamp": stamp, "stream": stream, "chunk": index,
-                                     "n_chunks": len(chunks), "rows": chunk}).encode())
+                futures.append(producer.send(
+                    topic, key=stamp.encode(),
+                    value=json.dumps({"kind": table, "stamp": stamp, "stream": stream, "chunk": index,
+                                      "n_chunks": len(chunks), "rows": chunk}).encode()))
                 sent += len(chunk)
         producer.flush()   # all events of the batch are durable before any mention / the marker
-    producer.send(topic, key=stamp.encode(), value=json.dumps({
+        for fut in futures:
+            fut.get(timeout=30)
+    marker_future = producer.send(topic, key=stamp.encode(), value=json.dumps({
         "kind": "marker", "stamp": stamp, "global_events": int(global_events), "missing": missing, "streams": streams,
         "produced_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}).encode())
     producer.flush()
+    marker_future.get(timeout=30)
     return sent
 
 
@@ -236,8 +243,8 @@ def main() -> None:
     parser.add_argument("mode", choices=["live", "replay"])
     parser.add_argument("--config", help="the scorer's config; its `streams` key picks the GDELT streams "
                         "(default: both)")
-    parser.add_argument("--bootstrap", default="localhost:9092")
-    parser.add_argument("--topic-prefix", default="gdelt")
+    parser.add_argument("--bootstrap", default=os.environ.get("KAFKA_BOOTSTRAP", "localhost:9092"))
+    parser.add_argument("--topic-prefix", default=os.environ.get("RISK_TOPIC_PREFIX", DEFAULT_TOPIC_PREFIX))
     parser.add_argument("--state", default=str(ROOT / "live" / "state" / "last_stamp.txt"))
     parser.add_argument("--poll-seconds", type=int, default=60)
     parser.add_argument("--grace-minutes", type=int, default=45,

@@ -35,6 +35,7 @@ sys.path.insert(0, str(ROOT))
 from batch.score_spark import assign_locations, locations_frame, prepare_events, ship_common  # noqa: E402
 from common.config import load_config  # noqa: E402
 from common.gdelt import EVENT_KEEP, MENTION_KEEP, STREAMS, config_streams  # noqa: E402
+from common.score_store import DEFAULT_MONGO_DB, DEFAULT_REDIS_PREFIX, DEFAULT_TOPIC_PREFIX  # noqa: E402
 from live.producer import ensure_topics  # noqa: E402
 from stream.state import LiveState  # noqa: E402
 
@@ -77,29 +78,29 @@ class Handler:
         self.streams = config_streams(config)
         self.locations = locations_frame(spark, config).cache()
         self.scored = 0
-        self.pending: list[str] = []
 
-    def chunks(self, frame: DataFrame, topic: str, fields: list[str]) -> DataFrame:
+    def chunks(self, frame: DataFrame, topic: str, fields: list[str]) -> tuple[DataFrame | None, dict[str, list[str]]]:
         parsed = (frame.where(F.col("kind") == topic)
                   .select(F.from_json("value", envelope(fields)).alias("m")).select("m.*"))
         names = {f"{topic}|{r.stamp}|{r.stream}|{r.chunk}": r for r in parsed.select("stamp", "stream", "chunk").collect()}
         fresh = [r for name, r in names.items() if not self.state.applied(name)]
-        self.pending.extend(f"{topic}|{r.stamp}|{r.stream}|{r.chunk}" for r in fresh)
+        by_stamp: dict[str, list[str]] = defaultdict(list)
+        for r in fresh:
+            by_stamp[r.stamp].append(f"{topic}|{r.stamp}|{r.stream}|{r.chunk}")
         if not fresh:
-            return None
+            return None, by_stamp
         keep = self.spark.createDataFrame([(r.stamp, r.stream, r.chunk) for r in fresh],
                                           "stamp string, stream string, chunk int")
         return (parsed.join(F.broadcast(keep), ["stamp", "stream", "chunk"])
-                .select("stamp", "stream", F.explode("rows").alias("r")).select("stamp", "stream", "r.*"))
+                .select("stamp", "stream", F.explode("rows").alias("r")).select("stamp", "stream", "r.*")), by_stamp
 
     def __call__(self, batch: DataFrame, batch_id: int) -> None:
         began = time.time()
-        self.pending = []
         frame = (batch.select(F.col("value").cast("string").alias("value"))
                  .withColumn("kind", F.get_json_object("value", "$.kind")).cache())
 
         tied_by_stamp: dict[str, list] = defaultdict(list)
-        events = self.chunks(frame, "events", EVENT_KEEP)
+        events, ev_chunks = self.chunks(frame, "events", EVENT_KEEP)
         if events is not None:
             prepared = prepare_events(events, self.rules)
             tied = assign_locations(prepared, self.locations, self.rules)
@@ -113,7 +114,7 @@ class Handler:
                 tied_by_stamp[row["stamp"]].append(row.asDict())
 
         mentions_by_stamp: dict[str, list] = defaultdict(list)
-        mentions = self.chunks(frame, "mentions", MENTION_KEEP)
+        mentions, mn_chunks = self.chunks(frame, "mentions", MENTION_KEEP)
         if mentions is not None:
             mentions = mentions.select("stamp", F.col("GLOBALEVENTID").cast("long").alias("event_id"),
                                        F.col("MentionIdentifier").alias("url")).cache()
@@ -137,15 +138,19 @@ class Handler:
             markers[r.stamp] = r.global_events
         frame.unpersist()
 
-        for stamp in sorted(set(tied_by_stamp) | set(mentions_by_stamp) | set(markers)):
-            self.state.apply_events(tied_by_stamp.get(stamp, []))
-            self.state.apply_mentions(stamp, mentions_by_stamp.get(stamp, []))
+        for stamp in sorted(set(tied_by_stamp) | set(mentions_by_stamp) | set(markers) | set(ev_chunks) | set(mn_chunks)):
             if stamp in markers:
+                tied_rows, mention_rows = self.state.pop_staged(
+                    stamp, tied_by_stamp.get(stamp, []), mentions_by_stamp.get(stamp, []))
+                self.state.apply_events(tied_rows)
+                self.state.apply_mentions(stamp, mention_rows)
                 self.state.score(stamp, int(markers[stamp] or 0))
+                self.state.clear_staged(stamp, [r["event_id"] for r in tied_rows])
                 self.scored += 1
-        # Mark chunks applied only after they were processed: a crash before this line means
-        # the micro-batch is re-run from the Kafka checkpoint and nothing is lost.
-        self.state.mark_applied(self.pending)
+            else:
+                self.state.stage_batch(stamp, tied_by_stamp.get(stamp, []), mentions_by_stamp.get(stamp, []))
+            # Mark each stamp's chunks applied immediately after staging or scoring succeeds.
+            self.state.mark_applied(ev_chunks.get(stamp, []) + mn_chunks.get(stamp, []))
         print(f"micro-batch {batch_id}: {len(markers)} GDELT batches scored "
               f"(total {self.scored}) in {time.time() - began:.1f}s", flush=True)
 
@@ -153,14 +158,16 @@ class Handler:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", default=str(ROOT / "slice_red_sea" / "config.yaml"))
-    parser.add_argument("--bootstrap", default="localhost:9092")
-    parser.add_argument("--topic-prefix", default="gdelt")
-    parser.add_argument("--redis", default="redis://localhost:6379/0")
-    parser.add_argument("--redis-prefix", default="risk:")
+    parser.add_argument("--bootstrap", default=os.environ.get("KAFKA_BOOTSTRAP", "localhost:9092"))
+    parser.add_argument("--topic-prefix", default=os.environ.get("RISK_TOPIC_PREFIX", DEFAULT_TOPIC_PREFIX))
+    parser.add_argument("--redis", default=os.environ.get("RISK_REDIS", "redis://localhost:6379/0"))
+    parser.add_argument("--redis-prefix", default=os.environ.get("RISK_REDIS_PREFIX", DEFAULT_REDIS_PREFIX))
     parser.add_argument("--mongo", default=os.environ.get("RISK_MONGO", "mongodb://localhost:27017"),
                         help="default: $RISK_MONGO (e.g. Atlas), else local MongoDB")
-    parser.add_argument("--mongo-db", default=os.environ.get("RISK_MONGO_DB", "gdelt_risk"))
+    parser.add_argument("--mongo-db", default=os.environ.get("RISK_MONGO_DB", DEFAULT_MONGO_DB))
     parser.add_argument("--checkpoint", default=str(ROOT / "stream" / "checkpoints" / "scorer"))
+    parser.add_argument("--history-cache", default=None,
+                        help="optional local directory caching loaded scores_day arrays across restarts")
     parser.add_argument("--max-messages", type=int, default=600, help="Kafka messages per micro-batch")
     parser.add_argument("--once", action="store_true", help="process everything available, then stop")
     parser.add_argument("--trigger-seconds", type=int, default=30, help="micro-batch interval when running")
@@ -171,7 +178,8 @@ def main() -> None:
     ensure_topics(args.bootstrap, args.topic_prefix)   # the scorer may start before the producer
     spark = build_session(args.shuffle_partitions)
     state = LiveState(config, redis.Redis.from_url(args.redis, decode_responses=True),
-                      MongoClient(args.mongo)[args.mongo_db], prefix=args.redis_prefix)
+                      MongoClient(args.mongo)[args.mongo_db], prefix=args.redis_prefix,
+                      history_cache_dir=args.history_cache)
 
     stream = (spark.readStream.format("kafka")
               .option("kafka.bootstrap.servers", args.bootstrap)

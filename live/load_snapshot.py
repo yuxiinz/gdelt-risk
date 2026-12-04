@@ -24,39 +24,67 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from common.score_store import DEFAULT_MONGO_DB, DEFAULT_REDIS_PREFIX  # noqa: E402
 from stream import snapshot  # noqa: E402
+
+
+def load_snapshot(db, r, prefix: str, config_out: Path) -> dict:
+    """Download, verify, and atomically swap a snapshot from MongoDB into Redis, then write config."""
+    meta = snapshot.load_meta(db)
+    if meta is None:
+        raise RuntimeError("no snapshot in MongoDB; run batch/bootstrap_live.py --target snapshot first")
+    began = time.time()
+    # Download & verify every chunk before modifying live Redis keys.
+    ops = list(snapshot.iter_ops(db, meta))
+    if len(ops) != meta["ops"]:
+        raise RuntimeError(f"snapshot {meta['sid']} has {meta['ops']} operations but {len(ops)} were read")
+
+    stage_prefix = f"__stage:{meta['sid']}:{prefix}"
+    for key in r.scan_iter(f"{stage_prefix}*", count=10000):
+        r.delete(key)
+    try:
+        snapshot.apply(r, stage_prefix, ops)
+        removed = 0
+        for key in r.scan_iter(f"{prefix}*", count=10000):
+            r.delete(key)
+            removed += 1
+        for key in r.scan_iter(f"{stage_prefix}*", count=10000):
+            key_str = key.decode() if isinstance(key, bytes) else str(key)
+            suffix = key_str[len(stage_prefix):]
+            r.rename(key, f"{prefix}{suffix}")
+    except Exception:
+        for key in r.scan_iter(f"{stage_prefix}*", count=10000):
+            r.delete(key)
+        raise
+
+    config_out.parent.mkdir(parents=True, exist_ok=True)
+    tmp_cfg = config_out.with_name(config_out.name + ".tmp")
+    tmp_cfg.write_text(meta["config_yaml"], encoding="utf-8")
+    tmp_cfg.replace(config_out)
+    print(f"loaded snapshot {meta['sid']} (created {meta['created_at']:%Y-%m-%d %H:%M} UTC, "
+          f"{meta['bytes'] / 1e6:.1f} MB): {len(ops)} operations into {prefix}* "
+          f"(removed {removed} old keys) in {time.time() - began:.0f}s; config -> {config_out}", file=sys.stderr)
+    return meta
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--mongo", default=os.environ.get("RISK_MONGO", "mongodb://localhost:27017"),
                         help="default: $RISK_MONGO, else local MongoDB")
-    parser.add_argument("--mongo-db", default=os.environ.get("RISK_MONGO_DB", "gdelt_risk"))
-    parser.add_argument("--redis", default="redis://localhost:6379/0")
-    parser.add_argument("--redis-prefix", default="risk:")
+    parser.add_argument("--mongo-db", default=os.environ.get("RISK_MONGO_DB", DEFAULT_MONGO_DB))
+    parser.add_argument("--redis", default=os.environ.get("RISK_REDIS", "redis://localhost:6379/0"))
+    parser.add_argument("--redis-prefix", default=os.environ.get("RISK_REDIS_PREFIX", DEFAULT_REDIS_PREFIX))
     parser.add_argument("--config-out", required=True, help="where to write the snapshot's config")
     args = parser.parse_args()
 
     import redis
     from pymongo import MongoClient
     db = MongoClient(args.mongo)[args.mongo_db]
-    meta = snapshot.load_meta(db)
-    if meta is None:
-        sys.exit(f"no snapshot in database {args.mongo_db}; run batch/bootstrap_live.py --target snapshot first")
-    began = time.time()
     r = redis.Redis.from_url(args.redis)
-    removed = 0
-    for key in r.scan_iter(f"{args.redis_prefix}*", count=10000):
-        r.delete(key)
-        removed += 1
-    applied = snapshot.apply(r, args.redis_prefix, snapshot.iter_ops(db, meta))
-    if applied != meta["ops"]:
-        sys.exit(f"snapshot {meta['sid']} has {meta['ops']} operations but {applied} were read")
-    Path(args.config_out).parent.mkdir(parents=True, exist_ok=True)
-    Path(args.config_out).write_text(meta["config_yaml"], encoding="utf-8")
-    print(f"loaded snapshot {meta['sid']} (created {meta['created_at']:%Y-%m-%d %H:%M} UTC, "
-          f"{meta['bytes'] / 1e6:.1f} MB): {applied} operations into {args.redis_prefix}* "
-          f"(removed {removed} old keys) in {time.time() - began:.0f}s; config -> {args.config_out}", file=sys.stderr)
+    try:
+        meta = load_snapshot(db, r, args.redis_prefix, Path(args.config_out))
+    except RuntimeError as err:
+        sys.exit(str(err))
     print(meta["until"])
 
 

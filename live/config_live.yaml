@@ -3,15 +3,31 @@
 period:
   start: '2026-11-01'
   end: '2026-12-02'
-  portwatch_start: '2026-07-01'
+  portwatch_start: '2025-09-01'
   portwatch_end: '2026-12-03'
 # Only used by the local backfill (slice_red_sea/fetch_filter.py, ./live/run_live.sh without
-# arguments). The platform's locations span the world, so the box is the whole world; the cluster
-# path (dataproc/run_publish.sh) reads the unfiltered canonical layer instead.
+# arguments). mode: locations keeps events inside any configured location's circle or region_bbox
+# (or matching name_patterns) instead of storing the whole globe; the cluster path reads the
+# unfiltered canonical layer instead.
 candidate_filter:
-  lat: [-90.0, 90.0]
-  lon: [-180.0, 180.0]
-  name_patterns: []
+  mode: locations
+  name_patterns:
+  - Red Sea
+  - Aden
+  - Mandab
+  - Mandeb
+  - Hodeidah
+  - Hudaydah
+  - Suez
+  - Hormuz
+  - Bosporus
+  - Bosphorus
+  - Luzon
+  - Taiwan Strait
+  - Baltimore
+  - Panama
+  - Malacca
+  - Dover
 # English only: the live path no longer waits for the translated feed, which lags by
 # 15-60+ minutes (see live/README.md). The warm-start batch reads the same key.
 streams: [english]
