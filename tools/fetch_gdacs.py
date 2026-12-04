@@ -38,13 +38,19 @@ def fetch_year(session: requests.Session, event_type: str, year: int, end: date)
         for attempt in range(3):
             try:
                 response = session.get(URL, params=params, timeout=90)
-                payload = response.json() if response.text.strip() else {"features": []}
+                response.raise_for_status()
+                if not response.text.strip():
+                    payload = {"features": []}
+                else:
+                    payload = response.json()
+                    if not isinstance(payload, dict) or not isinstance(payload.get("features"), list):
+                        raise requests.RequestException("unexpected GDACS payload without features list")
                 break
             except (requests.RequestException, ValueError):
                 if attempt == 2:
                     raise
                 time.sleep(5)
-        features = payload.get("features", [])
+        features = payload["features"]
         for f in features:
             p, (lon, lat) = f["properties"], f["geometry"]["coordinates"][:2]
             rows.append({"event_type": p["eventtype"], "event_id": p["eventid"], "name": p.get("name", ""),

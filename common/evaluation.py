@@ -173,9 +173,6 @@ def evaluate_all(alerts: pd.DataFrame, disruptions: pd.DataFrame, hazards: pd.Da
     rng = np.random.default_rng(cfg["random_seed"])
     regions = split_regions(period, cfg)
     excluded = excluded_periods(cfg)
-    # A disruption whose warning window overlaps an excluded period could not have been warned
-    # (no news then), so it is not counted either.
-    blind = [(lo, hi + int(max(cfg["windows_days"]) * DAY_NS)) for lo, hi in excluded]
     alerts = alerts.copy()
     alerts["t"] = _ns(alerts["time"])
     rows, classified, warned_rows = [], [], []
@@ -193,14 +190,17 @@ def evaluate_all(alerts: pd.DataFrame, disruptions: pd.DataFrame, hazards: pd.Da
                 pieces = segments(lo, hi, excluded)
                 times = mine["t"].to_numpy()
                 times = times[in_segments(times, pieces)]
-                in_split = (d_start >= lo) & (d_start < hi) & ~in_segments(d_start, blind)
-                starts, ends = d_start[in_split], d_end[in_split]
                 # Disruptions that started earlier and remain active inside [lo, hi) still explain
                 # ongoing ("during") alerts, without leaking future onsets into `starts`.
                 ongoing = (d_start < hi) & (d_end + DAY_NS >= lo)
                 o_starts, o_ends = d_start[ongoing], d_end[ongoing]
                 region_days = sum(b - a for a, b in pieces) / DAY_NS
                 for window in cfg["windows_days"]:
+                    # A disruption whose warning window overlaps an excluded period could not have been
+                    # warned (no news then), so exclude it only for windows wide enough to hit that gap.
+                    blind = [(ex_lo, ex_hi + int(window * DAY_NS)) for ex_lo, ex_hi in excluded]
+                    in_split = (d_start >= lo) & (d_start < hi) & ~in_segments(d_start, blind)
+                    starts, ends = d_start[in_split], d_end[in_split]
                     classes = classify(times, starts, ends, h_start, h_end, window, cfg,
                                        ongoing_starts=o_starts, ongoing_ends=o_ends)
                     warn = warnings(times, starts, window, cfg)

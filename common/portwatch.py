@@ -99,7 +99,8 @@ def label(frame: pd.DataFrame, rules: dict) -> tuple[pd.DataFrame, list[dict]]:
                       if h in series.index and not disrupted.get(h, False) and pd.notna(series.get(h))]
             if len(usable) >= weeks // 2:
                 baseline[day] = float(np.mean(usable))
-        below = pd.notna(baseline[day]) and pd.notna(smooth[day]) and smooth[day] <= rules["drop_ratio"] * baseline[day]
+        below = (pd.notna(baseline[day]) and baseline[day] > 0
+                 and pd.notna(smooth[day]) and smooth[day] <= rules["drop_ratio"] * baseline[day])
         if below:
             run_start = day if run_len == 0 else run_start
             run_len += 1
@@ -110,14 +111,19 @@ def label(frame: pd.DataFrame, rules: dict) -> tuple[pd.DataFrame, list[dict]]:
     out = frame.set_index("date").join(
         pd.DataFrame({"smooth": smooth, "baseline": baseline, "disrupted": disrupted})).reset_index()
     episodes = []
-    flags = out["disrupted"].to_numpy()
+    flags = disrupted.to_numpy()
+    cal_dates = series.index
+    smooth_vals = smooth.to_numpy()
+    base_vals = baseline.to_numpy()
     for i, flag in enumerate(flags):
         if flag and (i == 0 or not flags[i - 1]):
             j = i
             while j + 1 < len(flags) and flags[j + 1]:
                 j += 1
-            episodes.append({"start": out["date"][i].date(), "end": out["date"][j].date(),
-                             "min_ratio": round(float((out["smooth"][i:j + 1] / out["baseline"][i:j + 1]).min()), 2)})
+            ratios = smooth_vals[i:j + 1] / base_vals[i:j + 1]
+            valid = ratios[~np.isnan(ratios)]
+            episodes.append({"start": cal_dates[i].date(), "end": cal_dates[j].date(),
+                             "min_ratio": round(float(valid.min()), 2) if len(valid) else None})
     merged: list[dict] = []
     for episode in episodes:
         if merged and (episode["start"] - merged[-1]["end"]).days - 1 <= rules["merge_gap_days"]:
@@ -130,10 +136,10 @@ def label(frame: pd.DataFrame, rules: dict) -> tuple[pd.DataFrame, list[dict]]:
     return out, merged
 
 
-def _effective_portwatch_start(config: dict) -> str:
+def effective_portwatch_start(config: dict) -> str:
     """Extend portwatch_start backward when a location needs a longer baseline warm-up (e.g. yoy)."""
     period, rules = config["period"], config["disruption"]
-    configured = datetime.strptime(period["portwatch_start"], "%Y-%m-%d").date()
+    configured = datetime.strptime(period.get("portwatch_start", period["start"]), "%Y-%m-%d").date()
     period_start = datetime.strptime(period["start"], "%Y-%m-%d").date()
     needed_weeks = 0
     for loc in config["locations"]:
@@ -146,10 +152,13 @@ def _effective_portwatch_start(config: dict) -> str:
     return min(configured, auto_start).isoformat()
 
 
+_effective_portwatch_start = effective_portwatch_start
+
+
 def run(config_path: Path, data_dir: Path) -> None:
     config = load_config(config_path)
     period, rules = config["period"], config["disruption"]
-    pw_start = _effective_portwatch_start(config)
+    pw_start = effective_portwatch_start(config)
     if pw_start < period["portwatch_start"]:
         print(f"Extending portwatch_start {period['portwatch_start']} -> {pw_start} for baseline history")
     frames, episodes = [], []
