@@ -23,8 +23,8 @@ import requests
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "slice_red_sea"))
-from portwatch_labels import URL, fetch, label  # noqa: E402
+sys.path.insert(0, str(ROOT))
+from common.portwatch import URL, fetch, label  # noqa: E402
 
 PORT_RULES = {"smooth_days": 7, "min_days": 5, "drop_ratio": 0.6}
 # Ports with a known event in 2022-2026, plus two busy ports as quiet controls.

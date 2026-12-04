@@ -90,6 +90,9 @@ locations:
     radius_km: 50        # Colon to Panama City along the canal
     region_bbox: {lat: [8.8, 9.5], lon: [-80.1, -79.4]}
     feature_ids: []
+    # 2023-2024 drought was a gradual multi-month decline absorbed by an 8-week rolling baseline;
+    # compare against the same season ~1 year earlier instead.
+    disruption: {baseline_mode: yoy}
   - id: malacca
     name: Malacca Strait
     portwatch_id: chokepoint5

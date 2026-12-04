@@ -63,13 +63,16 @@ def hazards_near(events: pd.DataFrame, location: dict, cfg: dict) -> pd.DataFram
 
 
 def classify(times: np.ndarray, starts: np.ndarray, ends: np.ndarray, h_starts: np.ndarray, h_ends: np.ndarray,
-             window_days: float, cfg: dict) -> np.ndarray:
+             window_days: float, cfg: dict, ongoing_starts: np.ndarray | None = None,
+             ongoing_ends: np.ndarray | None = None) -> np.ndarray:
     """Class code (index into CLASSES) of each alert time. All inputs are int64 nanoseconds."""
     t = times[:, None]
     w, after = int(window_days * DAY_NS), int(cfg["after_days"] * DAY_NS)
     pre, post = (int(d * DAY_NS) for d in cfg["hazard_window_days"])
+    o_starts = starts if ongoing_starts is None else ongoing_starts
+    o_ends = ends if ongoing_ends is None else ongoing_ends
     lead = ((t >= starts - w) & (t < starts + after)).any(axis=1) if len(starts) else np.zeros(len(times), bool)
-    during = ((t >= starts + after) & (t <= ends + DAY_NS)).any(axis=1) if len(starts) else np.zeros(len(times), bool)
+    during = ((t >= o_starts + after) & (t <= o_ends + DAY_NS)).any(axis=1) if len(o_starts) else np.zeros(len(times), bool)
     hazard = ((t >= h_starts - pre) & (t <= h_ends + post)).any(axis=1) if len(h_starts) else np.zeros(len(times), bool)
     return np.select([lead, during, hazard], [3, 2, 1], 0)
 
@@ -81,9 +84,13 @@ def warnings(times: np.ndarray, starts: np.ndarray, window_days: float, cfg: dic
     for s in starts:
         hit = times[(times >= s - w) & (times < s + after)]
         rows.append({"warned": bool(len(hit)),
-                     "lead_earliest_days": round((s - hit.min()) / DAY_NS, 1) if len(hit) else None,
-                     "lead_closest_days": round((s - hit.max()) / DAY_NS, 1) if len(hit) else None})
-    return pd.DataFrame(rows, columns=["warned", "lead_earliest_days", "lead_closest_days"])
+                     "lead_earliest_days": round((s - hit.min()) / DAY_NS, 1) if len(hit) else np.nan,
+                     "lead_closest_days": round((s - hit.max()) / DAY_NS, 1) if len(hit) else np.nan})
+    if not rows:
+        return pd.DataFrame({"warned": pd.Series(dtype="bool"),
+                             "lead_earliest_days": pd.Series(dtype="float64"),
+                             "lead_closest_days": pd.Series(dtype="float64")})
+    return pd.DataFrame(rows).astype({"warned": "bool", "lead_earliest_days": "float64", "lead_closest_days": "float64"})
 
 
 def counts(classes: np.ndarray, warned: np.ndarray) -> dict:
@@ -103,13 +110,15 @@ def ratios(c: dict, region_days: float) -> dict:
 
 
 def random_expectation(n_alerts: int, region: tuple[int, int], starts, ends, h_starts, h_ends,
-                       window_days: float, cfg: dict, rng: np.random.Generator) -> dict:
+                       window_days: float, cfg: dict, rng: np.random.Generator,
+                       ongoing_starts=None, ongoing_ends=None) -> dict:
     """Expected counts for n_alerts alerts at uniformly random times in the region."""
     trials = cfg["random_trials"]
     totals = dict.fromkeys(COUNT_KEYS, 0.0)
     for _ in range(trials):
         times = np.sort(rng.integers(region[0], region[1], size=n_alerts))
-        classes = classify(times, starts, ends, h_starts, h_ends, window_days, cfg)
+        classes = classify(times, starts, ends, h_starts, h_ends, window_days, cfg,
+                           ongoing_starts=ongoing_starts, ongoing_ends=ongoing_ends)
         warned = warnings(times, starts, window_days, cfg)["warned"].to_numpy() if len(starts) else np.zeros(0)
         for key, value in counts(classes, warned).items():
             totals[key] += value
@@ -155,12 +164,18 @@ def evaluate_all(alerts: pd.DataFrame, disruptions: pd.DataFrame, hazards: pd.Da
                 times = times[(times >= lo) & (times < hi)]
                 in_split = (d_start >= lo) & (d_start < hi)
                 starts, ends = d_start[in_split], d_end[in_split]
+                # Disruptions that started earlier and remain active inside [lo, hi) still explain
+                # ongoing ("during") alerts, without leaking future onsets into `starts`.
+                ongoing = (d_start < hi) & (d_end + DAY_NS >= lo)
+                o_starts, o_ends = d_start[ongoing], d_end[ongoing]
                 region_days = (hi - lo) / DAY_NS
                 for window in cfg["windows_days"]:
-                    classes = classify(times, starts, ends, h_start, h_end, window, cfg)
+                    classes = classify(times, starts, ends, h_start, h_end, window, cfg,
+                                       ongoing_starts=o_starts, ongoing_ends=o_ends)
                     warn = warnings(times, starts, window, cfg)
                     c = counts(classes, warn["warned"].to_numpy())
-                    rand = random_expectation(len(times), (lo, hi), starts, ends, h_start, h_end, window, cfg, rng)
+                    rand = random_expectation(len(times), (lo, hi), starts, ends, h_start, h_end, window, cfg, rng,
+                                              ongoing_starts=o_starts, ongoing_ends=o_ends)
                     key = {"location_id": loc_id, "loc_variant": variant, "signal": signal, "rule": rule,
                            "split": split, "window_days": window}
                     rows.append({**key, **c, "region_days": round(region_days, 1),
