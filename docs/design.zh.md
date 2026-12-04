@@ -34,7 +34,7 @@
 
 ## 2. 评分规则（v2）
 
-规则和地点在 `slice_red_sea/config.yaml`（案例研究）和 `live/config_live.yaml`（实时运行）中，按 `rules.version` 管理版本。输出按 `rules_version=` 分区，不同版本的结果可以并存。另有两个配置项只选择输入和输出、不改变规则：`streams`（用哪些 GDELT 流，见第 4 节）和 `series`（哪些变体 × 信号组合在实时层计算并存入 MongoDB，见第 6 节）。
+规则在 `common/rules.yaml`，地点在 `common/locations.yaml`。各个运行配置（案例研究的 `slice_red_sea/config.yaml`、实时运行的 `live/config_live.yaml`，或脚本生成的配置）通过 `rules_file` / `locations_file` 引用它们，并可以用 `location_ids` 选择地点；`common/config.py` 负责解析引用，脚本生成的配置写出时已经解析好。规则按 `rules.version` 管理版本。输出按 `rules_version=` 分区，不同版本的结果可以并存。另有两个配置项只选择输入和输出、不改变规则：`streams`（用哪些 GDELT 流，见第 4 节）和 `series`（哪些变体 × 信号组合在实时层计算并存入 MongoDB，见第 6 节）。
 
 1. **事件筛选**：CAMEO 根类别 13、14、15、17、18、19、20，各有严重度权重（例如 20 为 1.0，13 为 0.3；143 罢工为 0.7，191 封锁为 1.0）。去掉 GDELT 事件日期比入库早 7 天以上的事件。
 2. **地点关联**，四种方式并行计算，便于比较：

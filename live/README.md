@@ -52,7 +52,7 @@ unset RISK_CONFIG RISK_DATA
 ./live/run_live.sh stop
 ```
 
-`period` in `config_live.yaml` is the history used for the warm start; `start` must be at least 28 days before `end`.
+`period` in `config_live.yaml` is the history used for the warm start; `start` must be at least 28 days before `end`. The live config covers all 10 locations, so its download box is the whole world: a local backfill keeps every event (about 1 GB per month on disk). For more than a few weeks, use the cluster path above.
 
 The first run on the real feed (2026-12-03) showed that:
 - batch stamps can be published before their wall-clock time;

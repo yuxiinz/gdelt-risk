@@ -26,6 +26,8 @@ SLICE = ROOT / "slice_red_sea"
 DATA = SLICE / "data"
 KEYS = ["location_id", "loc_variant", "signal"]
 TOL = dict(rtol=1e-9, atol=1e-9)
+sys.path.insert(0, str(ROOT))
+from common.config import load_config  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not (DATA / "candidates" / "mentions").exists(),
                                 reason="slice data not downloaded")
@@ -44,7 +46,7 @@ def outputs(tmp_path_factory) -> dict[str, Path]:
         "--disruptions", str(DATA / "disruptions.csv"),
         "--out", str(spark_out), "--shuffle-partitions", "24",
     ], check=True, capture_output=True)
-    version = __import__("yaml").safe_load((SLICE / "config.yaml").read_text())["rules"]["version"]
+    version = load_config(SLICE / "config.yaml")["rules"]["version"]
     return {"pandas": DATA / "results", "spark": spark_out, "version": version}
 
 

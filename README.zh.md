@@ -10,7 +10,7 @@
 
 ## 当前进度（2026-12-04）
 
-**最小端到端系统已在真实数据上跑通。** NYU Dataproc 集群下载 GDELT 并评分，再把分数历史和实时状态快照发布到 MongoDB Atlas；PC 加载这份快照后接上 GDELT 每 15 分钟的实时流，落后 GDELT 约 1 分钟。目前有两个地点：Bab el-Mandeb 海峡和苏伊士运河。每一层都有逐点一致性测试。
+**最小端到端系统已在真实数据上跑通。** NYU Dataproc 集群下载 GDELT 并评分，再把分数历史和实时状态快照发布到 MongoDB Atlas；PC 加载这份快照后接上 GDELT 每 15 分钟的实时流，落后 GDELT 约 1 分钟。目前跑过的是两个地点：Bab el-Mandeb 海峡和苏伊士运河；平台的 10 个地点已经配置好，其中 8 个新地点的 gazetteer 还要建立。每一层都有逐点一致性测试。
 
 ```
  NYU Dataproc：批处理层                 MongoDB Atlas：交接与展示              PC：实时层
@@ -41,10 +41,10 @@
 
 ### 尚未完成（按优先级）
 
-1. **确定 10 个地点。**
-   - ✅ 已用 PortWatch 筛选全部 28 个咽喉点和 11 个港口（2022 年至今），并给出推荐名单：[docs/location_screening/](docs/location_screening/README.zh.md)。
-   - 为每个地点建立 FeatureID 地名表。
-   - 把规则和地点从案例研究的配置移到 `common/`。
+1. **10 个地点。**
+   - ✅ 已用 PortWatch 筛选全部 28 个咽喉点和 11 个港口（2022 年至今）：[docs/location_screening/](docs/location_screening/README.zh.md)。
+   - ✅ 已确定（2026-12-04）：Bab el-Mandeb、Suez、Hormuz、Bosporus、Luzon Strait、Taiwan Strait、Baltimore、Panama、Malacca、Dover。地点在 `common/locations.yaml`，规则在 `common/rules.yaml`，所有配置都通过 `common/config.py` 引用它们；案例研究的结果不变。
+   - 用全量历史为 8 个新地点建立 FeatureID 地名表，并核对它们暂定的坐标和半径。
 2. **对全量历史评分**（2022 年至今），在集群上完成后发布到 Atlas。实测每个序列一年约 1 MB，4 条存储序列 × 10 个地点 × 5 年约 200 MB，在 512 MB 免费档以内。
 3. **全量回测与指标**：
    - 事件精度，用 GDACS 和 PortWatch 中断事件；
@@ -66,9 +66,10 @@
 
 ```
 common/          所有路径共用：GDELT 格式与解析（gdelt.py）、评分规则（scoring.py）、
-                 MongoDB 分数存储，每个序列每天一个文档（score_store.py）
+                 MongoDB 分数存储，每个序列每天一个文档（score_store.py）、
+                 规则（rules.yaml）、10 个地点（locations.yaml）与配置加载（config.py）
 slice_red_sea/   红海案例研究：下载与筛选、PortWatch 标签、pandas 参考实现、作图、抽样核查；
-                 config.yaml 是当前的规则与地点
+                 config.yaml 从共享地点中选用两个
 batch/           Spark：下载（ingest_spark.py）、评分与回测（score_spark.py）、
                  实时状态快照与发布（bootstrap_live.py）
 live/            Kafka producer、快照加载（load_snapshot.py）、运行脚本（atlas / resume / 本机）、

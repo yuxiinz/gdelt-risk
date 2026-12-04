@@ -32,6 +32,7 @@ import pandas as pd
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from common.config import load_config as resolve_config  # noqa: E402
 from common.gdelt import config_streams  # noqa: E402
 from common.scoring import (add_baseline, evaluate, find_alerts, global_factor,  # noqa: E402
                             haversine_km, normalise)
@@ -44,7 +45,7 @@ BIN = pd.Timedelta(minutes=15)
 
 
 def load_config(path: Path) -> dict:
-    return yaml.safe_load(path.read_text(encoding="utf-8"))
+    return resolve_config(path)
 
 
 def period_filter(period: dict, streams: list[str]) -> list[tuple]:

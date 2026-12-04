@@ -68,3 +68,7 @@ Together these give about 65 labelled disruptions of four kinds (conflict, weath
 **Open questions for the team**
 - Keep Panama, and add a year-over-year label for slow declines? Or replace it with the Korea Strait (typhoons)?
 - For each location, the gazetteer (FeatureIDs) still has to be built from the GDELT data once the full history is in HDFS.
+
+## Decision (2026-12-04)
+
+The team adopted the recommended 10. They are defined in [common/locations.yaml](../../common/locations.yaml). Bab el-Mandeb and Suez are carried over from the case study unchanged. The other 8 have provisional coordinates, radii and region boxes, and empty FeatureID lists until the gazetteer is built from the full history. Baltimore uses the port labelling settings (7-day mean, at most 60% of the baseline, at least 5 days).

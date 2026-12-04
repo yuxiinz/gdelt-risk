@@ -21,8 +21,9 @@ fi
 
 mkdir -p $RUN
 $PY - <<'PY'
-import yaml
-c = yaml.safe_load(open("slice_red_sea/config.yaml"))
+import sys, yaml
+sys.path.insert(0, '.'); from common.config import load_config
+c = load_config("slice_red_sea/config.yaml")
 c["period"]["end"] = "2023-12-10"
 yaml.safe_dump(c, open("serving/demo_run/history.yaml", "w"))
 PY

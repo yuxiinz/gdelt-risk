@@ -21,7 +21,8 @@ DISRUPTIONS=slice_red_sea/data/disruptions.csv
 [[ -f $DISRUPTIONS ]] || { echo "missing $DISRUPTIONS (run git pull, or slice_red_sea/portwatch_labels.py)"; exit 1; }
 $PY - "$START" "$END" "$CONFIG" <<'PY'
 import sys, yaml
-c = yaml.safe_load(open("slice_red_sea/config.yaml"))
+sys.path.insert(0, '.'); from common.config import load_config
+c = load_config("slice_red_sea/config.yaml")
 c["period"]["start"], c["period"]["end"] = sys.argv[1], sys.argv[2]
 yaml.safe_dump(c, open(sys.argv[3], "w"))
 PY

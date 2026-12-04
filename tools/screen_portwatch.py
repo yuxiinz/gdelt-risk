@@ -82,7 +82,7 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=ROOT / "docs" / "location_screening")
     args = parser.parse_args()
     start, end = date.fromisoformat(args.start), date.fromisoformat(args.end)
-    rules = yaml.safe_load((ROOT / "slice_red_sea" / "config.yaml").read_text())["disruption"]
+    rules = yaml.safe_load((ROOT / "common" / "rules.yaml").read_text())["disruption"]
 
     rows, episodes = [], []
     candidates = [(pid, name, rules) for pid, name in chokepoints().items()]

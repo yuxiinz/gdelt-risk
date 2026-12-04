@@ -1,0 +1,37 @@
+# Scoring rules and disruption labels shared by every config (case study, live run, cluster).
+# A config points here with `rules_file: common/rules.yaml` (see common/config.py).
+# Changing anything that alters scores means bumping rules.version.
+
+# The variant the platform uses; the others are computed alongside as comparators.
+primary: {loc_variant: gazetteer, signal: incident}
+
+rules:
+  version: v2   # v0 -> v1: event-age filter, actor-pair incidents, hysteresis, 14/30-day windows
+                # v1 -> v2: causal only (live == batch): trailing global reference, incident
+                #           weight = first event, finite URL de-dup and event horizons
+  # CAMEO root code -> severity weight s_i. 13 (threaten) is included at a low
+  # weight because threats against shipping can precede attacks.
+  root_weights: {"13": 0.3, "14": 0.4, "15": 0.4, "17": 0.5, "18": 0.8, "19": 0.9, "20": 1.0}
+  event_code_overrides: {"143": 0.7, "191": 1.0}   # strike/boycott; impose blockade
+  city_geo_types: [3, 4]            # drop country (1) and state (2, 5) centroids
+  window_hours: 24
+  incident_gap_hours: 6             # same key, gap <= 6h -> same incident
+  incident_key: [root, actors]      # v0 was [root]: chained hundreds of events into one incident
+  max_event_age_days: 7             # drop events GDELT dates > 7 days before the article
+  url_dedupe_days: 30               # a (unit, URL) seen again after > 30 days counts as new
+  event_registry_days: 30           # mentions of events added > 30 days earlier are ignored
+  baseline_days: 28
+  baseline_exclude_hours: 24
+  sigma_floor: 0.69                 # ln(2): one mention of a weight-1 event
+  alert_z: 3.0
+  alert_min_events: 2               # distinct relevant events in the window
+  alert_rearm_z: 2.0                # hysteresis: one alert per excursion above alert_z
+
+disruption:
+  drop_ratio: 0.75                  # traffic <= 75% of baseline
+  min_days: 3
+  baseline_weeks: 8                 # same weekday, previous 8 weeks
+  smooth_days: 3                    # rolling mean before comparing
+  merge_gap_days: 7                 # episodes separated by <= 7 normal days are one disruption
+  match_windows_days: [14, 30]      # report lead time under both windows
+  match_after_days: 1

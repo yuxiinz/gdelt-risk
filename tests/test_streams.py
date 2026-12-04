@@ -23,12 +23,14 @@ ROOT = Path(__file__).resolve().parent.parent
 SLICE = ROOT / "slice_red_sea"
 DATA = SLICE / "data"
 KEYS = ["location_id", "loc_variant", "signal"]
+sys.path.insert(0, str(ROOT))
+from common.config import load_config  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not (DATA / "candidates" / "mentions").exists(), reason="slice data not downloaded")
 
 
 def config_for(tmp: Path, streams: list[str]) -> Path:
-    config = yaml.safe_load((SLICE / "config.yaml").read_text())
+    config = load_config(SLICE / "config.yaml")
     config["period"]["start"], config["period"]["end"] = "2023-11-01", "2023-12-31"
     config["streams"] = streams
     path = tmp / f"config_{'_'.join(streams)}.yaml"
@@ -47,7 +49,7 @@ def outputs(tmp_path_factory):
                     "--events", str(DATA / "candidates" / "events"), "--mentions", str(DATA / "candidates" / "mentions"),
                     "--counts", str(DATA / "counts" / "events"), "--disruptions", str(DATA / "disruptions.csv"),
                     "--out", str(tmp / "spark_en"), "--shuffle-partitions", "16"], check=True, capture_output=True)
-    version = yaml.safe_load(english.read_text())["rules"]["version"]
+    version = load_config(english)["rules"]["version"]
     return {"tmp": tmp, "version": version}
 
 

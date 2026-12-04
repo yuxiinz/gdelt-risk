@@ -44,6 +44,7 @@ from pyspark.sql import types as T
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from common.config import load_config  # noqa: E402
 from common.gdelt import config_streams  # noqa: E402
 from common.scoring import add_baseline, evaluate, find_alerts, global_factor, normalise  # noqa: E402
 
@@ -282,7 +283,7 @@ def main() -> None:
     args = parser.parse_args()
 
     # The config is read on the driver, so it must be a local file (on Dataproc: --files config.yaml).
-    config = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+    config = load_config(args.config)
     rules, period = config["rules"], config["period"]
     version = rules["version"]
     start = datetime.fromisoformat(period["start"])

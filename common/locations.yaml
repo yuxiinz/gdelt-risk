@@ -1,0 +1,108 @@
+# The platform's locations (chosen 2026-12-04 from the PortWatch screening, docs/location_screening/).
+# A config points here with `locations_file: common/locations.yaml` and may pick a subset with
+# `location_ids` (the case study uses bab_el_mandeb and suez).
+#
+# Per location:
+#   portwatch_id      chokepointN (daily transits) or portN (daily port calls)
+#   lat, lon, radius_km   "circle" variant: city/landmark-level geocodes within the radius
+#   region_bbox       "region" variant: city/landmark-level geocodes in the box
+#   country_fallback  "region+country" variant also keeps country-level geocodes (FIPS codes)
+#   feature_ids       "gazetteer" variant (the primary): circle plus these GDELT FeatureIDs, i.e.
+#                     named features GDELT geocodes away from the location (seas, gulfs, straits)
+#   disruption        optional overrides of the shared disruption settings (ports)
+#
+# Bab el-Mandeb and Suez are the case study's, checked by hand. The others are PROVISIONAL:
+# coordinates and radii are first guesses and feature_ids are empty until the gazetteer is built
+# from the full GDELT history (most frequent FeatureIDs near each location, reviewed by hand).
+
+locations:
+  - id: bab_el_mandeb
+    name: Bab el-Mandeb Strait
+    portwatch_id: chokepoint4
+    lat: 12.6
+    lon: 43.35
+    radius_km: 50
+    # "region" variant: southern Red Sea + Gulf of Aden, city/landmark-level geocodes only.
+    region_bbox: {lat: [11.0, 20.0], lon: [38.5, 51.5]}
+    # "region+country" variant also keeps events geocoded only to these countries
+    # (FIPS codes: Yemen, Djibouti). Houthi actions are often coded as plain "Yemen".
+    country_fallback: ["YM", "DJ"]
+    # "gazetteer" variant: circle plus named sea features GDELT geocodes far from the
+    # strait. Red Sea (general) sits at 19.0N 39.5E, Gulf of Aden at 12N 48E.
+    feature_ids: ["-2037160", "-3182182"]
+  - id: suez
+    name: Suez Canal
+    portwatch_id: chokepoint1
+    lat: 30.6
+    lon: 32.33
+    radius_km: 90        # covers Port Said, Ismailia and Suez city, not Cairo
+    region_bbox: {lat: [29.8, 31.4], lon: [32.0, 32.8]}
+    feature_ids: ["-303684"]   # Gulf of Suez
+
+  - id: hormuz
+    name: Strait of Hormuz
+    portwatch_id: chokepoint6
+    lat: 26.7
+    lon: 56.3
+    radius_km: 70        # Bandar Abbas, Qeshm, Khasab (Musandam); not Dubai or Ras al-Khaimah
+    region_bbox: {lat: [24.5, 27.6], lon: [54.8, 58.8]}
+    country_fallback: ["IR", "MU"]   # Iran, Oman
+    feature_ids: []
+  - id: bosporus
+    name: Bosporus Strait
+    portwatch_id: chokepoint3
+    lat: 41.12
+    lon: 29.07
+    radius_km: 25        # includes central Istanbul: expect unrelated city news (gazetteer review)
+    region_bbox: {lat: [40.9, 41.3], lon: [28.8, 29.3]}
+    feature_ids: []
+  - id: luzon
+    name: Luzon Strait
+    portwatch_id: chokepoint14
+    lat: 20.6
+    lon: 121.0
+    radius_km: 120       # Batanes; the Babuyan Islands fall in the region box
+    region_bbox: {lat: [18.3, 22.3], lon: [119.5, 122.5]}
+    feature_ids: []
+  - id: taiwan_strait
+    name: Taiwan Strait
+    portwatch_id: chokepoint11
+    lat: 24.2
+    lon: 119.6
+    radius_km: 120       # Penghu and the Taichung coast; Kinmen and Xiamen fall in the region box
+    region_bbox: {lat: [22.5, 25.8], lon: [118.0, 121.0]}
+    feature_ids: []
+  - id: baltimore
+    name: Port of Baltimore
+    portwatch_id: port103
+    lat: 39.26
+    lon: -76.58
+    radius_km: 25
+    region_bbox: {lat: [39.05, 39.45], lon: [-76.8, -76.3]}
+    feature_ids: []
+    # port calls are small counts: smoother, longer and deeper drops than for chokepoints
+    disruption: {smooth_days: 7, min_days: 5, drop_ratio: 0.6}
+  - id: panama
+    name: Panama Canal
+    portwatch_id: chokepoint2
+    lat: 9.1
+    lon: -79.7
+    radius_km: 50        # Colon to Panama City along the canal
+    region_bbox: {lat: [8.8, 9.5], lon: [-80.1, -79.4]}
+    feature_ids: []
+  - id: malacca
+    name: Malacca Strait
+    portwatch_id: chokepoint5
+    lat: 2.7
+    lon: 101.2
+    radius_km: 60        # quiet control; Port Klang, not Kuala Lumpur (73 km)
+    region_bbox: {lat: [1.0, 4.5], lon: [99.5, 101.5]}   # excludes Kuala Lumpur and Singapore
+    feature_ids: []
+  - id: dover
+    name: Dover Strait
+    portwatch_id: chokepoint9
+    lat: 51.0
+    lon: 1.45
+    radius_km: 40        # quiet control; Dover, Folkestone, Calais
+    region_bbox: {lat: [50.7, 51.3], lon: [1.0, 2.0]}
+    feature_ids: []

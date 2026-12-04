@@ -40,6 +40,8 @@ SUBSET = [["gazetteer", "incident"], ["gazetteer", "event"], ["gazetteer", "coun
 
 sys.path.insert(0, str(ROOT))
 from common import score_store  # noqa: E402
+sys.path.insert(0, str(ROOT))
+from common.config import load_config  # noqa: E402
 
 
 def reachable(port: int) -> bool:
@@ -77,7 +79,7 @@ def run(request, tmp_path_factory):
     from pymongo import MongoClient
 
     tmp = tmp_path_factory.mktemp("warm")
-    base = yaml.safe_load((SLICE / "config.yaml").read_text())
+    base = load_config(SLICE / "config.yaml")
     if request.param:
         base["series"] = request.param
     configs = {}

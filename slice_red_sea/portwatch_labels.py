@@ -15,12 +15,16 @@ Writes data/portwatch_daily.parquet and data/disruptions.csv.
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import requests
-import yaml
+import yaml  # noqa: F401  (kept for callers that import it from here)
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from common.config import load_config  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent
 # RISK_DATA / RISK_CONFIG let the same script fill another data set (e.g. the live run).
@@ -109,7 +113,7 @@ def label(frame: pd.DataFrame, rules: dict) -> tuple[pd.DataFrame, list[dict]]:
 
 
 def main() -> None:
-    config = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
+    config = load_config(CONFIG_PATH)
     period, rules = config["period"], config["disruption"]
     frames, episodes = [], []
     for location in config["locations"]:

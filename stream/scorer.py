@@ -33,6 +33,7 @@ from pyspark.sql import types as T
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from batch.score_spark import assign_locations, locations_frame, prepare_events, ship_common  # noqa: E402
+from common.config import load_config  # noqa: E402
 from common.gdelt import EVENT_KEEP, MENTION_KEEP, STREAMS, config_streams  # noqa: E402
 from live.producer import ensure_topics  # noqa: E402
 from stream.state import LiveState  # noqa: E402
@@ -166,7 +167,7 @@ def main() -> None:
     parser.add_argument("--shuffle-partitions", type=int, default=8)
     args = parser.parse_args()
 
-    config = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+    config = load_config(args.config)
     ensure_topics(args.bootstrap, args.topic_prefix)   # the scorer may start before the producer
     spark = build_session(args.shuffle_partitions)
     state = LiveState(config, redis.Redis.from_url(args.redis, decode_responses=True),

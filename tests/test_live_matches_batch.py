@@ -32,6 +32,8 @@ LOCAL_MONGO = "mongodb://localhost:27017"   # never $RISK_MONGO (Atlas)
 
 sys.path.insert(0, str(ROOT))
 from common import score_store  # noqa: E402
+sys.path.insert(0, str(ROOT))
+from common.config import load_config  # noqa: E402
 
 
 def reachable(port: int) -> bool:
@@ -51,7 +53,7 @@ def run(request, tmp_path_factory):
     from pymongo import MongoClient
 
     tmp = tmp_path_factory.mktemp("live")
-    config = yaml.safe_load((SLICE / "config.yaml").read_text())
+    config = load_config(SLICE / "config.yaml")
     config["period"]["start"], config["period"]["end"] = START, END
     config["streams"] = request.param
     config_path = tmp / "config.yaml"

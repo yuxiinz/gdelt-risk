@@ -5,6 +5,7 @@ Writes data/results/<location_id>.png.
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import matplotlib
@@ -13,7 +14,10 @@ matplotlib.use("Agg")
 import matplotlib.dates as mdates  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
 import pandas as pd  # noqa: E402
-import yaml  # noqa: E402
+import yaml  # noqa: E402,F401
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from common.config import load_config  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "data" / "results"
@@ -49,7 +53,7 @@ def style(ax) -> None:
 
 
 def main() -> None:
-    config = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
+    config = load_config(ROOT / "config.yaml")
     scores = pd.read_parquet(OUT / "scores.parquet")
     traffic = pd.read_parquet(ROOT / "data" / "portwatch_daily.parquet")
     disruptions = pd.read_csv(ROOT / "data" / "disruptions.csv", parse_dates=["start", "end"])

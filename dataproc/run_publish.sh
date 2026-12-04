@@ -28,7 +28,8 @@ $PY -c "import pymongo" 2>/dev/null || { echo "python3 -m pip install --user pym
 $PY - "$BASE_CONFIG" "$START" "$END" "$CONFIG" <<'PY'
 import sys, yaml
 from datetime import date, timedelta
-c = yaml.safe_load(open(sys.argv[1]))
+sys.path.insert(0, '.'); from common.config import load_config
+c = load_config(sys.argv[1])
 c["period"]["start"], c["period"]["end"] = sys.argv[2], sys.argv[3]
 # traffic labels need baseline_weeks of history before the period; PortWatch itself lags about a week
 c["period"]["portwatch_start"] = str(date.fromisoformat(sys.argv[2]) - timedelta(weeks=10))

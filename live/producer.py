@@ -46,6 +46,7 @@ from kafka.errors import TopicAlreadyExistsError
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from common.config import load_config  # noqa: E402
 from common.gdelt import (EVENT_COLUMNS, EVENT_KEEP, MENTION_COLUMNS, MENTION_KEEP,  # noqa: E402
                           STAMP_FORMAT, STREAMS, config_streams, fetch_table, latest_stamp, stamp_after)
 
@@ -249,7 +250,7 @@ def main() -> None:
     parser.add_argument("--pace", type=float, default=0.0, help="replay: seconds to sleep between batches")
     args = parser.parse_args()
 
-    streams = config_streams(yaml.safe_load(Path(args.config).read_text()) if args.config else {})
+    streams = config_streams(load_config(args.config) if args.config else {})
     print(f"streams: {', '.join(streams)}", flush=True)
     ensure_topics(args.bootstrap, args.topic_prefix)
     producer = build_producer(args.bootstrap)

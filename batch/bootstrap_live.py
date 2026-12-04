@@ -52,6 +52,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from batch.score_spark import BIN_SECONDS, build_session, new_sightings  # noqa: E402
 from common import score_store  # noqa: E402
+from common.config import load_config  # noqa: E402
 from common.gdelt import config_streams  # noqa: E402
 from common.scoring import alert_step  # noqa: E402
 from stream.snapshot import RedisSink, SnapshotSink  # noqa: E402
@@ -155,8 +156,8 @@ def main() -> None:
                         "published to MongoDB `traffic` for the dashboard")
     args = parser.parse_args()
 
-    config_text = Path(args.config).read_text(encoding="utf-8")
-    config = yaml.safe_load(config_text)
+    config = load_config(args.config)
+    config_text = yaml.safe_dump(config, sort_keys=False)   # resolved: the live machine needs nothing else
     rules, period, version = config["rules"], config["period"], config["rules"]["version"]
     streams = config_streams(config)
     series = score_store.config_series(config)

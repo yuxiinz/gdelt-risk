@@ -30,6 +30,7 @@ import requests
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from common.config import load_config as resolve_config  # noqa: E402
 from common.gdelt import (EVENT_COLUMNS, EVENT_KEEP, MENTION_COLUMNS, MENTION_KEEP,  # noqa: E402
                           STREAMS, fetch_table)
 
@@ -44,8 +45,7 @@ _SESSION: requests.Session | None = None
 
 
 def load_config() -> dict:
-    with open(CONFIG_PATH, encoding="utf-8") as handle:
-        return yaml.safe_load(handle)
+    return resolve_config(CONFIG_PATH)
 
 
 def check_candidate_box(config: dict) -> None:

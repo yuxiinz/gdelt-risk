@@ -34,9 +34,10 @@ from pymongo import MongoClient
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from common import score_store  # noqa: E402
+from common.config import load_config  # noqa: E402
 from common.gdelt import config_streams  # noqa: E402
 
-CONFIG = yaml.safe_load(Path(os.environ.get("RISK_CONFIG", ROOT / "slice_red_sea" / "config.yaml")).read_text())
+CONFIG = load_config(os.environ.get("RISK_CONFIG", ROOT / "slice_red_sea" / "config.yaml"))
 REDIS_URL = os.environ.get("RISK_REDIS", "redis://localhost:6379/0")
 PREFIX = os.environ.get("RISK_REDIS_PREFIX", "risk:")
 DB = MongoClient(os.environ.get("RISK_MONGO", "mongodb://localhost:27017"))[os.environ.get("RISK_MONGO_DB", "gdelt_risk")]

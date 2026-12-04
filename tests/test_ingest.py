@@ -25,6 +25,8 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "slice_red_sea" / "data"
 DAY = "2023-12-15"
+sys.path.insert(0, str(ROOT))
+from common.config import load_config  # noqa: E402
 
 pytestmark = pytest.mark.skipif(os.environ.get("RUN_NETWORK_TESTS") != "1" or not (DATA / "candidates").exists(),
                                 reason="set RUN_NETWORK_TESTS=1 (downloads one GDELT day); needs slice data")
@@ -42,7 +44,7 @@ def run(tmp_path_factory):
     tmp = tmp_path_factory.mktemp("ingest")
     subprocess.run([sys.executable, str(ROOT / "batch" / "ingest_spark.py"), "--start", DAY, "--end", DAY,
                     "--out", str(tmp / "lake")], check=True, capture_output=True)
-    config = yaml.safe_load((ROOT / "slice_red_sea" / "config.yaml").read_text())
+    config = load_config(ROOT / "slice_red_sea" / "config.yaml")
     config["period"]["start"] = config["period"]["end"] = DAY
     config_path = tmp / "config.yaml"
     config_path.write_text(yaml.safe_dump(config))

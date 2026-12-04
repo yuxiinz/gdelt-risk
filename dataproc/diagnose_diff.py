@@ -11,10 +11,14 @@ series and by day). The output is short enough to paste back.
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 import pandas as pd
-import yaml
+import yaml  # noqa: F401
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from common.config import load_config  # noqa: E402
 
 from compare_outputs import read_spark
 
@@ -30,7 +34,7 @@ def main() -> None:
     parser.add_argument("--config", type=Path,
                         default=Path(__file__).resolve().parent.parent / "slice_red_sea" / "config.yaml")
     args = parser.parse_args()
-    version = yaml.safe_load(args.config.read_text())["rules"]["version"]
+    version = load_config(args.config)["rules"]["version"]
     pd.set_option("display.width", 200)
     pd.set_option("display.max_columns", 20)
     pd.set_option("display.max_colwidth", 40)

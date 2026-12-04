@@ -19,7 +19,10 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import yaml
+import yaml  # noqa: F401
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from common.config import load_config  # noqa: E402
 
 KEYS = ["location_id", "loc_variant", "signal"]
 
@@ -43,7 +46,7 @@ def main() -> None:
     ref.add_argument("--spark-ref", type=Path)
     parser.add_argument("--config", type=Path, default=Path(__file__).resolve().parent.parent / "slice_red_sea" / "config.yaml")
     args = parser.parse_args()
-    version = yaml.safe_load(args.config.read_text())["rules"]["version"]
+    version = load_config(args.config)["rules"]["version"]
     failures = 0
 
     def report(name: str, ok: bool, detail: str = "") -> None:

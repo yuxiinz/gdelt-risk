@@ -68,3 +68,7 @@
 **需要团队决定**
 - 保留 Panama，并为缓慢下降增加同比标注？还是换成 Korea Strait（台风）？
 - 全量历史进入 HDFS 之后，还要用 GDELT 数据为每个地点建立 gazetteer（FeatureID）。
+
+## 决定（2026-12-04）
+
+团队采用推荐的 10 个地点，定义在 [common/locations.yaml](../../common/locations.yaml)。Bab el-Mandeb 和 Suez 沿用案例研究的设置，不做改动。其余 8 个的坐标、半径和区域框是暂定的，FeatureID 列表为空，等用全量历史建立 gazetteer 后再补。Baltimore 使用港口的标注设置（7 日均值、不超过基线 60%、至少 5 天）。

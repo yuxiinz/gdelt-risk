@@ -52,7 +52,7 @@ unset RISK_CONFIG RISK_DATA
 ./live/run_live.sh stop
 ```
 
-`config_live.yaml` 中的 `period` 是用于热启动的历史区间，`start` 至少要比 `end` 早 28 天。
+`config_live.yaml` 中的 `period` 是用于热启动的历史区间，`start` 至少要比 `end` 早 28 天。实时配置覆盖全部 10 个地点，所以下载框是全世界：本机回填会保留所有事件（每月约 1 GB 磁盘）。超过几周的历史请走上面的集群路径。
 
 2026-12-03 第一次接入时观察到：
 - 批次时间戳可能早于当前时间发布；

@@ -10,7 +10,7 @@ The platform turns the GDELT global news stream into an **early-warning risk sco
 
 ## Status (2026-12-04)
 
-**The minimal end-to-end system runs on real data.** The NYU Dataproc cluster downloads and scores GDELT, then publishes the score history and a snapshot of the live state to MongoDB Atlas. A PC loads that snapshot and continues on the live 15-minute GDELT feed, about one minute behind GDELT. So far there are two locations, the Bab el-Mandeb Strait and the Suez Canal. Every layer is covered by point-by-point consistency tests.
+**The minimal end-to-end system runs on real data.** The NYU Dataproc cluster downloads and scores GDELT, then publishes the score history and a snapshot of the live state to MongoDB Atlas. A PC loads that snapshot and continues on the live 15-minute GDELT feed, about one minute behind GDELT. The run so far covered two locations, the Bab el-Mandeb Strait and the Suez Canal; the platform's 10 locations are now configured, with the gazetteer for the 8 new ones still to build. Every layer is covered by point-by-point consistency tests.
 
 ```
  NYU Dataproc: batch layer             MongoDB Atlas: hand-off and serving      PC: speed layer
@@ -41,10 +41,10 @@ Each store has one job: HDFS keeps the full raw data that Spark recomputes from,
 
 ### Not done yet, in priority order
 
-1. **Choose the 10 locations.**
-   - ✅ PortWatch screening of all 28 chokepoints and 11 ports, 2022 to now, with a recommended shortlist: [docs/location_screening/](docs/location_screening/README.md).
-   - Build a FeatureID gazetteer for each location.
-   - Move the rules and locations from the case-study config into `common/`.
+1. **The 10 locations.**
+   - ✅ PortWatch screening of all 28 chokepoints and 11 ports, 2022 to now: [docs/location_screening/](docs/location_screening/README.md).
+   - ✅ Chosen (2026-12-04): Bab el-Mandeb, Suez, Hormuz, Bosporus, Luzon Strait, Taiwan Strait, Baltimore, Panama, Malacca and Dover. They are in `common/locations.yaml`, the rules are in `common/rules.yaml`, and every config refers to both through `common/config.py`; the case-study results are unchanged.
+   - Build the FeatureID gazetteer for the 8 new locations from the full history, and review their provisional coordinates and radii.
 2. **Score the full history** (2022 to now) on the cluster and publish it to Atlas. Measured at about 1 MB per series-year, four stored series × 10 locations × 5 years is about 200 MB of the 512 MB free tier.
 3. **Full backtest and metrics**:
    - event precision, using GDACS and PortWatch disruption events;
@@ -66,9 +66,10 @@ Each store has one job: HDFS keeps the full raw data that Spark recomputes from,
 
 ```
 common/          Shared by every path: GDELT format and parser (gdelt.py), scoring rules (scoring.py),
-                 MongoDB score store with one document per series per day (score_store.py)
+                 MongoDB score store with one document per series per day (score_store.py),
+                 rules (rules.yaml), the 10 locations (locations.yaml) and the config loader (config.py)
 slice_red_sea/   Red Sea case study: download and filter, PortWatch labels, pandas reference implementation,
-                 plots, spot check; config.yaml holds the current rules and locations
+                 plots, spot check; config.yaml selects two of the shared locations
 batch/           Spark: ingest (ingest_spark.py), scoring and backtest (score_spark.py),
                  live-state snapshot and publishing (bootstrap_live.py)
 live/            Kafka producer, snapshot loader (load_snapshot.py), run script (atlas / resume / local),
