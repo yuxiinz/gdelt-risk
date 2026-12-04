@@ -10,7 +10,7 @@
 | --- | --- |
 | `config.yaml` | 当前的规则（`rules.version`）、地点（坐标、半径、FeatureID 白名单）、区间、评估参数 |
 | `fetch_filter.py` | 流式下载 GDELT 15 分钟文件。`events` 保留区域候选事件（不限类别）；`mentions` 保留这些事件的报道；另记录每个文件的全球行数。可以断点续跑 |
-| `portwatch_labels.py` | 从 ArcGIS 拉取 PortWatch 日流量，判定 disruption |
+| `portwatch_labels.py` | 从 ArcGIS 拉取 PortWatch 日流量（咽喉点为过境船次；港口 `portwatch_id: portN` 为靠港次数），判定 disruption；每个地点可以单独覆盖 `disruption` 设置 |
 | `score.py` | pandas 参考实现：地点关联、incident、信号、归一化、基线、长期水平、报警、评估 |
 | `plot.py` | `figures/*.png`：流量与各变体 z 的对照图 |
 | `spotcheck.py` | 抽 50 条事件到 `spotcheck_sample.csv`，供人工核查 |

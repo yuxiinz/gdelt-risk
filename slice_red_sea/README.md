@@ -10,7 +10,7 @@ One location (Bab el-Mandeb, with Suez as a control), eight months (Aug 2023 to 
 | --- | --- |
 | `config.yaml` | Current rules (`rules.version`), locations (coordinates, radius, FeatureID allowlist), period, evaluation settings |
 | `fetch_filter.py` | Streams the GDELT 15-minute files. `events` keeps regional candidate events of any category; `mentions` keeps the mentions of those events; both record each file's global row count. Can be stopped and resumed |
-| `portwatch_labels.py` | Fetches PortWatch daily traffic from ArcGIS and labels disruptions |
+| `portwatch_labels.py` | Fetches PortWatch daily traffic from ArcGIS (chokepoints: transits; ports, `portwatch_id: portN`: port calls) and labels disruptions; a location may override the `disruption` settings |
 | `score.py` | pandas reference implementation: location matching, incidents, signals, normalisation, baseline, long-run level, alerts, evaluation |
 | `plot.py` | `figures/*.png`: traffic against z for each location match |
 | `spotcheck.py` | Samples 50 events into `spotcheck_sample.csv` for manual review |

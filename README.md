@@ -42,7 +42,7 @@ Each store has one job: HDFS keeps the full raw data that Spark recomputes from,
 ### Not done yet, in priority order
 
 1. **Choose the 10 locations.**
-   - Screen candidates with PortWatch: count the disruptions from 2022 on and check that the data is complete.
+   - ✅ PortWatch screening of all 28 chokepoints and 11 ports, 2022 to now, with a recommended shortlist: [docs/location_screening/](docs/location_screening/README.md).
    - Build a FeatureID gazetteer for each location.
    - Move the rules and locations from the case-study config into `common/`.
 2. **Score the full history** (2022 to now) on the cluster and publish it to Atlas. Measured at about 1 MB per series-year, four stored series × 10 locations × 5 years is about 200 MB of the 512 MB free tier.
@@ -78,6 +78,7 @@ serving/         Read-only API and dashboard, replay demo, MongoDB account check
 dataproc/        NYU Dataproc runbook and scripts: environment check, smoke run, month run,
                  full-history ingest, publish to Atlas
 tests/           Consistency tests
+tools/           One-off analyses, e.g. the PortWatch location screening
 docs/            Design, findings, original proposal
 ```
 

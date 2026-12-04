@@ -1,0 +1,70 @@
+# Location screening with PortWatch (2022-01-01 to 2026-12-03)
+
+English · [中文](README.zh.md)
+
+Which 10 locations should the platform cover? A location is only useful for evaluation if PortWatch shows **real, recognisable traffic disruptions** in it, or if it is a clean **quiet control** with steady traffic. This screening uses PortWatch alone, so it needs no GDELT data.
+
+```bash
+.venv/bin/python tools/screen_portwatch.py --start 2022-01-01 --end 2026-12-03
+```
+
+- **Candidates**: all 28 PortWatch chokepoints, plus 11 ports chosen for known events or as busy controls.
+- **Outputs**: one row per location in [portwatch_2022-01-01_2026-12-03.csv](portwatch_2022-01-01_2026-12-03.csv), and one row per disruption in [episodes_2022-01-01_2026-12-03.csv](episodes_2022-01-01_2026-12-03.csv).
+- **Labels for chokepoints** follow the case study: the 3-day mean of daily transits at most 75% of the baseline (same weekday, previous 8 weeks) for at least 3 days.
+- **Ports** report daily port calls, which are small and noisy counts, so they use a 7-day mean at most 60% of the baseline for at least 5 days.
+
+## Findings
+
+1. **The data is complete.** Every location covers 99.7–99.8% of the days.
+2. **Low traffic makes labels meaningless.**
+   - Magellan (median 4 transits a day) gets 43 "disruptions", Bering (median 0) 31, and Balabac, Torres and Ombai about 20 each. At a few ships a day, normal variation crosses the threshold.
+   - The Kerch Strait has been near zero for long stretches since 2022, so its 38 episodes are a chronic state rather than separate events.
+   - Tsugaru and Bohai dip mostly with winter weather, which has little news signal.
+3. **Ports rarely show disruptions.** Only Baltimore stands out: from 2024-03-28 the 7-day mean stayed at 12% of the baseline for 35 days. None of the following crosses the threshold:
+   - the 3-day East Coast strike (New York-New Jersey, Savannah);
+   - the 2022 Shanghai lockdown, during which port calls barely dropped;
+   - the 2024 hurricanes (Houston, Savannah).
+
+   Odessa and Hudaydah sit near zero most of the time.
+4. **Slow declines are invisible to this label.** The 2023 Panama drought cut transits gradually over months. The 8-week baseline followed it down, so no disruption was labelled. A year-over-year baseline would be needed to label it.
+5. **Strong, varied events where traffic is high**:
+
+| Location | Median transits per day | Disruptions | Notable episodes (start, length, lowest ratio) |
+| --- | --- | --- | --- |
+| Strait of Hormuz | 86 | 18 | 2025-11-17 (35 d, 0.51); several near-zero episodes in 2026: 2026-03-01 (35 d, 0.00), 2026-07-11 (38 d, 0.10) |
+| Bosporus | 94 | 15 | 2022-03-10 (14 d, 0.38) at the start of the war in Ukraine; recurring winter closures |
+| Luzon Strait | 77 | 18 | Typhoon-season drops, e.g. 2023-07-24 (13 d, 0.20), 2024-10-23 (26 d, 0.23) |
+| Taiwan Strait | 239 | 9 | Short drops of 3 to 6 days (typhoons); the August 2022 drills are not visible |
+| Bab el-Mandeb | 40 | 3 | 2023-12-19 (36 d, 0.42), the case study |
+| Suez Canal | 46 | 2 | 2024-01-11 (34 d, 0.55), downstream of the Red Sea attacks |
+| Baltimore (port) | 5 calls | 1 | 2024-03-28 (35 d, 0.12), the bridge collapse |
+| Malacca, Dover | 221, 172 | 0 | Quiet, high traffic: controls for false alarms |
+
+The causes in the last column are what the dates suggest. They still need to be checked against news, which is part of the evaluation, especially for the 2026 Hormuz episodes.
+
+## Recommended 10 locations
+
+| # | Location | PortWatch id | Role |
+| --- | --- | --- | --- |
+| 1 | Bab el-Mandeb Strait | chokepoint4 | Conflict (case study) |
+| 2 | Suez Canal | chokepoint1 | Downstream effect of a conflict |
+| 3 | Strait of Hormuz | chokepoint6 | Conflict and security; the most disruptions among busy chokepoints |
+| 4 | Bosporus Strait | chokepoint3 | War onset and weather closures |
+| 5 | Luzon Strait | chokepoint14 | Typhoons (checked against GDACS) |
+| 6 | Taiwan Strait | chokepoint11 | Typhoons and geopolitical tension; the busiest candidate |
+| 7 | Baltimore | port103 | Sudden accident, which no news signal should predict (a check that the system does not claim to) |
+| 8 | Panama Canal | chokepoint2 | Slow onset (drought), to show the limits of the label; optional |
+| 9 | Malacca Strait | chokepoint5 | Quiet control |
+| 10 | Dover Strait | chokepoint9 | Quiet control |
+
+Together these give about 65 labelled disruptions of four kinds (conflict, weather, accident, slow onset) and two clean controls. That is enough for precision, recall and lead time by event type, and for a held-out period (2025–2026).
+
+**Excluded**:
+- Kerch: a chronic war state, not separate events.
+- Low-traffic straits: noise.
+- The other ports: no detectable disruption, or no traffic at all.
+- Cape of Good Hope: traffic *rose* during the Red Sea crisis, and the label only detects drops.
+
+**Open questions for the team**
+- Keep Panama, and add a year-over-year label for slow declines? Or replace it with the Korea Strait (typhoons)?
+- For each location, the gazetteer (FeatureIDs) still has to be built from the GDELT data once the full history is in HDFS.

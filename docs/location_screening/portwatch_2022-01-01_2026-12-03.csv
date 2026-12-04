@@ -1,0 +1,40 @@
+portid,name,kind,days_with_data,coverage_pct,median_daily,zero_days_pct,disruptions,longest_days,deepest_ratio,first_disruption
+chokepoint1,Suez Canal,chokepoint,1794,99.8,46.0,0.0,2,34,0.55,2024-01-11
+chokepoint2,Panama Canal,chokepoint,1794,99.8,31.0,0.0,1,6,0.68,2026-06-10
+chokepoint3,Bosporus Strait,chokepoint,1794,99.8,94.0,0.0,15,14,0.36,2022-03-10
+chokepoint4,Bab el-Mandeb Strait,chokepoint,1794,99.8,40.0,0.0,3,36,0.42,2023-12-19
+chokepoint5,Malacca Strait,chokepoint,1794,99.8,221.0,0.0,0,0,,
+chokepoint6,Strait of Hormuz,chokepoint,1794,99.8,86.0,0.8,18,38,0.0,2023-10-26
+chokepoint7,Cape of Good Hope,chokepoint,1794,99.8,74.0,0.0,5,4,0.3,2023-09-16
+chokepoint8,Gibraltar Strait,chokepoint,1794,99.8,137.0,0.0,1,5,0.6,2026-01-25
+chokepoint9,Dover Strait,chokepoint,1794,99.8,172.0,0.0,0,0,,
+chokepoint10,Oresund Strait,chokepoint,1794,99.8,45.0,0.0,2,4,0.61,2025-01-01
+chokepoint11,Taiwan Strait,chokepoint,1794,99.8,239.0,0.0,9,6,0.36,2022-10-16
+chokepoint12,Korea Strait,chokepoint,1794,99.8,228.0,0.0,3,3,0.33,2022-09-04
+chokepoint13,Tsugaru Strait,chokepoint,1794,99.8,47.0,0.0,19,23,0.31,2022-02-21
+chokepoint14,Luzon Strait,chokepoint,1794,99.8,77.0,0.1,18,26,0.09,2022-09-01
+chokepoint15,Lombok Strait,chokepoint,1794,99.8,37.0,0.0,3,4,0.61,2023-04-16
+chokepoint16,Ombai Strait,chokepoint,1794,99.8,10.0,0.0,16,16,0.4,2022-04-13
+chokepoint17,Bohai Strait,chokepoint,1794,99.8,176.0,0.0,10,12,0.46,2022-11-29
+chokepoint18,Torres Strait,chokepoint,1794,99.8,9.0,0.0,18,4,0.32,2022-01-27
+chokepoint19,Sunda Strait,chokepoint,1794,99.8,31.0,0.0,0,0,,
+chokepoint20,Makassar Strait,chokepoint,1794,99.8,53.0,0.0,4,5,0.3,2022-01-18
+chokepoint21,Magellan Strait,chokepoint,1794,99.8,4.0,1.7,43,46,0.16,2022-03-21
+chokepoint22,Yucatan Channel,chokepoint,1794,99.8,47.0,0.0,3,4,0.37,2024-08-16
+chokepoint23,Windward Passage,chokepoint,1794,99.8,15.0,0.1,7,6,0.12,2022-12-29
+chokepoint24,Mona Passage,chokepoint,1794,99.8,11.0,0.0,8,5,0.35,2022-09-18
+chokepoint25,Balabac Strait,chokepoint,1794,99.8,10.5,0.1,22,28,0.15,2022-06-08
+chokepoint26,Bering Strait,chokepoint,1794,99.8,0.0,63.8,31,55,0.0,2022-01-28
+chokepoint27,Mindoro Strait,chokepoint,1794,99.8,44.0,0.0,2,8,0.25,2024-08-15
+chokepoint28,Kerch Strait,chokepoint,1794,99.8,9.0,17.0,38,46,0.0,2022-02-25
+port103,Baltimore (bridge collapse 2024-03),port,1792,99.7,5.0,1.2,1,35,0.12,2024-03-28
+port815,New York-New Jersey (East Coast strike 2024-10),port,1792,99.7,10.0,0.3,0,0,,
+port1170,"Savannah (strike 2024-10, Hurricane Helene 2024-09)",port,1792,99.7,6.0,0.9,0,0,,
+port481,Houston (Hurricane Beryl 2024-07),port,1792,99.7,21.0,0.4,0,0,,
+port843,Odessa (war from 2022-02),port,1792,99.7,0.0,69.8,25,49,0.0,2022-02-28
+port1188,Shanghai (lockdown 2022-04),port,1792,99.7,111.0,0.2,1,5,0.44,2026-07-12
+port664,Los Angeles-Long Beach,port,1792,99.7,10.0,0.0,0,0,,
+port435,Haifa (war from 2023-10),port,1792,99.7,7.0,0.8,0,0,,
+port18,Hudaydah (Red Sea),port,1792,99.7,1.0,47.4,8,15,0.0,2022-02-22
+port1114,Rotterdam (control),port,1792,99.7,85.0,0.0,0,0,,
+port1201,Singapore (control),port,1792,99.7,122.0,0.0,0,0,,

@@ -42,7 +42,7 @@
 ### 尚未完成（按优先级）
 
 1. **确定 10 个地点。**
-   - 用 PortWatch 筛选候选地点：统计 2022 年以来的中断次数，检查数据是否完整。
+   - ✅ 已用 PortWatch 筛选全部 28 个咽喉点和 11 个港口（2022 年至今），并给出推荐名单：[docs/location_screening/](docs/location_screening/README.zh.md)。
    - 为每个地点建立 FeatureID 地名表。
    - 把规则和地点从案例研究的配置移到 `common/`。
 2. **对全量历史评分**（2022 年至今），在集群上完成后发布到 Atlas。实测每个序列一年约 1 MB，4 条存储序列 × 10 个地点 × 5 年约 200 MB，在 512 MB 免费档以内。
@@ -77,6 +77,7 @@ stream/          Spark Structured Streaming scorer、它的 Redis / MongoDB 状�
 serving/         只读 API 与 dashboard、回放演示、MongoDB 账号检查
 dataproc/        NYU Dataproc 运行手册与脚本：环境检查、冒烟测试、两个月运行、全量下载、发布到 Atlas
 tests/           一致性测试
+tools/           一次性的分析脚本，例如 PortWatch 地点筛选
 docs/            设计、实验结论、原始提案
 ```
 
