@@ -12,3 +12,4 @@ redis==8.2.0
 pymongo==4.20.2
 fastapi==0.165.0
 uvicorn==0.55.0
+dask[dataframe]==2024.8.0   # benchmark/ only (Dask engine of the subtask)

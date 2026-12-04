@@ -50,7 +50,9 @@ Each store has one job: HDFS keeps the full raw data that Spark recomputes from,
    - ✅ The evaluation is built and tested ([design.md](docs/design.md), section 2): every disruption, recall, warning / impact / event precision (GDACS), lead times, the random-alert and article-count baselines, tune (2022 to 2024) and test (2025 on) splits, and the candidate rule "z ≥ 3 and long-run level ≥ 90%". On the case study it reproduces the published lead times.
    - Run it on the full history once the download and the gazetteer are done: `dataproc/run_backtest.sh` scores both stream settings and evaluates them.
    - Lead time by event type (conflict, weather, accident, slow onset) from the per-disruption output.
-4. **Benchmarks** at 1%, 10% and 100% of the data: one machine against the cluster, Spark against MapReduce and Dask, with BigQuery as a reference point.
+4. **Benchmarks** ([benchmark/](benchmark/README.md)):
+   - ✅ Built: the full scoring job on one machine against YARN, with strong scaling over 2 to 16 executors; and one scan-heavy subtask in Spark (one machine and cluster), Dask and Hadoop Streaming MapReduce, whose outputs are checked to agree (they do locally).
+   - Run `dataproc/run_benchmark.sh` at 1% and 10% now, and at 100% after the full download.
 5. **Incremental publishing**: `run_publish.sh` continues from the last published day. Then check on real data that live scores equal the cluster's later recomputation; they should differ only where GDELT files arrived late.
 6. Optional: GKG article titles, embeddings and semantic search.
 
@@ -76,6 +78,7 @@ serving/         Read-only API and dashboard, replay demo, MongoDB account check
 dataproc/        NYU Dataproc runbook and scripts: environment check, smoke run, month run,
                  full-history ingest, publish to Atlas
 tests/           Consistency tests
+benchmark/       Scaling and engine-comparison benchmarks (Spark, Dask, Hadoop Streaming)
 tools/           One-off analyses and inputs: PortWatch location screening, GDACS hazard download
 docs/            Design, findings, original proposal
 ```

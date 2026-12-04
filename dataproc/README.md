@@ -129,6 +129,7 @@ Choose an end date close to today: the PC replays from there to now from the GDE
 | `run_smoke.sh`, `compare_outputs.py` | Step 2; `compare_outputs.py` compares against the pandas reference (`--pandas-out`) or another Spark output (`--spark-ref`) |
 | `run_month.sh`, `expected/` | Step 3 |
 | `run_ingest.sh` | Full history, month by month |
+| `run_benchmark.sh` | Benchmarks: scaling and engine comparison ([benchmark/README.md](../benchmark/README.md)) |
 | `run_backtest.sh` | Backtest of all locations, both stream settings |
 | `run_publish.sh` | Step 4 |
 | `diagnose_diff.py` | When a comparison fails: which events and score points differ, by location, variant and day |

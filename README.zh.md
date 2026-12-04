@@ -50,7 +50,9 @@
    - ✅ 评估已实现并测试（见 [design.md](docs/design.zh.md) 第 2 节）：每一次中断、召回率、预警 / 影响 / 事件精确率（GDACS）、提前量、随机 alert 与计数报道两个基线、调参（2022–2024）与检验（2025 起）时间段，以及候选规则"z ≥ 3 且长期水平 ≥ 90%"。在案例研究上它复现了已发表的提前量。
    - 等全量下载和 gazetteer 完成后在全量历史上运行：`dataproc/run_backtest.sh` 分别用两种流设置评分并评估。
    - 从逐次中断的输出按事件类型（冲突、天气、事故、缓慢发生）统计提前量。
-4. **Benchmark**：在 1%、10%、100% 数据量下比较单机与集群，以及 Spark、MapReduce、Dask，BigQuery 作为参照。
+4. **Benchmark**（见 [benchmark/](benchmark/README.zh.md)）：
+   - ✅ 已实现：完整评分任务在单机与 YARN 上对比，并在 2 到 16 个 executor 上测强扩展性；另有一个以扫描为主的子任务，用 Spark（单机和集群）、Dask、Hadoop Streaming MapReduce 实现，并检查输出一致（本机已验证一致）。
+   - 现在就可以运行 `dataproc/run_benchmark.sh` 的 1% 和 10%，100% 等全量下载完成后再跑。
 5. **增量发布**：`run_publish.sh` 自动从上次发布的日期接着来。然后用真实数据检验：实时算出的分数应等于集群事后重算的结果，只在 GDELT 文件迟到的地方不同。
 6. 可选：GKG 文章标题、embedding 与语义检索。
 
@@ -75,6 +77,7 @@ stream/          Spark Structured Streaming scorer、它的 Redis / MongoDB 状�
 serving/         只读 API 与 dashboard、回放演示、MongoDB 账号检查
 dataproc/        NYU Dataproc 运行手册与脚本：环境检查、冒烟测试、两个月运行、全量下载、发布到 Atlas
 tests/           一致性测试
+benchmark/       扩展性与引擎对比的 benchmark（Spark、Dask、Hadoop Streaming）
 tools/           一次性的分析脚本与输入：PortWatch 地点筛选、GDACS 灾害下载
 docs/            设计、实验结论、原始提案
 ```

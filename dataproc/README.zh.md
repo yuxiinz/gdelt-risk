@@ -125,6 +125,7 @@ dataproc/run_publish.sh 2026-10-01 2026-12-02             # → dataproc/publish
 | `run_smoke.sh`、`compare_outputs.py` | 第 2 步；`compare_outputs.py` 可以与 pandas 参考结果（`--pandas-out`）或另一份 Spark 输出（`--spark-ref`）比较 |
 | `run_month.sh`、`expected/` | 第 3 步 |
 | `run_ingest.sh` | 全量历史，按月分段 |
+| `run_benchmark.sh` | Benchmark：扩展性与引擎对比（见 [benchmark/README.md](../benchmark/README.zh.md)） |
 | `run_backtest.sh` | 全部地点的回测，两种流设置 |
 | `run_publish.sh` | 第 4 步 |
 | `diagnose_diff.py` | 比较失败时用：按地点、变体、日期列出哪些事件和分数点不一致 |
