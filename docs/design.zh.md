@@ -11,22 +11,22 @@
 ```
  NYU Dataproc（HDFS + YARN）：批处理层
    GDELT 存档 ─▶ ingest_spark.py ─▶ HDFS canonical 层 ─▶ score_spark.py ─▶ 分数、alert、回测
-   PortWatch ─▶ portwatch_labels.py ─▶ 日度流量、中断标签                        │
-                                      bootstrap_live.py --target snapshot（只在 driver 上写）
+   PortWatch ─▶ common/portwatch.py ─▶ 日度流量、中断标签                        │
+                                      bootstrap_live.py --target snapshot（driver 单点写，支持 --publish-since）
                                                                                   ▼
  MongoDB Atlas（免费 M0）：交接与展示
    scores_day（每个序列每天一个文档）· alerts · traffic · 实时状态快照 · 批次日志
                  │ load_snapshot.py                          ▲ 追加新的分数点        ▲ 读取
                  ▼                                           │                       │
  PC（或小型虚拟机）：实时层                                    │                       │
-   GDELT 每 15 分钟 ─▶ producer.py ─▶ Kafka ─▶ scorer.py（Spark Streaming）◀─▶ Redis │
-   按顺序补齐，          一个 topic、   与批处理用同一套规则          热状态    │       │
-   文件被跳过时少等      一个分区                                             └─▶ api.py + dashboard
+   GDELT 每 15 分钟 ─▶ producer.py ─▶ Kafka ─┬─▶ scorer.py（Spark Streaming）◀─▶ Redis │
+   按顺序补齐，          一个 topic、        │   复用批处理规则 + 本地历史缓存   热状态 └─▶ api.py + dashboard
+   文件被跳过时少等      一个分区            └─▶ archiver.py（独立消费者组）─▶ canonical Parquet 存档
 ```
 
 | 原设计中的 pipeline | 实现 |
 | --- | --- |
-| P1 实时监测与报警 | `live/producer.py` → Kafka → `stream/scorer.py` → Redis（状态、排名、alert 推送）与 MongoDB（历史）→ `serving/api.py` |
+| P1 实时监测与报警 | `live/producer.py` → Kafka → `stream/scorer.py` → Redis（状态、排名、alert 推送）与 MongoDB（历史）→ `serving/api.py`，并由独立消费者组 `live/archiver.py` 同步归档 canonical Parquet |
 | P2 历史数据与基线 | `batch/ingest_spark.py`（存档）、`batch/score_spark.py`（分数、基线）、`batch/bootstrap_live.py`（经 Atlas 交给实时层的快照和历史） |
 | P3 回测与评估 | `batch/score_spark.py` 一次批处理算出全部历史分数，再与 PortWatch disruption 匹配。只要规则只用 t 时刻之前的数据，这与逐条回放等价，而且快几个数量级 |
 
@@ -135,12 +135,20 @@ v0 → v1 → v2 的演变和原因见 [findings_red_sea.md](findings_red_sea.zh
 | --- | --- | --- |
 | 只需一次：把全量历史下载进 HDFS（与地点、规则无关） | `dataproc/run_ingest.sh 2022-01-01 <昨天>` | 集群 |
 | 第一次启动，或需要更新的历史（迟到文件、新规则、新地点） | `dataproc/run_publish.sh <开始> <结束>`，然后 `./live/run_live.sh atlas` | 先集群，再 PC |
-| 每天：停止或重启之后 | `./live/run_live.sh resume`（Redis 状态保存在 Docker volume 中） | PC |
+| 每天：停止或重启之后 | `./live/run_live.sh resume`（保留 Redis 状态、Kafka topic/offset 与 checkpoint；历史从本地 `--history-cache` 秒级加载） | PC |
+| 增量发布（补齐迟到 GDELT 文件） | `PUBLISH_SINCE=<YYYY-MM-DD> dataproc/run_publish.sh <开始> <结束>` | 集群 |
 | 查看任意时间段 | dashboard 的时间窗口：3 到 120 天、全部历史或任意起止日期 | 浏览器 |
 
 **存储预算**：如果每个 15 分钟点存一个文档，约 220 字节，即每个序列一年 8 MB。按天存储的文档实测约 2.7 KB，即**每个序列一年约 1 MB**，并且仍然每 15 分钟更新。计划范围 4 条序列 × 10 个地点 × 5 年约 200 MB，加上 alert、PortWatch 流量和快照，仍给实时追加留出余量。其他变体留在 HDFS。
 
 **Redis** 与 scorer 放在同一台机器：需要低延迟，丢了可以用快照重建。连接串只放在环境变量或 `.env` 里。
+
+**关键架构取舍说明：**
+- **用 JVM Spark Structured Streaming 处理每批约 3,000 行数据**：对单批 40 ms 的计算量而言，Spark 微批调度带来约 2 秒固定开销，从纯单机效率看偏重；但保留它的核心原因是 `stream/scorer.py` 直接调用 `batch/score_spark.py` 的 `prepare_events` 与 `assign_locations`，在 Spark SQL 层保证实时与批处理零口径偏差，同时满足流式计算框架的架构要求。
+- **Kafka 多路分发与持久化重放**：`gdelt.batches` 同时服务两个独立消费者组——`stream/scorer.py`（实时打分）与 `live/archiver.py`（写入与 `ingest_spark.py` 同布局的 canonical Parquet 归档，文件原子落盘后才提交 offset）。`./live/run_live.sh resume` 保留 Kafka topic 和各消费者 checkpoint，实现停机重启后的真正 Kafka offset 重放；仅当用 `./live/run_live.sh atlas` 切换全新集群快照时才重建 topic。
+- **三路同步实现的维护权衡**：事件过滤、地理匹配、incident 串联和 30 天 URL 去重分别实现在 Pandas（`slice_red_sea/score.py`）、Spark SQL（`batch/score_spark.py`）和 Python/Redis（`stream/state.py`）中，由 `tests/` 的逐点微分测试锁死一致性。当前阶段将规则结构锁定在 `v2`，调优仅通过配置参数（`locations.yaml`、`alert_min_level`）进行。
+- **5 年历史冷启动优化与版本隔离**：`LiveState` 通过 `--history-cache` 将下载过的 `scores_day` 数组缓存在本地磁盘（当 `bootstrap_until` 或 `rules.version` 变化时自动失效），重启只向 Atlas 增量读取缺失天数，而 Dashboard 依然直接查询 Atlas 全量（Redis 离线时自动回退至 MongoDB `latest_point`）。`snapshot_meta` 会记录 `rules_version`，跨版本全量发布需切换 `RISK_MONGO_DB`（如 `gdelt_risk_v3`）或显式传入 `--replace-version`，避免新旧规则数据混写。
+- **地点筛选与时间留出隔离说明**：10 个基准地点是结合 2022–2026 年 PortWatch 中断事件类型与安静对照组分布筛选出来的；为避免信息泄漏，所有阈值设定与 gazetteer FeatureID 构建仅限 2025 年前历史，`2025–2026` 年数据严格保留作跨时间盲测。
 
 **协作约定**：
 

@@ -142,7 +142,7 @@ RUN_NETWORK_TESTS=1 .venv/bin/python -m pytest tests/test_ingest.py -q  # 下载
 ```bash
 docker compose up -d
 ./serving/run_demo.sh            # 批处理到 2023-12-10 → 快照 → scorer → 从 12-11 起每批 0.5 秒回放
-env -u RISK_MONGO .venv/bin/python -m uvicorn serving.api:app --port 8000      # http://localhost:8000
+env -u RISK_MONGO RISK_REDIS_PREFIX=demo: RISK_MONGO_DB=gdelt_risk_demo .venv/bin/python -m uvicorn serving.api:app --port 8000      # http://localhost:8000
 ./serving/run_demo.sh stop
 ```
 
@@ -155,9 +155,9 @@ docker compose up -d
 export RISK_CONFIG=live/config_live.yaml RISK_DATA=live/data
 .venv/bin/python slice_red_sea/fetch_filter.py events        # 回填 live/config_live.yaml 中的时间段（约一个月）
 .venv/bin/python slice_red_sea/fetch_filter.py mentions
-.venv/bin/python slice_red_sea/portwatch_labels.py
+.venv/bin/python common/portwatch.py
 unset RISK_CONFIG RISK_DATA
-./live/run_live.sh               # 批处理 → 快照 → scorer + producer，全部在本机
+./live/run_live.sh local         # 批处理 → 快照 → scorer + producer，全部在本机
 env -u RISK_MONGO RISK_CONFIG=live/config_live.yaml RISK_TRAFFIC=live/data/portwatch_daily.parquet \
   .venv/bin/python -m uvicorn serving.api:app --port 8001
 ./live/run_live.sh stop

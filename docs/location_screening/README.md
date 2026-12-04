@@ -72,3 +72,5 @@ Together these give about 65 labelled disruptions of four kinds (conflict, weath
 ## Decision (2026-12-04)
 
 The team adopted the recommended 10. They are defined in [common/locations.yaml](../../common/locations.yaml). Bab el-Mandeb and Suez are carried over from the case study unchanged. The other 8 have provisional coordinates, radii and region boxes, and empty FeatureID lists until the gazetteer is built from the full history. Baltimore uses the port labelling settings (7-day mean, at most 60% of the baseline, at least 5 days).
+
+**Evaluation caveat (screening vs. held-out test).** Because location selection inspected 2022–2026 PortWatch episodes across the full window to ensure disruption diversity (conflict, weather, accident, slow onset, and quiet controls), in-sample recall numbers across 2022–2024 reflect the chosen benchmark composition rather than a blind geographic sample. All rule/threshold tuning and gazetteer FeatureID expansion are therefore restricted to pre-2025 history, reserving 2025–2026 strictly for out-of-time evaluation.

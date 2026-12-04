@@ -143,7 +143,7 @@ The tests always use the local MongoDB, even when `RISK_MONGO` points at Atlas.
 ```bash
 docker compose up -d
 ./serving/run_demo.sh            # batch to 2023-12-10 -> snapshot -> scorer -> replay from 12-11 at 0.5 s per batch
-env -u RISK_MONGO .venv/bin/python -m uvicorn serving.api:app --port 8000      # http://localhost:8000
+env -u RISK_MONGO RISK_REDIS_PREFIX=demo: RISK_MONGO_DB=gdelt_risk_demo .venv/bin/python -m uvicorn serving.api:app --port 8000      # http://localhost:8000
 ./serving/run_demo.sh stop
 ```
 
@@ -156,9 +156,9 @@ docker compose up -d
 export RISK_CONFIG=live/config_live.yaml RISK_DATA=live/data
 .venv/bin/python slice_red_sea/fetch_filter.py events        # backfill the period in live/config_live.yaml (about a month)
 .venv/bin/python slice_red_sea/fetch_filter.py mentions
-.venv/bin/python slice_red_sea/portwatch_labels.py
+.venv/bin/python common/portwatch.py
 unset RISK_CONFIG RISK_DATA
-./live/run_live.sh               # batch -> snapshot -> scorer + producer, all on this machine
+./live/run_live.sh local         # batch -> snapshot -> scorer + producer, all on this machine
 env -u RISK_MONGO RISK_CONFIG=live/config_live.yaml RISK_TRAFFIC=live/data/portwatch_daily.parquet \
   .venv/bin/python -m uvicorn serving.api:app --port 8001
 ./live/run_live.sh stop

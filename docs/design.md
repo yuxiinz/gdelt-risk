@@ -11,22 +11,22 @@ The system runs in three places. Each holds only what it needs.
 ```
  NYU Dataproc (HDFS + YARN): batch layer
    GDELT archive ─▶ ingest_spark.py ─▶ HDFS canonical layer ─▶ score_spark.py ─▶ scores, alerts, backtest
-   PortWatch ─▶ portwatch_labels.py ─▶ daily traffic, disruption labels              │
-                                         bootstrap_live.py --target snapshot (driver only)
+   PortWatch ─▶ common/portwatch.py ─▶ daily traffic, disruption labels              │
+                                         bootstrap_live.py --target snapshot (driver only, --publish-since)
                                                                                      ▼
  MongoDB Atlas (free M0): hand-off and serving
    scores_day (one document per series per day) · alerts · traffic · snapshot of the live state · batch log
                  │ load_snapshot.py                         ▲ appends new points        ▲ reads
                  ▼                                          │                           │
  PC (or a small VM): speed layer                            │                           │
-   GDELT every 15 min ─▶ producer.py ─▶ Kafka ─▶ scorer.py (Spark Streaming) ◀─▶ Redis  │
-   in-order catch-up,    one topic,     same rules as batch    hot state        │       │
-   short wait if skipped  one partition                                         └─▶ api.py + dashboard
+   GDELT every 15 min ─▶ producer.py ─▶ Kafka ─┬─▶ scorer.py (Spark Streaming) ◀─▶ Redis │
+   in-order catch-up,    one topic,            │   same rules + local history cache      └─▶ api.py + dashboard
+   short wait if skipped one partition         └─▶ archiver.py (independent consumer group) ─▶ canonical Parquet
 ```
 
 | Pipeline in the original design | Implementation |
 | --- | --- |
-| P1 live monitoring and alerts | `live/producer.py` → Kafka → `stream/scorer.py` → Redis (state, ranking, alert push) and MongoDB (history) → `serving/api.py` |
+| P1 live monitoring and alerts | `live/producer.py` → Kafka → `stream/scorer.py` → Redis (state, ranking, alert push) and MongoDB (history) → `serving/api.py`, plus `live/archiver.py` (independent consumer group archiving live batches to canonical Parquet) |
 | P2 historical data and baselines | `batch/ingest_spark.py` (archive), `batch/score_spark.py` (scores, baselines), `batch/bootstrap_live.py` (snapshot and history for the speed layer, through Atlas) |
 | P3 backtesting and evaluation | `batch/score_spark.py` computes all historical scores in one batch run, then matches them with PortWatch disruptions. As long as every rule uses only data available at time t, this is equivalent to replaying events one by one, and orders of magnitude faster |
 
@@ -135,12 +135,20 @@ Instead, the speed layer runs on a PC (or a small cloud VM). It only needs to be
 | --- | --- | --- |
 | Once: full history into HDFS (independent of locations and rules) | `dataproc/run_ingest.sh 2022-01-01 <yesterday>` | Cluster |
 | First start, or to take a newer history (late files, new rules or locations) | `dataproc/run_publish.sh <start> <end>`, then `./live/run_live.sh atlas` | Cluster, then PC |
-| Every day: after a stop or reboot | `./live/run_live.sh resume` (Redis state kept in a Docker volume) | PC |
+| Every day: after a stop or reboot | `./live/run_live.sh resume` (preserves Redis state, Kafka topic/offsets and checkpoints; reloads history from local `--history-cache`) | PC |
+| Incremental publish (late GDELT files) | `PUBLISH_SINCE=<YYYY-MM-DD> dataproc/run_publish.sh <start> <end>` | Cluster |
 | Looking at any period | Dashboard window: 3 to 120 days, all history, or From / To dates | Browser |
 
 **Storage budget.** One document per 15-minute point would cost about 220 bytes, i.e. 8 MB per series-year. Day documents measure about 2.7 KB, i.e. **about 1 MB per series-year**, and are still updated every 15 minutes. The planned scope of four series × 10 locations × 5 years is about 200 MB. With alerts, PortWatch traffic and the snapshot, that leaves headroom for live appends. All other variants stay in HDFS.
 
 **Redis** runs on the same machine as the scorer: it needs low latency and can be rebuilt from a snapshot. Connection strings live in environment variables or `.env` only.
+
+**Key architectural trade-offs:**
+- **Spark Structured Streaming for ~3,000 rows per 15-minute batch**: running a JVM Spark engine on the PC for small batches adds ~2 s of micro-batch scheduling overhead over the ~40 ms scoring step. We keep it because `stream/scorer.py` directly calls `batch/score_spark.py`'s `prepare_events` and `assign_locations`, guaranteeing batch-live parity at the Spark SQL layer while fulfilling the streaming framework design.
+- **Kafka fan-out and durable replay**: `gdelt.batches` feeds two independent consumer groups—`stream/scorer.py` (scoring) and `live/archiver.py` (canonical Parquet archival, committing offsets only after atomic file flush). `./live/run_live.sh resume` keeps the Kafka topic and consumer checkpoints intact so in-flight batches replay from Kafka; only `./live/run_live.sh atlas` resets Kafka when switching to a new cluster snapshot.
+- **Three synchronized rule implementations**: event filtering, location matching, incident chaining, and 30-day URL de-duplication exist in pandas (`slice_red_sea/score.py`), Spark SQL (`batch/score_spark.py`), and Python/Redis (`stream/state.py`), locked together by differential tests (`tests/`). We keep rule structure frozen at `v2` and tune via config (`locations.yaml`, `alert_min_level`).
+- **5-year cold-start optimization & version isolation**: `LiveState` caches the downloaded `scores_day` arrays locally (`--history-cache`, automatically invalidated when `bootstrap_until` or `rules.version` changes) so restarts do not re-download 5 years of history from Atlas M0, while the dashboard continues querying Atlas directly (with MongoDB `latest_point` fallback if Redis is absent). `snapshot_meta` records `rules_version`, and `bootstrap_live.py` refuses to mix different rule versions in the same MongoDB database unless `--replace-version` or a separate `RISK_MONGO_DB` is used.
+- **Location-screening circularity caveat**: the 10 benchmark locations were chosen after inspecting 2022–2026 PortWatch disruption counts for diversity across event types and quiet controls. To prevent optimistic leakage, gazetteer construction and threshold checks are confined to pre-2025 history while `2025–2026` remains strictly held out for out-of-time evaluation.
 
 **Team conventions**
 

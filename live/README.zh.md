@@ -46,9 +46,9 @@ source .env && docker compose up -d && ./live/run_live.sh resume
 docker compose up -d
 export RISK_CONFIG=live/config_live.yaml RISK_DATA=live/data
 .venv/bin/python slice_red_sea/fetch_filter.py events && .venv/bin/python slice_red_sea/fetch_filter.py mentions
-.venv/bin/python slice_red_sea/portwatch_labels.py
+.venv/bin/python common/portwatch.py
 unset RISK_CONFIG RISK_DATA
-./live/run_live.sh          # 批处理 → 快照 → scorer（每 30 秒）+ producer（每 60 秒检查一次）
+./live/run_live.sh local    # 批处理 → 快照 → scorer（每 30 秒）+ producer（每 60 秒检查一次）
 ./live/run_live.sh stop
 ```
 
