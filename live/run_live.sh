@@ -124,4 +124,4 @@ nohup $PY stream/scorer.py --mongo $LOCAL_MONGO --config $CONFIG --checkpoint $R
 echo "4/4 producer, live GDELT feed from $UNTIL (log: $RUN/producer.log)"
 nohup $PY live/producer.py live --config $CONFIG --state $RUN/last_stamp.txt --poll-seconds 60 \
   > $RUN/producer.log 2>&1 & echo $! > $RUN/producer.pid
-echo "dashboard: RISK_CONFIG=$CONFIG RISK_TRAFFIC=$D/portwatch_daily.parquet $PY -m uvicorn serving.api:app --port 8000"
+echo "dashboard: env -u RISK_MONGO RISK_CONFIG=$CONFIG RISK_TRAFFIC=$D/portwatch_daily.parquet $PY -m uvicorn serving.api:app --port 8000"

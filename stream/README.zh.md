@@ -29,4 +29,6 @@
 
 **已知限制**：一个 micro-batch 中途失败后整体重跑时，部分新报道计数可能被重复累加。彻底解决需要把每个批次的 Redis 写入放进一个事务。
 
-性能：每个 15 分钟批次评分的中位数为 41 ms，p95 为 83 ms。设计决策和发现的问题见 [docs/design.md](../docs/design.zh.md)。
+在实时机器上，scorer 由 `live/run_live.sh` 启动（有新快照时用 `atlas`，平时用 `resume`）。
+
+性能：回放测试中每个 15 分钟批次评分的中位数为 41 ms，p95 为 83 ms；接真实数据流、写 Atlas 时约 40 ms。设计决策和发现的问题见 [docs/design.md](../docs/design.zh.md)。

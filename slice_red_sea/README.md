@@ -23,7 +23,9 @@ One location (Bab el-Mandeb, with Suez as a control), eight months (Aug 2023 to 
 .venv/bin/python slice_red_sea/plot.py
 ```
 
-The environment variables `RISK_CONFIG` and `RISK_DATA` point the same scripts at another dataset; the live run uses this (see [live/README.md](../live/README.md)).
+The environment variables `RISK_CONFIG` and `RISK_DATA` point the same scripts (including `score.py`) at another dataset; the live run and `dataproc/run_publish.sh` use this (see [live/README.md](../live/README.md)).
+
+The download box (`candidate_filter`) is a pre-filter, so it must contain every location's circle and region box. `fetch_filter.py` refuses a box that does not; a box ending at 32°E once silently dropped Suez events ([findings](../docs/findings_red_sea.md)).
 
 Outputs (`data/` is not in git):
 - `data/candidates/{events,mentions}/`

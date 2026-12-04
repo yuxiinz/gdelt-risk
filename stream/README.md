@@ -29,4 +29,6 @@ English · [中文](README.zh.md)
 
 **Known limitation:** if a micro-batch fails partway and is re-run as a whole, some new-article counts can be added twice. Fixing this fully needs each batch's Redis writes in one transaction.
 
-Performance: scoring a 15-minute batch takes 41 ms at the median and 83 ms at p95. Design decisions and the problems found along the way are in [docs/design.md](../docs/design.md).
+On the live machine the scorer is started by `live/run_live.sh` (`atlas` after a new snapshot, `resume` otherwise).
+
+Performance: scoring a 15-minute batch takes 41 ms at the median and 83 ms at p95 in the replay test, and about 40 ms on the real feed against Atlas. Design decisions and the problems found along the way are in [docs/design.md](../docs/design.md).

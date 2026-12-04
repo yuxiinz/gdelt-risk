@@ -99,7 +99,7 @@ All writes run on the driver, i.e. on the master node. Atlas' Network Access lis
 
 Choose an end date close to today: the PC replays from there to now from the GDELT archive.
 
-**Status: implemented and tested locally (the snapshot path gives exactly the Redis state of the direct path); first run on the cluster pending.**
+**Result on 2026-12-04: passed.** `run_publish.sh 2026-10-01 2026-12-02` took about 16 minutes: download 524 s (12,096 files, none missing), scoring 231 s, publishing 193 s. It published 504 score day documents, 25 alerts and a snapshot of 7,448 operations (0.2 MB). The PC loaded the snapshot, caught up and ran 1 minute behind GDELT.
 
 ## Capacity
 

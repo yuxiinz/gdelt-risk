@@ -34,5 +34,5 @@ Connections are set through environment variables: `RISK_CONFIG`, `RISK_REDIS`, 
 Checked in light mode, dark mode and at phone width.
 
 **Other scripts**:
-- `run_demo.sh`: the replay demo. Runs batch up to 2023-12-10, takes a snapshot, then replays from 12-11 at 0.5 s per batch. Adjust with `PACE` and `REPLAY_END`.
+- `run_demo.sh`: the replay demo. Runs batch up to 2023-12-10, takes a snapshot, then replays from 12-11 at 0.5 s per batch. Adjust with `PACE` and `REPLAY_END`. It uses the local MongoDB, so start the API without `RISK_MONGO` (`env -u RISK_MONGO ...`).
 - `check_mongo.py`: checks whether a MongoDB account (Atlas works; the course-provided one is only reachable inside JupyterHub) can connect, read and write, and estimates capacity. Usage: `RISK_MONGO='<connection string>' .venv/bin/python serving/check_mongo.py`.

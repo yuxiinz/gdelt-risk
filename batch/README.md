@@ -6,7 +6,7 @@ English · [中文](README.zh.md)
 | --- | --- | --- |
 | `ingest_spark.py`: distributed download | GDELT archive (executors download the 15-minute files in parallel) | `canonical/gdelt_{events,mentions}/stream=/dt=` (one file per partition); `counts/gdelt_{events,mentions}/` |
 | `score_spark.py`: scoring and backtest | Canonical layer or case-study candidates; config; PortWatch disruptions | `relevant_events/`, `score_15min/location_id=/`, `alerts/`, `summary/`, all under `rules_version=<v>/` |
-| `bootstrap_live.py`: live snapshot | Output of `score_spark.py`; the last 31 days of mentions | Writes the live scorer's complete state as of `period.end` to Redis and MongoDB (see [stream/README.md](../stream/README.md)) |
+| `bootstrap_live.py`: live snapshot and publishing | Output of `score_spark.py`; the last 31 days of mentions; optional PortWatch traffic (`--traffic`) | The live scorer's complete state as of `period.end`, straight into Redis (`--target redis`) or as a snapshot in MongoDB for `live/load_snapshot.py` (`--target snapshot`); plus the history of the configured series as day documents, the alerts and the traffic in MongoDB (`--mongo`, default `$RISK_MONGO`). Every write runs on the driver (see [stream/README.md](../stream/README.md)) |
 
 In `score_spark.py`, the steps that grow with data volume run in Spark SQL: event filtering, location matching (broadcast join), incident chaining (window functions), the mention join, 24-hour window expansion, and global volume aggregation. Each series is small (about 245k points for 7 years), so the per-series steps run through `groupBy().applyInPandas()` calling `common/scoring.py`: baseline, long-run level, alert hysteresis, normalisation.
 

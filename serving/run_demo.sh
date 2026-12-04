@@ -58,4 +58,4 @@ sleep 5
 echo "4/4 replay 2023-12-11 .. $REPLAY_END at ${PACE}s per batch (logs: $RUN/producer.log)"
 nohup $PY live/producer.py replay --config slice_red_sea/config.yaml --start 2023-12-11 --end "$REPLAY_END" --pace "$PACE" \
   > $RUN/producer.log 2>&1 & echo $! > $RUN/producer.pid
-echo "dashboard: $PY -m uvicorn serving.api:app --port 8000   ->  http://localhost:8000"
+echo "dashboard: env -u RISK_MONGO $PY -m uvicorn serving.api:app --port 8000   ->  http://localhost:8000"

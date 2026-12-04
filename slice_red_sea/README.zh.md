@@ -23,7 +23,9 @@
 .venv/bin/python slice_red_sea/plot.py
 ```
 
-环境变量 `RISK_CONFIG` 和 `RISK_DATA` 可以让同一套脚本填充另一份数据，实时运行时就是这样用的（见 [live/README.md](../live/README.zh.md)）。
+环境变量 `RISK_CONFIG` 和 `RISK_DATA` 可以让同一套脚本（包括 `score.py`）处理另一份数据，实时运行和 `dataproc/run_publish.sh` 就是这样用的（见 [live/README.md](../live/README.zh.md)）。
+
+下载框（`candidate_filter`）是预筛选，必须包住每个地点的圆圈和区域框；不满足时 `fetch_filter.py` 会拒绝运行。止于东经 32° 的下载框曾悄悄漏掉 Suez 的事件（见 [findings](../docs/findings_red_sea.zh.md)）。
 
 输出位置（`data/` 不进 git）：
 - `data/candidates/{events,mentions}/`
