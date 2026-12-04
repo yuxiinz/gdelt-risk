@@ -2,7 +2,7 @@
 
 English · [中文](README.zh.md)
 
-The platform turns the GDELT global news stream into an **early-warning risk score** for ports and maritime chokepoints, and tests against IMF PortWatch traffic whether the score rises before traffic falls. The score is anomaly detection, not a forecast: it measures how unusual local news is compared with each location's own history. This is a final project for the NYU Big Data course.
+The platform turns the GDELT global news stream into an **early-warning risk score** for ports and maritime chokepoints, and tests against IMF PortWatch traffic whether the score rises before traffic falls. The score is anomaly detection, not a forecast: it measures how unusual local news is compared with each location's own history.
 
 - Original proposal and first architecture draft: [docs/background/](docs/background/)
 - Architecture, rules and key decisions as built: [docs/design.md](docs/design.md)
