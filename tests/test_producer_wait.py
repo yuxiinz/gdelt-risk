@@ -80,3 +80,45 @@ def test_waits_full_grace_when_gdelt_not_ahead(gdelt):
     gdelt.add((old, "mentions"))
     batch = run(old, later)
     assert batch is not None and batch[4] == "grace period over"
+
+
+def test_publish_batch_raises_on_failed_kafka_future():
+    import json
+
+    class _FailFuture:
+        def __init__(self, err=None):
+            self.err = err
+
+        def get(self, timeout=None):
+            if self.err:
+                raise self.err
+            return "ok"
+
+    class _FakeProducer:
+        def __init__(self, fail_kind: str):
+            self.fail_kind = fail_kind
+            self.sent = []
+
+        def send(self, topic, key=None, value=None):
+            payload = json.loads(value.decode())
+            self.sent.append(payload["kind"])
+            err = RuntimeError("broker error") if payload["kind"] == self.fail_kind else None
+            return _FailFuture(err)
+
+        def flush(self):
+            pass
+
+    ev = pd.DataFrame([{c: "1" for c in producer.EVENT_KEEP}])
+    mn = pd.DataFrame([{c: "1" for c in producer.MENTION_KEEP}])
+
+    # If an event chunk fails, publish_batch must raise BEFORE sending the marker.
+    p_ev = _FakeProducer("events")
+    with pytest.raises(RuntimeError, match="broker error"):
+        producer.publish_batch(p_ev, "gdelt.batches", "20240101000000", {"english": ev}, {"english": mn}, 1, [], ["english"])
+    assert "marker" not in p_ev.sent
+
+    # If the marker itself fails to ack, publish_batch must raise instead of advancing last_stamp.
+    p_mk = _FakeProducer("marker")
+    with pytest.raises(RuntimeError, match="broker error"):
+        producer.publish_batch(p_mk, "gdelt.batches", "20240101000000", {"english": ev}, {"english": mn}, 1, [], ["english"])
+    assert p_mk.sent[-1] == "marker"

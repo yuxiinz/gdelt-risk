@@ -110,3 +110,113 @@ def test_case_study_summary_quiet_period_is_configurable():
     dis_cfg = load_config(ROOT / "slice_red_sea" / "config.yaml")["disruption"]
     assert evaluate(alerts, disruptions, dis_cfg, "2023-10-07")["alerts_in_quiet_period"] == 1
     assert evaluate(alerts, disruptions, dis_cfg)["alerts_in_quiet_period"] is None
+
+
+def test_cross_split_ongoing_disruption_counts_as_during():
+    alerts = pd.DataFrame({"location_id": "x", "loc_variant": "circle", "signal": "incident", "rule": "z3",
+                           "time": pd.to_datetime(["2025-01-03"])})
+    disruptions = pd.DataFrame({"location_id": "x", "start": pd.to_datetime(["2024-12-20"]),
+                                "end": pd.to_datetime(["2025-01-10"])})
+    cfg = {**CFG, "windows_days": [30], "random_trials": 10}
+    metrics, _, _ = ev.evaluate_all(alerts, disruptions, None, [LOC], [("circle", "incident")], ["z3"],
+                                    {"start": "2024-01-01", "end": "2025-03-01"}, cfg)
+    test_row = metrics[(metrics["location_id"] == "x") & (metrics["split"] == "test")].iloc[0]
+    assert test_row["during"] == 1 and test_row["false"] == 0
+
+
+def test_yoy_baseline_catches_gradual_decline():
+    from common.portwatch import label
+
+    dates = pd.date_range("2022-01-01", "2024-06-30", freq="D")
+    values = np.full(len(dates), 40.0)
+    # Gradual 8-month drought starting 2023-07: drops linearly from 40 to 20
+    mask = (dates >= pd.Timestamp("2023-07-01")) & (dates <= pd.Timestamp("2024-03-01"))
+    values[mask] = np.linspace(40.0, 20.0, int(mask.sum()))
+    frame = pd.DataFrame({"date": dates, "n_total": values})
+    rules = {**load_config(ROOT / "slice_red_sea" / "config.yaml")["disruption"]}
+    _, rolling_eps = label(frame, rules)
+    _, yoy_eps = label(frame, {**rules, "baseline_mode": "yoy"})
+    assert len(rolling_eps) == 0
+    assert len(yoy_eps) >= 1 and yoy_eps[0]["days"] >= 60
+
+
+def test_portwatch_auto_extends_start_for_yoy_and_warns_when_short(capsys, monkeypatch, tmp_path):
+    from common import portwatch as pw
+
+    cfg = load_config(ROOT / "live" / "config_live.yaml")
+    # Even if YAML specifies a short portwatch_start, _effective_portwatch_start extends >=62w before period.start.
+    short_cfg = {**cfg, "period": {**cfg["period"], "start": "2026-11-01", "portwatch_start": "2026-09-01"}}
+    assert pw._effective_portwatch_start(short_cfg) <= "2025-08-25"
+
+    # When PortWatch returns too few days for any valid baseline, run() prints a clear warning.
+    monkeypatch.setattr(pw, "fetch", lambda _pid, _s, _e: pd.DataFrame({
+        "date": pd.date_range("2026-11-01", periods=10, freq="D"),
+        "n_total": [20.0] * 10, "n_container": [10.0] * 10, "n_tanker": [10.0] * 10,
+    }))
+    pw.run(ROOT / "live" / "config_live.yaml", tmp_path)
+    out = capsys.readouterr().out
+    assert "WARNING: 0 valid baseline days" in out
+
+
+def test_slice_build_signals_zero_pads_quiet_locations():
+    from slice_red_sea.score import build_signals
+
+    cfg = load_config(ROOT / "slice_red_sea" / "config.yaml")
+    times = pd.date_range("2024-01-01", "2024-01-02", freq="15min", inclusive="left")
+    ev = pd.DataFrame({
+        "event_id": [1], "location_id": ["bab_el_mandeb"], "loc_variant": ["gazetteer"],
+        "added": [pd.Timestamp("2024-01-01 00:00:00")],
+        "weight": [2.0], "incident": [1], "incident_weight": [2.0],
+    })
+    mn = pd.DataFrame({
+        "event_id": [1], "url": ["https://example.com/a"],
+        "available": [pd.Timestamp("2024-01-01 00:00:00")],
+    })
+    sig = build_signals(ev, mn, times, cfg["rules"], location_ids=["bab_el_mandeb", "quiet_port"])
+    quiet = sig[(sig["location_id"] == "quiet_port") & (sig["loc_variant"] == "gazetteer") & (sig["signal"] == "incident")]
+    assert len(quiet) == len(times) and (quiet["S"] == 0.0).all() and (quiet["n_events"] == 0).all()
+
+
+def test_zero_global_reference_avoids_div_by_zero():
+    from common.scoring import global_factor
+
+    rules = load_config(ROOT / "slice_red_sea" / "config.yaml")["rules"]
+    times = pd.date_range("2024-01-01", "2024-01-03", freq="15min", inclusive="left")
+    rows_per_bin = np.zeros(len(times), dtype=float)
+    rows_per_bin[96] = 5.0  # Day 1 all zero -> reference on Day 2 is 0.0, while batch 96 has >0 events
+    factor = global_factor(rows_per_bin, times.to_numpy(), int(rules["window_hours"] * 4), rules)
+    assert np.isfinite(factor).all() and factor[96] == 1.0
+
+
+def test_slice_score_main_handles_empty_events_cleanly(tmp_path, monkeypatch):
+    import yaml
+    from slice_red_sea import score as slice_score
+    from common.gdelt import EVENT_KEEP, MENTION_KEEP
+
+    cfg = load_config(ROOT / "slice_red_sea" / "config.yaml")
+    cfg["period"] = {"start": "2024-01-01", "end": "2024-01-01", "portwatch_start": "2023-10-01", "portwatch_end": "2024-01-02"}
+    cfg["streams"] = ["english"]
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(yaml.safe_dump(cfg))
+
+    ev_dir = tmp_path / "candidates" / "events" / "stream=english"
+    mn_dir = tmp_path / "candidates" / "mentions" / "stream=english"
+    ct_dir = tmp_path / "counts" / "events" / "stream=english"
+    for d in (ev_dir, mn_dir, ct_dir):
+        d.mkdir(parents=True)
+    pd.DataFrame({c: pd.Series(dtype="string") for c in [*EVENT_KEEP, "batch"]}).to_parquet(
+        ev_dir / "dt=2024-01-01.parquet", index=False)
+    pd.DataFrame({c: pd.Series(dtype="string") for c in [*MENTION_KEEP, "batch"]}).to_parquet(
+        mn_dir / "dt=2024-01-01.parquet", index=False)
+    pd.DataFrame([{"batch": "20240101000000", "rows": 10, "missing": False}]).to_parquet(
+        ct_dir / "dt=2024-01-01.parquet", index=False)
+    pd.DataFrame(columns=["location_id", "start", "end", "min_ratio", "days"]).to_csv(
+        tmp_path / "disruptions.csv", index=False)
+
+    out_dir = tmp_path / "results"
+    monkeypatch.setattr(slice_score, "DATA", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["score.py", "--config", str(cfg_path), "--out", str(out_dir)])
+    slice_score.main()
+    scores = pd.read_parquet(out_dir / "scores.parquet")
+    assert len(scores) == len(cfg["locations"]) * 4 * 3 * 96
+    assert (scores["S"] == 0.0).all() and (out_dir / "alerts.csv").exists()
