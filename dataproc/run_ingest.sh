@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Download a long range of GDELT into the canonical layer, one month per Spark job.
 # The canonical layer does not depend on locations or rules, so this is done once.
-# Months whose last day is already in HDFS are skipped, so the script can be stopped and re-run.
+# Only days missing from HDFS are downloaded, so the script can be stopped and re-run at any time.
 #
 #   nohup env SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_ingest.sh 2022-01-01 2026-12-03 > ~/ingest.log 2>&1 &
 #   tail -f ~/ingest.log
@@ -14,33 +14,35 @@ START=$1; END=$2
 HDFS_BASE=${HDFS_BASE:-/user/$USER/gdelt-risk}
 PY=${PY:-python3}
 OUT=dataproc/ingest_report.txt
-mapfile -t MONTHS < <($PY - "$START" "$END" <<'PY'
-import sys
+# Work list: every day missing from the canonical layer (events and mentions, both streams),
+# as ranges of consecutive days within one month. A month that is complete is never re-downloaded;
+# days missing in the middle of a month are found too.
+mapfile -t MONTHS < <($PY - "$START" "$END" "$HDFS_BASE" <<'PY'
+import re, subprocess, sys
 from datetime import date, timedelta
-start, end = date.fromisoformat(sys.argv[1]), date.fromisoformat(sys.argv[2])
-day = start
-while day <= end:
-    nxt = (day.replace(day=1) + timedelta(days=32)).replace(day=1)
-    print(day, min(nxt - timedelta(days=1), end))
-    day = nxt
+start, end, base = date.fromisoformat(sys.argv[1]), date.fromisoformat(sys.argv[2]), sys.argv[3]
+want = {start + timedelta(days=i) for i in range((end - start).days + 1)}
+have = None
+for table in ("gdelt_events", "gdelt_mentions"):
+    for stream in ("english", "translated"):
+        listing = subprocess.run(["hdfs", "dfs", "-ls", f"{base}/canonical/{table}/stream={stream}"],
+                                 capture_output=True, text=True).stdout
+        days = {date.fromisoformat(d) for d in re.findall(r"dt=(\d{4}-\d{2}-\d{2})$", listing, re.M)}
+        have = days if have is None else have & days
+ranges = []
+for day in sorted(want - have):
+    if ranges and day == ranges[-1][1] + timedelta(days=1) and day.month == ranges[-1][1].month:
+        ranges[-1][1] = day
+    else:
+        ranges.append([day, day])
+for first, last in ranges:
+    print(first, last)
+print(f"{len(want - have)} of {len(want)} days missing", file=sys.stderr)
 PY
 )
-echo "== $(date -u)  ingest $START .. $END in ${#MONTHS[@]} monthly jobs  (executors ${SPARK_EXECUTORS:-4} x ${SPARK_EXECUTOR_CORES:-2})" | tee -a "$OUT"
+echo "== $(date -u)  ingest $START .. $END in ${#MONTHS[@]} jobs (missing days only)  (executors ${SPARK_EXECUTORS:-4} x ${SPARK_EXECUTOR_CORES:-2})" | tee -a "$OUT"
 for month in "${MONTHS[@]}"; do
   read -r FROM TO <<< "$month"
-  ALREADY_DONE=1
-  for tbl in gdelt_events gdelt_mentions; do
-    for st in english translated; do
-      for dt in "$FROM" "$TO"; do
-        if ! hdfs dfs -test -d "$HDFS_BASE/counts/$tbl/stream=$st/dt=$dt" 2>/dev/null; then
-          ALREADY_DONE=0; break 3
-        fi
-      done
-    done
-  done
-  if [[ "$ALREADY_DONE" == "1" ]]; then
-    echo "$FROM .. $TO: already in HDFS, skipped" | tee -a "$OUT"; continue
-  fi
   t=$(date +%s)
   MONTH_LOG=$(mktemp)
   if ! dataproc/submit.sh batch/ingest_spark.py --start "$FROM" --end "$TO" --out "hdfs://$HDFS_BASE" > "$MONTH_LOG" 2>&1; then

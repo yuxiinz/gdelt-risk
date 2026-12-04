@@ -71,7 +71,7 @@ SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_month.sh 2023-11-01 2023-1
 
 ## Full history (once)
 
-The canonical layer does not depend on locations or rules, so the full range is downloaded once, month by month in the background (months already in HDFS are skipped, so it can be re-run after an interruption):
+The canonical layer does not depend on locations or rules, so the full range is downloaded once, month by month in the background. Only days missing from HDFS are downloaded (checked day by day, events and mentions, both streams), so re-running the same command after an interruption fills exactly the gaps:
 
 ```bash
 nohup env SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_ingest.sh 2022-01-01 2026-12-03 > ~/ingest.log 2>&1 &

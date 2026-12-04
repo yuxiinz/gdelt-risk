@@ -69,7 +69,7 @@ SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_month.sh 2023-11-01 2023-1
 
 ## 全量历史（只需一次）
 
-canonical 层与地点、规则都无关，所以全量只下载一次，在后台按月分段进行（HDFS 中已有的月份会跳过，中断后可以直接重跑）：
+canonical 层与地点、规则都无关，所以全量只下载一次，在后台按月分段进行。脚本逐日检查 HDFS（事件和报道、两条流），只下载缺失的日期，所以中断后用同一条命令重跑，就会正好补上缺口：
 
 ```bash
 nohup env SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_ingest.sh 2022-01-01 2026-12-03 > ~/ingest.log 2>&1 &
