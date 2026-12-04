@@ -26,7 +26,7 @@ docker compose up -d
 echo "export RISK_MONGO='mongodb+srv://USER:PASSWORD@cluster0.n27g0fr.mongodb.net/'" > .env && chmod 600 .env   # 只需一次；.env 不会提交
 source .env
 ./live/run_live.sh atlas      # 快照 → Redis，然后 scorer（写入 Atlas）+ producer 从 T 开始补跑
-RISK_CONFIG=live/run/config.yaml .venv/bin/python -m uvicorn serving.api:app --port 8000
+RISK_CONFIG=live/run/config.yaml RISK_TRAFFIC=live/data/portwatch_daily.parquet .venv/bin/python -m uvicorn serving.api:app --port 8000
 ./live/run_live.sh stop
 ```
 

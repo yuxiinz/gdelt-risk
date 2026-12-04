@@ -26,7 +26,7 @@ docker compose up -d
 echo "export RISK_MONGO='mongodb+srv://USER:PASSWORD@cluster0.n27g0fr.mongodb.net/'" > .env && chmod 600 .env   # once; .env is git-ignored
 source .env
 ./live/run_live.sh atlas      # snapshot -> Redis, then scorer (writing to Atlas) + producer catching up from T
-RISK_CONFIG=live/run/config.yaml .venv/bin/python -m uvicorn serving.api:app --port 8000
+RISK_CONFIG=live/run/config.yaml RISK_TRAFFIC=live/data/portwatch_daily.parquet .venv/bin/python -m uvicorn serving.api:app --port 8000
 ./live/run_live.sh stop
 ```
 

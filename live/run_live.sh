@@ -52,7 +52,8 @@ admin.close()"
   echo "3/3 producer, live GDELT feed from $UNTIL (log: $RUN/producer.log)"
   nohup $PY live/producer.py live --config $CONFIG --state $RUN/last_stamp.txt --poll-seconds 60 \
     > $RUN/producer.log 2>&1 & echo $! > $RUN/producer.pid
-  echo "dashboard (with RISK_MONGO set): RISK_CONFIG=$CONFIG $PY -m uvicorn serving.api:app --port 8000"
+  echo "dashboard (with RISK_MONGO set): RISK_CONFIG=$CONFIG RISK_TRAFFIC=$D/portwatch_daily.parquet $PY -m uvicorn serving.api:app --port 8000"
+  echo "  (refresh PortWatch first if needed: RISK_CONFIG=$CONFIG RISK_DATA=$D $PY slice_red_sea/portwatch_labels.py)"
   exit 0
 fi
 
