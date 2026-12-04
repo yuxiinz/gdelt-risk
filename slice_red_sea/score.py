@@ -34,6 +34,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from common.config import load_config as resolve_config  # noqa: E402
 from common.gdelt import config_streams  # noqa: E402
+from common.score_store import VARIANTS  # noqa: E402
 from common.scoring import (add_baseline, evaluate, find_alerts, global_factor,  # noqa: E402
                             haversine_km, normalise)
 
@@ -80,25 +81,30 @@ def assign_locations(events: pd.DataFrame, config: dict) -> pd.DataFrame:
     """Return one row per (event, location, location_variant) for relevant-category events."""
     rules = config["rules"]
     relevant = events[events["weight"].notna()]
-    city = relevant["geo_type"].isin(rules["city_geo_types"])
     parts = []
-    for loc in config["locations"]:
-        dist = haversine_km(relevant["lat"], relevant["lon"], loc["lat"], loc["lon"])
-        box = loc["region_bbox"]
-        in_box = relevant["lat"].between(*box["lat"]) & relevant["lon"].between(*box["lon"])
-        country = relevant["geo_type"].eq(1) & relevant["ActionGeo_CountryCode"].isin(loc.get("country_fallback", []))
-        named = relevant["ActionGeo_FeatureID"].isin([str(f) for f in loc.get("feature_ids", [])])
-        masks = {
-            "circle": city & (dist <= loc["radius_km"]),
-            "gazetteer": (city & (dist <= loc["radius_km"])) | named,
-            "region": city & in_box,
-            "region+country": (city & in_box) | country,
-        }
-        for variant, mask in masks.items():
-            part = relevant.loc[mask].copy()
-            part["location_id"] = loc["id"]
-            part["loc_variant"] = variant
-            parts.append(part)
+    if not relevant.empty:
+        city = relevant["geo_type"].isin(rules["city_geo_types"])
+        for loc in config["locations"]:
+            dist = haversine_km(relevant["lat"], relevant["lon"], loc["lat"], loc["lon"])
+            box = loc["region_bbox"]
+            in_box = relevant["lat"].between(*box["lat"]) & relevant["lon"].between(*box["lon"])
+            country = relevant["geo_type"].eq(1) & relevant["ActionGeo_CountryCode"].isin(loc.get("country_fallback", []))
+            named = relevant["ActionGeo_FeatureID"].isin([str(f) for f in loc.get("feature_ids", [])])
+            masks = {
+                "circle": city & (dist <= loc["radius_km"]),
+                "gazetteer": (city & (dist <= loc["radius_km"])) | named,
+                "region": city & in_box,
+                "region+country": (city & in_box) | country,
+            }
+            for variant, mask in masks.items():
+                part = relevant.loc[mask].copy()
+                if part.empty:
+                    continue
+                part["location_id"] = loc["id"]
+                part["loc_variant"] = variant
+                parts.append(part)
+    if not parts:
+        return relevant.iloc[0:0].assign(location_id=pd.Series(dtype=str), loc_variant=pd.Series(dtype=str))
     return pd.concat(parts, ignore_index=True)
 
 
@@ -108,7 +114,9 @@ def assign_incidents(tied: pd.DataFrame, rules: dict) -> pd.DataFrame:
 
     Adds `incident` and `incident_weight`, the weight of the incident's FIRST event
     (rules v2: a later event must not change the weight of earlier windows)."""
-    key = tied["location_id"] + "|" + tied["loc_variant"] + "|" + tied["EventRootCode"]
+    if tied.empty:
+        return tied.assign(incident=pd.Series(dtype="int64"), incident_weight=pd.Series(dtype="float64"))
+    key = tied["location_id"].astype(str) + "|" + tied["loc_variant"].astype(str) + "|" + tied["EventRootCode"].astype(str)
     if "actors" in rules["incident_key"]:
         pair = tied[["Actor1Code", "Actor2Code"]].fillna("").apply(lambda r: "~".join(sorted(r)), axis=1)
         key = key + "|" + pair
@@ -144,7 +152,8 @@ def window_counts(keys: np.ndarray, bins: np.ndarray, n_bins: int, window: int) 
     return frame.groupby(["key", "bin"], sort=False)["n"].sum().reset_index()
 
 
-def build_signals(tied: pd.DataFrame, mentions: pd.DataFrame, grid: pd.DatetimeIndex, rules: dict) -> pd.DataFrame:
+def build_signals(tied: pd.DataFrame, mentions: pd.DataFrame, grid: pd.DatetimeIndex, rules: dict,
+                  location_ids: list[str] | None = None) -> pd.DataFrame:
     """Return S per (location, loc_variant, signal variant, bin) plus distinct-event counts."""
     n_bins, window = len(grid), int(pd.Timedelta(hours=rules["window_hours"]) / BIN)
     start = grid[0]
@@ -157,23 +166,32 @@ def build_signals(tied: pd.DataFrame, mentions: pd.DataFrame, grid: pd.DatetimeI
     m["bin"] = ((m["available"] - start) // BIN).astype("int64")
     m = m[(m["bin"] >= 0) & (m["bin"] < n_bins)]
     group_cols = ["location_id", "loc_variant"]
+    groups = {k: g for k, g in m.groupby(group_cols)}
+    pairs = ([(lid, var) for lid in location_ids for var in VARIANTS] if location_ids else list(groups))
+    zeros = np.zeros(n_bins, dtype=float)
+    zero_n = np.zeros(n_bins, dtype=int)
     out = []
-    for (location_id, loc_variant), g in m.groupby(group_cols):
-        series = {}
-        # incident and event variants: distinct URLs per unit, first appearance only
-        for signal, unit, weight_col in (("incident", "incident", "incident_weight"), ("event", "event_id", "weight")):
-            first = new_sightings(g, [unit], horizon)
-            counts = window_counts(first[unit].to_numpy(), first["bin"].to_numpy(), n_bins, window)
-            weight = g.groupby(unit)[weight_col].first()
-            counts["c"] = counts["key"].map(weight).to_numpy() * np.log1p(counts["n"].to_numpy())
-            series[signal] = np.bincount(counts["bin"], weights=counts["c"], minlength=n_bins)
-        first_url = new_sightings(g, [], horizon)
-        url_counts = window_counts(np.zeros(len(first_url), dtype=np.int64), first_url["bin"].to_numpy(), n_bins, window)
-        series["count"] = np.bincount(url_counts["bin"], weights=url_counts["n"], minlength=n_bins)
-        # distinct relevant events with >= 1 mention in the window (alert guard)
-        event_bins = g[["event_id", "bin"]].drop_duplicates()
-        active = window_counts(event_bins["event_id"].to_numpy(), event_bins["bin"].to_numpy(), n_bins, window)
-        n_events = np.bincount(active["bin"], minlength=n_bins)
+    for location_id, loc_variant in pairs:
+        g = groups.get((location_id, loc_variant))
+        if g is None or g.empty:
+            series = {"incident": zeros, "event": zeros, "count": zeros}
+            n_events = zero_n
+        else:
+            series = {}
+            # incident and event variants: distinct URLs per unit, first appearance only
+            for signal, unit, weight_col in (("incident", "incident", "incident_weight"), ("event", "event_id", "weight")):
+                first = new_sightings(g, [unit], horizon)
+                counts = window_counts(first[unit].to_numpy(), first["bin"].to_numpy(), n_bins, window)
+                weight = g.groupby(unit)[weight_col].first()
+                counts["c"] = counts["key"].map(weight).to_numpy() * np.log1p(counts["n"].to_numpy())
+                series[signal] = np.bincount(counts["bin"], weights=counts["c"], minlength=n_bins)
+            first_url = new_sightings(g, [], horizon)
+            url_counts = window_counts(np.zeros(len(first_url), dtype=np.int64), first_url["bin"].to_numpy(), n_bins, window)
+            series["count"] = np.bincount(url_counts["bin"], weights=url_counts["n"], minlength=n_bins)
+            # distinct relevant events with >= 1 mention in the window (alert guard)
+            event_bins = g[["event_id", "bin"]].drop_duplicates()
+            active = window_counts(event_bins["event_id"].to_numpy(), event_bins["bin"].to_numpy(), n_bins, window)
+            n_events = np.bincount(active["bin"], minlength=n_bins)
         for signal, values in series.items():
             out.append(pd.DataFrame({
                 "location_id": location_id, "loc_variant": loc_variant, "signal": signal,
@@ -216,7 +234,7 @@ def main() -> None:
     })
     period = config["period"]
     grid = pd.date_range(period["start"], pd.Timestamp(period["end"]) + pd.Timedelta(days=1), freq=BIN, inclusive="left")
-    signals = build_signals(tied, mentions, grid, rules)
+    signals = build_signals(tied, mentions, grid, rules, [loc["id"] for loc in config["locations"]])
 
     window = int(pd.Timedelta(hours=rules["window_hours"]) / BIN)
     factor = global_factor(global_rows_per_bin(grid, streams), grid.to_numpy(), window, rules)
@@ -235,7 +253,9 @@ def main() -> None:
         summary.append({"location_id": location_id, "loc_variant": loc_variant, "signal": signal,
                         **evaluate(alerts, mine, config["disruption"], config.get("quiet_until"))})
     pd.concat(scored, ignore_index=True).to_parquet(out / "scores.parquet", index=False)
-    pd.concat(alert_rows, ignore_index=True).to_csv(out / "alerts.csv", index=False)
+    alerts_out = pd.concat(alert_rows, ignore_index=True) if alert_rows else pd.DataFrame(
+        columns=["time", "z", "S", "n_events", "level_pct", "location_id", "loc_variant", "signal"])
+    alerts_out.to_csv(out / "alerts.csv", index=False)
     summary = pd.DataFrame(summary)
     summary.to_csv(out / "summary.csv", index=False)
     with pd.option_context("display.width", 200, "display.max_columns", 20):

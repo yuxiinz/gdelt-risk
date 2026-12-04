@@ -48,12 +48,25 @@ def load_config() -> dict:
     return resolve_config(CONFIG_PATH)
 
 
+def _location_boxes(config: dict) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    """(lat_range, lon_range) covering every location's circle and region box."""
+    boxes = []
+    for loc in config["locations"]:
+        dlat = loc["radius_km"] / 111.2
+        dlon = loc["radius_km"] / (111.2 * math.cos(math.radians(abs(loc["lat"]) + dlat)))
+        boxes.append(((loc["lat"] - dlat, loc["lat"] + dlat), (loc["lon"] - dlon, loc["lon"] + dlon)))
+        boxes.append((tuple(loc["region_bbox"]["lat"]), tuple(loc["region_bbox"]["lon"])))
+    return boxes
+
+
 def check_candidate_box(config: dict) -> None:
     """The candidate box is a download pre-filter, so it must contain everything a location
     can match: each circle (radius_km around lat / lon) and each region box. Otherwise the
     slice silently misses events that the full archive (e.g. on the cluster) contains.
     Gazetteer features and country centroids are not checked here; name_patterns cover them."""
     box = config["candidate_filter"]
+    if box.get("mode") == "locations":
+        return
     (lat0, lat1), (lon0, lon1) = box["lat"], box["lon"]
     problems = []
     for loc in config["locations"]:
@@ -85,10 +98,30 @@ def filter_events(frame: pd.DataFrame) -> pd.DataFrame:
     box = _CONFIG["candidate_filter"]
     lat = pd.to_numeric(frame["ActionGeo_Lat"], errors="coerce")
     lon = pd.to_numeric(frame["ActionGeo_Long"], errors="coerce")
-    in_box = lat.between(*box["lat"]) & lon.between(*box["lon"])
-    pattern = "|".join(box["name_patterns"])
-    by_name = frame["ActionGeo_FullName"].str.contains(pattern, case=False, regex=True)
-    return frame.loc[in_box | by_name, EVENT_KEEP]
+    if box.get("mode") == "locations":
+        in_box = pd.Series(False, index=frame.index)
+        for (a0, a1), (o0, o1) in _location_boxes(_CONFIG):
+            in_box = in_box | (lat.between(a0, a1) & lon.between(o0, o1))
+    else:
+        in_box = lat.between(*box["lat"]) & lon.between(*box["lon"])
+    patterns = box.get("name_patterns") or []
+    if patterns:
+        pattern = "|".join(patterns)
+        by_name = frame["ActionGeo_FullName"].str.contains(pattern, case=False, regex=True, na=False)
+    else:
+        by_name = pd.Series(False, index=frame.index)
+    country_codes = {str(c) for loc in _CONFIG["locations"] for c in loc.get("country_fallback", [])}
+    if country_codes:
+        geo_type = pd.to_numeric(frame["ActionGeo_Type"], errors="coerce")
+        by_country = (geo_type == 1) & frame["ActionGeo_CountryCode"].isin(country_codes)
+    else:
+        by_country = pd.Series(False, index=frame.index)
+    feature_ids = {str(f) for loc in _CONFIG["locations"] for f in loc.get("feature_ids", [])}
+    if feature_ids:
+        by_feature = frame["ActionGeo_FeatureID"].isin(feature_ids)
+    else:
+        by_feature = pd.Series(False, index=frame.index)
+    return frame.loc[in_box | by_name | by_country | by_feature, EVENT_KEEP]
 
 
 def run_day(kind: str, stream: str, day_text: str) -> tuple[str, int, int, list[str]]:

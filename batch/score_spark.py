@@ -46,10 +46,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from common.config import load_config  # noqa: E402
 from common.gdelt import config_streams  # noqa: E402
+from common.score_store import BIN_SECONDS, SIGNALS, VARIANTS  # noqa: E402
 from common.scoring import add_baseline, evaluate, find_alerts, global_factor, normalise  # noqa: E402
-
-BIN_SECONDS = 15 * 60
-SIGNALS = ("incident", "event", "count")
 
 
 # ---------------------------------------------------------------- session
@@ -176,7 +174,7 @@ def new_sightings(m: DataFrame, unit: list[str], horizon_bins: int) -> DataFrame
 
 
 def build_signals(mentions: DataFrame, tied: DataFrame, start: datetime, n_bins: int, window: int,
-                  rules: dict) -> DataFrame:
+                  rules: dict, location_ids: list[str] | None = None) -> DataFrame:
     keys = ["location_id", "loc_variant"]
     start_epoch = int((start - datetime(1970, 1, 1)).total_seconds())
     horizon = rules["url_dedupe_days"] * 96
@@ -208,7 +206,9 @@ def build_signals(mentions: DataFrame, tied: DataFrame, start: datetime, n_bins:
                 .groupBy(*keys, "wbin").agg(F.count("*").alias("n_events")))
 
     spark = mentions.sparkSession
-    dense = (m.select(*keys).distinct()
+    locs = (spark.createDataFrame([(lid,) for lid in location_ids], "location_id string")
+            if location_ids else m.select("location_id").distinct())
+    dense = (locs.crossJoin(spark.createDataFrame([(v,) for v in VARIANTS], "loc_variant string"))
              .crossJoin(spark.createDataFrame([(s,) for s in SIGNALS], "signal string"))
              .crossJoin(spark.range(n_bins).withColumnRenamed("id", "wbin")))
     return (dense.join(signals, [*keys, "signal", "wbin"], "left")
@@ -307,7 +307,8 @@ def main() -> None:
                 .select(F.col("GLOBALEVENTID").cast("long").alias("event_id"),
                         F.col("MentionIdentifier").alias("url"),
                         F.to_timestamp("batch", "yyyyMMddHHmmss").alias("available")))
-    signals = build_signals(mentions, tied, start, n_bins, window, rules)
+    signals = build_signals(mentions, tied, start, n_bins, window, rules,
+                            [loc["id"] for loc in config["locations"]])
     factor = global_factor_frame(spark, args.counts, start, n_bins, window, rules, streams)
     start_epoch = int((start - datetime(1970, 1, 1)).total_seconds())
     series = (signals.join(F.broadcast(factor), "bin")

@@ -51,6 +51,13 @@ def global_reference(prior_rolling: np.ndarray) -> float:
     return float(np.median(prior_rolling)) if len(prior_rolling) else float("nan")
 
 
+def scale_factor(rolling, reference: float):
+    """Divide trailing volume by daily reference median; falls back to 1.0 when reference is NaN or <= 0."""
+    if np.isnan(reference) or reference <= 0:
+        return np.ones_like(rolling, dtype=float) if isinstance(rolling, np.ndarray) else 1.0
+    return rolling / reference
+
+
 def day_baseline(values: np.ndarray, times: np.ndarray, day: np.datetime64, first: np.datetime64,
                  rules: dict) -> dict | None:
     """What the nightly job computes at 00:00 UTC of `day` from the S_norm history.
@@ -106,8 +113,7 @@ def global_factor(rows_per_bin: np.ndarray, times: np.ndarray, window: int, rule
     for day in np.unique(days):
         rows = days == day
         reference = global_reference(rolling[(times >= day - lookback) & (times < day)])
-        if not np.isnan(reference):
-            factor[rows] = rolling[rows] / reference
+        factor[rows] = scale_factor(rolling[rows], reference)
     return np.maximum(factor, 0.25)
 
 

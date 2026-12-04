@@ -36,6 +36,7 @@ node, whose address is the only one Atlas has to allow.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import sys
 from datetime import datetime, timedelta
@@ -54,26 +55,25 @@ from batch.score_spark import BIN_SECONDS, build_session, new_sightings  # noqa:
 from common import score_store  # noqa: E402
 from common.config import load_config  # noqa: E402
 from common.gdelt import config_streams  # noqa: E402
+from common.score_store import DEFAULT_MONGO_DB, DEFAULT_PRIMARY, DEFAULT_REDIS_PREFIX, GC_SECONDS, SIGNALS, VARIANTS  # noqa: E402
 from common.scoring import alert_step  # noqa: E402
+from stream import snapshot  # noqa: E402
 from stream.snapshot import RedisSink, SnapshotSink  # noqa: E402
-
-WINDOW_BINS = 96
-GC_SECONDS = 40 * 86400
 
 
 def epoch(t: datetime) -> int:
     return int((t - datetime(1970, 1, 1)).total_seconds())
 
 
-def emit(frame, sink, kind: str) -> None:
+def emit(frame, sink, kind: str, ttl: int | None = GC_SECONDS) -> None:
     """Send rows of (key, value) / (key, field, value) / (key, members) to the sink, on the driver."""
     for row in frame.toLocalIterator():
         if kind == "set":
-            sink.add("set", row["key"], row["value"], GC_SECONDS)
+            sink.add("set", row["key"], row["value"], ttl)
         elif kind == "hset":
-            sink.add("hset", row["key"], {row["field"]: row["value"]}, GC_SECONDS)
+            sink.add("hset", row["key"], {row["field"]: row["value"]}, ttl)
         else:   # sadd / rpush
-            sink.add(kind, row["key"], list(row["members"]), GC_SECONDS)
+            sink.add(kind, row["key"], list(row["members"]), ttl)
     sink.flush()
 
 
@@ -106,17 +106,30 @@ def publish_scores(scores, db, series: list[tuple[str, str]]) -> int:
     return score_store.replace_days(db, docs())
 
 
-def publish_alerts(alerts, db, version: str) -> int:
+def publish_alerts(alerts, db, version: str, location_ids: list[str], series: list[tuple[str, str]],
+                   since_dt: datetime, end_dt: datetime) -> int:
+    """Upsert current alerts in [since_dt, end_dt) and retract any stale ones in that same scope."""
     from pymongo import ReplaceOne
-    ops = []
+    ops, keep_ids = [], set()
     for row in alerts.toLocalIterator():
         doc = row.asDict()
         doc["time"] = datetime(1970, 1, 1) + timedelta(seconds=doc.pop("time_epoch"))
         doc.update(rules_version=version, source="batch")
         doc["_id"] = score_store.alert_id(doc)
+        keep_ids.add(doc["_id"])
         ops.append(ReplaceOne({"_id": doc["_id"]}, doc, upsert=True))
     if ops:
         db.alerts.bulk_write(ops, ordered=False)
+    series_filter = [{"loc_variant": var, "signal": sig} for var, sig in series]
+    if location_ids and series_filter:
+        stale_query = {
+            "location_id": {"$in": location_ids},
+            "$or": series_filter,
+            "time": {"$gte": since_dt, "$lt": end_dt},
+        }
+        if keep_ids:
+            stale_query["_id"] = {"$nin": list(keep_ids)}
+        db.alerts.delete_many(stale_query)
     db.alerts.create_index([("time", 1)])
     return len(ops)
 
@@ -147,13 +160,17 @@ def main() -> None:
     parser.add_argument("--target", choices=["redis", "snapshot"], default="redis",
                         help="redis: write the live state to --redis; snapshot: store it in MongoDB for "
                              "live/load_snapshot.py (when the live machine's Redis is not reachable)")
-    parser.add_argument("--redis", default="redis://localhost:6379/0")
-    parser.add_argument("--redis-prefix", default="risk:")
+    parser.add_argument("--redis", default=os.environ.get("RISK_REDIS", "redis://localhost:6379/0"))
+    parser.add_argument("--redis-prefix", default=os.environ.get("RISK_REDIS_PREFIX", DEFAULT_REDIS_PREFIX))
     parser.add_argument("--mongo", default=os.environ.get("RISK_MONGO", "mongodb://localhost:27017"),
                         help="default: $RISK_MONGO, else local MongoDB")
-    parser.add_argument("--mongo-db", default=os.environ.get("RISK_MONGO_DB", "gdelt_risk"))
-    parser.add_argument("--traffic", help="portwatch_daily.parquet from slice_red_sea/portwatch_labels.py; "
+    parser.add_argument("--mongo-db", default=os.environ.get("RISK_MONGO_DB", DEFAULT_MONGO_DB))
+    parser.add_argument("--traffic", help="portwatch_daily.parquet from common/portwatch.py; "
                         "published to MongoDB `traffic` for the dashboard")
+    parser.add_argument("--publish-since", help="YYYY-MM-DD: only upsert scores_day and alerts from this UTC day "
+                        "onward into MongoDB (full batch history is still used for the snapshot and armed state)")
+    parser.add_argument("--replace-version", action="store_true",
+                        help="allow overwriting a MongoDB database whose existing snapshot used another rules.version")
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -164,12 +181,27 @@ def main() -> None:
     variants = sorted({var for var, _ in series})
     origin = datetime.fromisoformat(period["start"])
     end = datetime.fromisoformat(period["end"]) + timedelta(days=1)          # exclusive
+    window_bins = int(rules["window_hours"] * 3600 // BIN_SECONDS)
     last_bin = int((end - origin).total_seconds() // BIN_SECONDS) - 1
     horizon, registry_s = rules["url_dedupe_days"] * 96, rules["event_registry_days"] * 86400
+    if args.publish_since:
+        since_dt = datetime.fromisoformat(args.publish_since)
+        if since_dt < origin or since_dt >= end:
+            sys.exit(f"--publish-since {args.publish_since} falls outside scored period {period['start']} .. {period['end']}")
+        if args.replace_version:
+            sys.exit("--replace-version cannot be combined with --publish-since; version replacement must publish the full period")
     spark = build_session("gdelt-risk-bootstrap", 8)
     out = args.batch_out.rstrip("/")
     from pymongo import MongoClient
     db = MongoClient(args.mongo)[args.mongo_db]
+    existing_meta = snapshot.load_meta(db) if args.target == "snapshot" else None
+    if existing_meta and existing_meta.get("rules_version") and existing_meta["rules_version"] != version:
+        if not args.replace_version:
+            sys.exit(f"MongoDB database '{args.mongo_db}' holds rules_version={existing_meta['rules_version']}, "
+                     f"refusing to mix with {version}. Use another RISK_MONGO_DB (e.g. gdelt_risk_{version}) "
+                     f"or pass --replace-version.")
+        db[score_store.COLLECTION].delete_many({})
+        db.alerts.delete_many({})
     if args.target == "redis":
         import redis
         sink = RedisSink(redis.Redis.from_url(args.redis), args.redis_prefix)
@@ -197,7 +229,7 @@ def main() -> None:
                             F.lit("last"), F.col("added_epoch").cast("string"),
                             F.lit("seq"), F.element_at(F.split("incident", "#"), -1),
                             F.lit("weight"), F.col("incident_weight").cast("string"))).alias("field", "value"))
-    emit(chain, sink, "hset")
+    emit(chain, sink, "hset", ttl=None)
     recent_url = Window.partitionBy("incident").orderBy(F.desc("added_epoch"), F.desc("event_id"))
     urls = (tied.where(F.col("added_epoch") >= epoch(end) - registry_s)
             .withColumn("_rn", F.row_number().over(recent_url)).where(F.col("_rn") <= 5)
@@ -206,8 +238,8 @@ def main() -> None:
             .select(F.concat(F.lit("incurl:"), "incident").alias("key"), F.col("l.u").alias("members")))
     emit(urls, sink, "rpush")
 
-    # 3. sightings over the last H days + 24 h, with the same filters as the batch job
-    lo = (end - timedelta(minutes=15 * (horizon + WINDOW_BINS)) - timedelta(days=1)).strftime("%Y%m%d%H%M%S")
+    # 3. sightings over the last H days + window_hours, with the same filters as the batch job
+    lo = (end - timedelta(minutes=15 * (horizon + window_bins)) - timedelta(days=1)).strftime("%Y%m%d%H%M%S")
     hi = end.strftime("%Y%m%d%H%M%S")
     age = F.col("available") - F.col("added_epoch")
     m = (spark.read.parquet(args.mentions).where((F.col("batch") >= lo) & (F.col("batch") < hi)
@@ -233,7 +265,7 @@ def main() -> None:
                 .select(F.concat_ws(":", F.lit("seen"), key_series, unit_str, "url").alias("key"),
                         F.col("last").cast("string").alias("value")))
         emit(seen, sink, "set")
-        fresh = new_sightings(ms, [unit], horizon).where(F.col("bin") > last_bin - WINDOW_BINS)
+        fresh = new_sightings(ms, [unit], horizon).where(F.col("bin") > last_bin - window_bins)
         win = (fresh.groupBy("location_id", "loc_variant", unit, "bin").agg(F.count("*").alias("n"))
                .select(F.concat_ws(":", F.lit("win"), key_series, F.col("bin").cast("string")).alias("key"),
                        unit_str.alias("field"), F.col("n").cast("string").alias("value")))
@@ -242,51 +274,63 @@ def main() -> None:
         weights = (ms.groupBy("location_id", "loc_variant", unit).agg(F.max(weight).alias("w"))
                    .select(F.concat_ws(":", F.lit("w"), key_series).alias("key"), unit_str.alias("field"),
                            F.col("w").cast("string").alias("value")))
-        emit(weights, sink, "hset")
-    evbin = (m.where(F.col("bin") > last_bin - WINDOW_BINS)
+        # Do not expire the shared weights hash: live runs add entries without refreshing hash TTL.
+        emit(weights, sink, "hset", ttl=None)
+    evbin = (m.where(F.col("bin") > last_bin - window_bins)
              .groupBy("location_id", "loc_variant", "bin").agg(F.collect_set(F.col("event_id").cast("string"))
                                                                 .alias("members"))
              .select(F.concat_ws(":", F.lit("evbin"), F.concat_ws("|", "location_id", "loc_variant"),
                                  F.col("bin").cast("string")).alias("key"), "members"))
     emit(evbin, sink, "sadd")
 
-    # 4. global volume per bin (whole period) and its trailing 24 h sum, as the live scorer keeps them
+    # 4. global volume per bin (trailing window) and its rolling sum (last baseline_days + 2 days)
     counts = (spark.read.parquet(args.counts).where((F.col("rows") > 0) & (F.col("batch") < hi)
                                                     & F.col("stream").isin(*streams)
                                                     & (F.col("batch") >= origin.strftime("%Y%m%d%H%M%S")))
               .groupBy("batch").agg(F.sum("rows").alias("rows")).toPandas())
     counts["bin"] = ((pd.to_datetime(counts["batch"], format="%Y%m%d%H%M%S") - origin) // pd.Timedelta(minutes=15))
     rows = counts.set_index("bin")["rows"].reindex(range(last_bin + 1), fill_value=0).to_numpy()
-    rolling = pd.Series(rows, dtype=float).rolling(WINDOW_BINS, min_periods=1).sum().to_numpy()
-    sink.add("hset", "global", {str(b): int(v) for b, v in enumerate(rows)})
-    sink.add("hset", "global_rolling", {str(b): float(v) for b, v in enumerate(rolling)})
+    rolling = pd.Series(rows, dtype=float).rolling(window_bins, min_periods=1).sum().to_numpy()
+    day_bins = max(window_bins, 96)
+    g_lo = max(0, last_bin - 2 * day_bins + 1)
+    r_lo = max(0, last_bin - (rules["baseline_days"] + 2) * day_bins + 1)
+    sink.add("hset", "global", {str(b): int(rows[b]) for b in range(g_lo, last_bin + 1)})
+    sink.add("hset", "global_rolling", {str(b): float(rolling[b]) for b in range(r_lo, last_bin + 1)})
 
     # 5. score history and alerts into MongoDB (configured series only); hysteresis state at T
     allowed = F.lit(False)
     for var, sig in series:
         allowed = allowed | ((F.col("loc_variant") == var) & (F.col("signal") == sig))
     scores = (spark.read.parquet(f"{out}/score_15min/rules_version={version}")
-              .withColumn("time_epoch", F.col("time").cast("long")).drop("time").where(allowed))
-    n_days = publish_scores(scores, db, series)
+              .withColumn("time_epoch", F.col("time").cast("long")).drop("time").where(allowed).cache())
     alerts = (spark.read.parquet(f"{out}/alerts/rules_version={version}")
               .withColumn("time_epoch", F.col("time").cast("long")).drop("time").where(allowed))
-    n_alerts = publish_alerts(alerts, db, version)
+    location_ids = [loc["id"] for loc in config["locations"]]
+    if args.publish_since:
+        since_dt = datetime.fromisoformat(args.publish_since)
+        since_epoch = epoch(since_dt)
+        n_days = publish_scores(scores.where(F.col("time_epoch") >= since_epoch), db, series)
+        n_alerts = publish_alerts(alerts.where(F.col("time_epoch") >= since_epoch), db, version,
+                                  location_ids, series, since_dt, end)
+    else:
+        n_days = publish_scores(scores, db, series)
+        n_alerts = publish_alerts(alerts, db, version, location_ids, series, origin, end)
     n_traffic = publish_traffic(args.traffic, db) if args.traffic else 0
 
     def final_armed(frame: pd.DataFrame) -> pd.DataFrame:
         armed = True
-        for z, n in frame.sort_values("time_epoch")[["z", "n_events"]].itertuples(index=False):
-            _, armed = alert_step(armed, z, n, rules)
+        for z, n, lvl in frame.sort_values("time_epoch")[["z", "n_events", "level_pct"]].itertuples(index=False):
+            _, armed = alert_step(armed, z, n, rules, lvl)
         return pd.DataFrame({"series": [f"{frame.location_id.iloc[0]}|{frame.loc_variant.iloc[0]}|"
                                         f"{frame.signal.iloc[0]}"], "armed": ["1" if armed else "0"]})
-    armed = (scores.select("location_id", "loc_variant", "signal", "time_epoch", "z", "n_events")
+    armed = (scores.select("location_id", "loc_variant", "signal", "time_epoch", "z", "n_events", "level_pct")
              .groupBy("location_id", "loc_variant", "signal")
              .applyInPandas(final_armed, T.StructType([T.StructField("series", T.StringType()),
                                                        T.StructField("armed", T.StringType())])).toPandas())
     if len(armed):
         sink.add("hset", "armed", dict(zip(armed["series"], armed["armed"])))
     # current state of the primary series, so the dashboard ranking is filled before the first live batch
-    primary = config.get("primary", {"loc_variant": "gazetteer", "signal": "incident"})
+    primary = config.get("primary", DEFAULT_PRIMARY)
     latest = (scores.where((F.col("loc_variant") == primary["loc_variant"]) & (F.col("signal") == primary["signal"])
                            & (F.col("time_epoch") == F.lit(epoch(end) - BIN_SECONDS)))
               .select("location_id", "time_epoch", "z", "level_pct", "S", "n_events").collect())
@@ -302,11 +346,16 @@ def main() -> None:
             "level_pct": nan if row["level_pct"] is None else row["level_pct"],
             "S": nan if row["S"] is None else row["S"], "n_events": row["n_events"] or 0})
     until = (end - timedelta(minutes=15)).strftime("%Y%m%d%H%M%S")
+    digest_row = scores.agg(F.count("*").alias("n"), F.sum("S_norm").alias("s"), F.sum("n_events").alias("e")).first()
+    digest_payload = (f"{until}|{version}|{int(digest_row.n or 0)}|"
+                      f"{round(float(digest_row.s or 0.0), 6)}|{int(digest_row.e or 0)}")
+    bootstrap_id = hashlib.sha256(digest_payload.encode()).hexdigest()[:16]
+    sink.add("set", "bootstrap_id", bootstrap_id)
     sink.add("set", "bootstrap_until", until)
     sink.flush()
     where = f"Redis {args.redis_prefix}*"
     if args.target == "snapshot":
-        meta = sink.save(db, until, config_text)
+        meta = sink.save(db, until, config_text, rules_version=version)
         where = (f"MongoDB snapshot {meta['sid']} ({meta['ops']} operations, {meta['bytes'] / 1e6:.1f} MB "
                  f"compressed, {meta['raw_bytes'] / 1e6:.1f} MB raw)")
     print(f"bootstrapped live state up to {until} into {where}: {len(series)} series per location, "

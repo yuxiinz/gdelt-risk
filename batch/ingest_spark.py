@@ -27,8 +27,9 @@ so a month-by-month backfill can be resumed or repaired.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from pyspark import StorageLevel
@@ -76,6 +77,40 @@ def fetch_partition(table: str):
     return run
 
 
+def _hadoop_fs(spark, path_str: str):
+    jvm = spark._jvm
+    hpath = jvm.org.apache.hadoop.fs.Path(path_str)
+    fs = jvm.org.apache.hadoop.fs.FileSystem.get(hpath.toUri(), spark.sparkContext._jsc.hadoopConfiguration())
+    return fs, jvm.org.apache.hadoop.fs.Path
+
+
+def _delete_hadoop_path(spark, path_str: str) -> None:
+    fs, HPath = _hadoop_fs(spark, path_str)
+    p = HPath(path_str)
+    if fs.exists(p):
+        fs.delete(p, True)
+
+
+def _promote_staged(spark, stage: str, out: str, tables: list[str]) -> None:
+    """Atomically move verified partition dirs (stream=*/dt=*) from stage into canonical/ and counts/."""
+    fs, HPath = _hadoop_fs(spark, out)
+    for table in tables:
+        for layer in (f"canonical/gdelt_{table}", f"counts/gdelt_{table}"):
+            src_base = HPath(f"{stage}/{layer}")
+            if not fs.exists(src_base):
+                continue
+            statuses = fs.globStatus(HPath(f"{stage}/{layer}/stream=*/dt=*")) or []
+            for st in statuses:
+                src = st.getPath()
+                rel = f"{src.getParent().getName()}/{src.getName()}"
+                dst = HPath(f"{out}/{layer}/{rel}")
+                fs.mkdirs(dst.getParent())
+                if fs.exists(dst):
+                    fs.delete(dst, True)
+                if not fs.rename(src, dst):
+                    raise RuntimeError(f"failed to promote staged partition {src} -> {dst}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--start", required=True)
@@ -93,8 +128,10 @@ def main() -> None:
             for stream in args.streams.split(",")]
     tasks = args.tasks or min(len(jobs), 4 * sc.defaultParallelism)
     out = args.out.rstrip("/")
+    tables = args.tables.split(",")
+    stage = f"{out}/_staging_{datetime.now(timezone.utc):%Y%m%d%H%M%S}_{os.getpid()}"
 
-    for table in args.tables.split(","):
+    for table in tables:
         keep = TABLES[table][1]
         # MEMORY_AND_DISK: rows are used twice (data + counts); evicting them must spill to disk,
         # not trigger a second download.
@@ -107,18 +144,24 @@ def main() -> None:
          # one file per (stream, day): the NYU HDFS quota allows 300k files, and 8 years of
          # small files per task would exceed it (about 23k files this way for 2019-2026)
          .repartition("stream", "dt")
-         .write.mode("overwrite").partitionBy("stream", "dt").parquet(f"{out}/canonical/gdelt_{table}"))
+         .write.mode("overwrite").partitionBy("stream", "dt").parquet(f"{stage}/canonical/gdelt_{table}"))
         counts = spark.createDataFrame(
             records.filter(lambda r: r[0] == "count").map(lambda r: Row(batch=r[1], stream=r[2], rows=r[3], missing=r[4])))
         (counts.withColumn("dt", F.date_format(F.to_timestamp("batch", "yyyyMMddHHmmss"), "yyyy-MM-dd"))
          .repartition("stream", "dt").write.mode("overwrite").partitionBy("stream", "dt")
-         .parquet(f"{out}/counts/gdelt_{table}"))
+         .parquet(f"{stage}/counts/gdelt_{table}"))
         summary = counts.agg(F.count("*").alias("files"), F.sum(F.when(F.col("rows") > 0, F.col("rows"))).alias("rows"),
                              F.sum(F.col("missing").cast("int")).alias("missing"),
                              F.sum((F.col("rows") < 0).cast("int")).alias("failed")).first()
         print(f"{table}: {summary.files} files, {summary.rows} rows, {summary.missing} missing, "
               f"{summary.failed} failed (re-run the range to retry)", flush=True)
         records.unpersist()
+        if summary.failed:
+            _delete_hadoop_path(spark, stage)
+            spark.stop()
+            sys.exit(f"ingest failed for {summary.failed} {table} file(s); staged output discarded so canonical/counts are untouched")
+    _promote_staged(spark, stage, out, tables)
+    _delete_hadoop_path(spark, stage)
     spark.stop()
 
 
