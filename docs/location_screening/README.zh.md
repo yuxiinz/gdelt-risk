@@ -74,3 +74,31 @@
 团队采用推荐的 10 个地点，定义在 [common/locations.yaml](../../common/locations.yaml)。Bab el-Mandeb 和 Suez 沿用案例研究的设置，不做改动。其余 8 个的坐标、半径和区域框是暂定的，FeatureID 列表为空，等用全量历史建立 gazetteer 后再补。Baltimore 使用港口的标注设置（7 日均值、不超过基线 60%、至少 5 天）。
 
 **评估口径说明（地点筛选与时间留出隔离）：** 由于地点筛选阶段检查了 2022–2026 年的 PortWatch 中断分布以覆盖冲突、天气、事故、缓发旱情和安静对照组，2022–2024 年区间主要衡量基准集内的表现，而非对全局地理的无先验抽样。因此，所有规则阈值调优与 gazetteer FeatureID 扩充均严格限定在 2025 年之前的历史数据上进行，2025–2026 年完全留出作为跨时间（out-of-time）盲测验证集。
+
+## Gazetteer 审核（2026-12-04）
+
+在全量 canonical 层上运行了 `tools/find_feature_ids.py`，输出保存在 [feature_ids_2022-01-01_2026-12-03.txt](feature_ids_2022-01-01_2026-12-03.txt)。据此对 `common/locations.yaml` 做了以下修改：
+
+| 地点 | 修改 | 原因 |
+| --- | --- | --- |
+| Hormuz | 加入阿曼湾（伊朗、阿曼两个编码）、Sirik、Jask、Fujairah | 油轮遭扣押或袭击的海域，都在 70 km 圆圈之外。迪拜（42,612 条）不加 |
+| Bosporus | 圆圈移到"Bosphorus"编码上，半径 2 km；并加入该编码 | 25 km 的圆圈包进了伊斯坦布尔市区编码：31,992 条城市新闻，海峡本身只有 471 条 |
+| Luzon | 加入巴士海峡（两个编码）、Batanes 省、Balintang 海峡 | Batanes 是省级编码，圆圈匹配不到 |
+| Taiwan Strait | 半径 120 → 80 km；加入"Taiwan Strait (general)"、金门 | 原来的圆圈包进了台湾西部的内陆城市；金门（海警事件）在圈外 |
+| Baltimore | 中心移到港区，半径 25 → 10 km；加入 Patapsco 河 | 保留大多数港口新闻所在的市区编码，排除县、大学和郊区 |
+| Panama | 圆圈移到"Panama Canal"编码上，半径 10 km；加入 Miraflores 船闸 | 巴拿马城（3,159 条全国性新闻）比运河本身（1,463 条）还多 |
+| Malacca | 半径 60 → 50 km | 排除吉隆坡郊区 Puchong |
+| Dover | 不变 | 安静的对照组；多佛和福克斯通本身就是港口城镇 |
+
+这些计数印证了案例研究的发现 1：信号往往落在海域的命名编码上（"Taiwan Strait (general)" 5,954 条、"Gulf of Oman" 6,827 条）。
+
+**还要完成的（按评估约定）**
+- **用 2025 年以前的数据重跑。** 这次审核统计的是 2022–2026 年的地名编码。虽然没有用到任何中断或 alert 信息，只看了各地名出现的频率，但上面的约定把 2025–2026 年留作检验。用 `--end 2024-12-31` 重跑，确认选中的 FeatureID 排名不变。
+- **搜索海峡本身的名称。** 结果里没有出现名为"Strait of Hormuz"、"English Channel"或"Strait of Malacca"的编码，可能被城市新闻挤出了前列。用 `--pattern` 可以在全球范围内列出这类名称。
+
+```bash
+SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/submit.sh tools/find_feature_ids.py --config live/config_live.yaml \
+  --events hdfs:///user/$USER/gdelt-risk/canonical/gdelt_events --start 2022-01-01 --end 2024-12-31 \
+  --pattern "hormuz|persian gulf|arabian gulf|gulf of oman|bosphorus|bosporus|marmara|bashi|luzon strait|taiwan strait|kinmen|patapsco|key bridge|chesapeake|panama canal|gatun|miraflores|malacca|english channel|strait of dover" \
+  2>/dev/null > ~/feature_ids_pre2025.txt
+```

@@ -74,3 +74,31 @@ Together these give about 65 labelled disruptions of four kinds (conflict, weath
 The team adopted the recommended 10. They are defined in [common/locations.yaml](../../common/locations.yaml). Bab el-Mandeb and Suez are carried over from the case study unchanged. The other 8 have provisional coordinates, radii and region boxes, and empty FeatureID lists until the gazetteer is built from the full history. Baltimore uses the port labelling settings (7-day mean, at most 60% of the baseline, at least 5 days).
 
 **Evaluation caveat (screening vs. held-out test).** Because location selection inspected 2022–2026 PortWatch episodes across the full window to ensure disruption diversity (conflict, weather, accident, slow onset, and quiet controls), in-sample recall numbers across 2022–2024 reflect the chosen benchmark composition rather than a blind geographic sample. All rule/threshold tuning and gazetteer FeatureID expansion are therefore restricted to pre-2025 history, reserving 2025–2026 strictly for out-of-time evaluation.
+
+## Gazetteer review (2026-12-04)
+
+`tools/find_feature_ids.py` was run on the full canonical layer. Its output is kept in [feature_ids_2022-01-01_2026-12-03.txt](feature_ids_2022-01-01_2026-12-03.txt). The resulting changes in `common/locations.yaml`:
+
+| Location | Change | Why |
+| --- | --- | --- |
+| Hormuz | + Gulf of Oman (Iran and Oman geocodes), Sirik, Jask, Fujairah | The approaches where tankers are seized or attacked, outside the 70 km circle. Dubai (42,612 events) stays out |
+| Bosporus | Circle moved onto the "Bosphorus" geocode, 2 km; + that geocode | A 25 km circle took in the Istanbul city geocode: 31,992 events of city news against 471 for the strait |
+| Luzon | + Bashi Channel (two geocodes), Batanes province, Balintang Channel | Batanes is a province-level geocode, so the circle cannot match it |
+| Taiwan Strait | Radius 120 → 80 km; + "Taiwan Strait (general)", Kinmen | The inland cities of western Taiwan were inside. Kinmen (coast-guard incidents) is outside |
+| Baltimore | Centre on the port, radius 25 → 10 km; + Patapsco River | Keeps the city geocode, where most port news lands. Drops the county, universities and suburbs |
+| Panama | Circle moved onto the "Panama Canal" geocode, 10 km; + Miraflores Locks | Panama City (3,159 events of national news) outnumbered the canal (1,463) |
+| Malacca | Radius 60 → 50 km | Excludes Puchong, a Kuala Lumpur suburb |
+| Dover | No change | A quiet control; Dover and Folkestone are port towns |
+
+The place counts confirm finding 1 of the case study: the named feature often carries the signal ("Taiwan Strait (general)": 5,954 events; "Gulf of Oman": 6,827).
+
+**To finish (protocol)**
+- **Rerun on pre-2025 data.** This review counted 2022–2026 geocodes. No disruption or alert information was used, only how often each place appears, but the protocol above reserves 2025–2026. Rerun with `--end 2024-12-31` and confirm the chosen FeatureIDs rank the same.
+- **Look for the straits' own names.** No geocode named "Strait of Hormuz", "English Channel" or "Strait of Malacca" appeared, probably crowded out by cities. `--pattern` lists such names worldwide.
+
+```bash
+SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/submit.sh tools/find_feature_ids.py --config live/config_live.yaml \
+  --events hdfs:///user/$USER/gdelt-risk/canonical/gdelt_events --start 2022-01-01 --end 2024-12-31 \
+  --pattern "hormuz|persian gulf|arabian gulf|gulf of oman|bosphorus|bosporus|marmara|bashi|luzon strait|taiwan strait|kinmen|patapsco|key bridge|chesapeake|panama canal|gatun|miraflores|malacca|english channel|strait of dover" \
+  2>/dev/null > ~/feature_ids_pre2025.txt
+```

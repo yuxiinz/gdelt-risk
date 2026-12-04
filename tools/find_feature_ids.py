@@ -43,6 +43,9 @@ def main() -> None:
     parser.add_argument("--start", default="2022-01-01")
     parser.add_argument("--end", default=str(date.today()))
     parser.add_argument("--top", type=int, default=15)
+    parser.add_argument("--pattern", help="also list, anywhere in the world, the FeatureIDs whose place name matches "
+                        "this case-insensitive regex (e.g. 'hormuz|persian gulf|english channel'), with the "
+                        "distance to the nearest location: named features the per-location lists miss")
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -81,6 +84,22 @@ def main() -> None:
         print(features.to_string(index=False) if len(features) else "  (none)")
         print(f"-- Top places inside {loc['radius_km']} km circle:")
         print(circle_places.to_string(index=False) if len(circle_places) else "  (none)")
+
+    if args.pattern:
+        named = (events.where(F.lower(F.coalesce("ActionGeo_FullName", F.lit(""))).rlike(args.pattern.lower()))
+                 .groupBy("ActionGeo_FeatureID", "ActionGeo_FullName", "geo_type")
+                 .agg(F.count("*").alias("n"), F.first("lat").alias("lat"), F.first("lon").alias("lon"))
+                 .orderBy(F.desc("n")).limit(args.top * 3).toPandas())
+        from common.evaluation import haversine_km
+        nearest = []
+        for row in named.itertuples(index=False):
+            distances = [(float(haversine_km(loc["lat"], loc["lon"], row.lat, row.lon)), loc["id"])
+                         for loc in config["locations"]]
+            km, loc_id = min(distances)
+            nearest.append(f"{loc_id} {km:.0f} km" if km == km else "")
+        named["nearest_location"] = nearest
+        print(f"\n=== place names matching /{args.pattern}/ anywhere ===")
+        print(named.to_string(index=False) if len(named) else "  (none)")
 
     spark.stop()
 
