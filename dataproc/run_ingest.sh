@@ -28,12 +28,28 @@ PY
 echo "== $(date -u)  ingest $START .. $END in ${#MONTHS[@]} monthly jobs  (executors ${SPARK_EXECUTORS:-4} x ${SPARK_EXECUTOR_CORES:-2})" | tee -a "$OUT"
 for month in "${MONTHS[@]}"; do
   read -r FROM TO <<< "$month"
-  if hdfs dfs -test -d "$HDFS_BASE/counts/gdelt_mentions/stream=english/dt=$TO" 2>/dev/null; then
+  ALREADY_DONE=1
+  for tbl in gdelt_events gdelt_mentions; do
+    for st in english translated; do
+      for dt in "$FROM" "$TO"; do
+        if ! hdfs dfs -test -d "$HDFS_BASE/counts/$tbl/stream=$st/dt=$dt" 2>/dev/null; then
+          ALREADY_DONE=0; break 3
+        fi
+      done
+    done
+  done
+  if [[ "$ALREADY_DONE" == "1" ]]; then
     echo "$FROM .. $TO: already in HDFS, skipped" | tee -a "$OUT"; continue
   fi
   t=$(date +%s)
-  result=$(dataproc/submit.sh batch/ingest_spark.py --start "$FROM" --end "$TO" --out "hdfs://$HDFS_BASE" 2>&1 \
-           | grep -E "files,|Error|Exception" | grep -v GoogleCloudStorageImpl | sort -u | tr '\n' ' ' || true)
+  MONTH_LOG=$(mktemp)
+  if ! dataproc/submit.sh batch/ingest_spark.py --start "$FROM" --end "$TO" --out "hdfs://$HDFS_BASE" > "$MONTH_LOG" 2>&1; then
+    grep -E "files,|Error|Exception|ingest failed" "$MONTH_LOG" | grep -v GoogleCloudStorageImpl | tail -20 | tee -a "$OUT"
+    rm -f "$MONTH_LOG"
+    exit 1
+  fi
+  result=$(grep -E "files,|Error|Exception" "$MONTH_LOG" | grep -v GoogleCloudStorageImpl | sort -u | tr '\n' ' ' || true)
+  rm -f "$MONTH_LOG"
   echo "$FROM .. $TO: ${result:-no output (check the job)} ($(( $(date +%s) - t )) s)" | tee -a "$OUT"
 done
 hdfs dfs -du -s -h "$HDFS_BASE/canonical/gdelt_events" "$HDFS_BASE/canonical/gdelt_mentions" | tee -a "$OUT"

@@ -15,7 +15,7 @@ def main() -> None:
     spec = load_spec(sys.argv[1])
     out = sys.stdout
     for line in sys.stdin:
-        fields = line.rstrip("\n").split("\t")
+        fields = line.rstrip("\r\n").split("\t")
         if len(fields) != len(COLUMNS):
             continue
         for location_id, day, weight in match(spec, dict(zip(COLUMNS, fields))):

@@ -24,13 +24,28 @@ import sys
 from datetime import date, timedelta
 sys.path.insert(0, "."); from common.config import load_config, dump_config
 c = load_config(sys.argv[1])
+yoy = any(loc.get("disruption", {}).get("baseline_mode") == "yoy" for loc in c["locations"])
 c["period"] = {"start": sys.argv[2], "end": sys.argv[3],
-               "portwatch_start": str(date.fromisoformat(sys.argv[2]) - timedelta(weeks=10)),
+               "portwatch_start": str(date.fromisoformat(sys.argv[2]) - timedelta(weeks=62 if yoy else 10)),
                "portwatch_end": str(date.today())}
 dump_config(c, sys.argv[4])
 PY
-  RISK_CONFIG=$OUT/inputs/config.yaml RISK_DATA=$OUT/inputs $PY slice_red_sea/portwatch_labels.py | grep -vE "^\s+\{" || true
-  [[ -f $OUT/inputs/gdacs.csv ]] || $PY tools/fetch_gdacs.py --start "$START" --end "$END" --out $OUT/inputs/gdacs.csv 2>&1 | tail -1
+  IN_TMP=$(mktemp -d)
+  trap 'rm -rf "$IN_TMP"' EXIT
+  RISK_CONFIG="$OUT/inputs/config.yaml" RISK_DATA="$IN_TMP" "$PY" common/portwatch.py > "$IN_TMP/pw.log" 2>&1
+  grep -vE "^\s+\{" "$IN_TMP/pw.log" || true
+  [[ -s "$IN_TMP/portwatch_daily.parquet" && -f "$IN_TMP/disruptions.csv" ]] || {
+    echo "PortWatch fetch produced incomplete outputs"; exit 1
+  }
+  mv -f "$IN_TMP/portwatch_daily.parquet" "$OUT/inputs/portwatch_daily.parquet"
+  mv -f "$IN_TMP/disruptions.csv" "$OUT/inputs/disruptions.csv"
+  rm -rf "$IN_TMP"
+  GDACS_RANGE="$START $END"
+  if [[ ! -s "$OUT/inputs/gdacs.csv" || ! -f "$OUT/inputs/gdacs.range" || "$(cat "$OUT/inputs/gdacs.range")" != "$GDACS_RANGE" ]]; then
+    "$PY" tools/fetch_gdacs.py --start "$START" --end "$END" --out "$OUT/inputs/gdacs.csv.tmp" 2>&1 | tail -5
+    mv -f "$OUT/inputs/gdacs.csv.tmp" "$OUT/inputs/gdacs.csv"
+    printf '%s' "$GDACS_RANGE" > "$OUT/inputs/gdacs.range"
+  fi
   for STREAMS in "english,translated" "english"; do
     NAME=${STREAMS//,/+}
     CONFIG=$OUT/inputs/config_$NAME.yaml
@@ -40,10 +55,15 @@ c = load_config('$OUT/inputs/config.yaml'); c['streams'] = '$STREAMS'.split(',')
     FEATURES="$HDFS_BASE/backtest_${START}_${END}_$NAME"
     echo "== 1. score, streams $STREAMS"
     t=$(date +%s)
-    dataproc/submit.sh batch/score_spark.py --config "$CONFIG" \
+    LOG=$OUT/$NAME/score.log
+    mkdir -p "$OUT/$NAME"
+    if ! SPARK_SHUFFLE_PARTITIONS=${SPARK_SHUFFLE_PARTITIONS:-128} dataproc/submit.sh batch/score_spark.py --config "$CONFIG" \
       --events "hdfs://$HDFS_BASE/canonical/gdelt_events" --mentions "hdfs://$HDFS_BASE/canonical/gdelt_mentions" \
       --counts "hdfs://$HDFS_BASE/counts/gdelt_events" --disruptions $OUT/inputs/disruptions.csv \
-      --out "hdfs://$FEATURES" 2>&1 | grep -E "Error|Exception|Traceback" | grep -v GoogleCloudStorageImpl | head -5 || true
+      --out "hdfs://$FEATURES" > "$LOG" 2>&1; then
+      grep -E "Error|Exception|Traceback" "$LOG" | grep -v GoogleCloudStorageImpl | head -10 || tail -n 20 "$LOG"
+      exit 1
+    fi
     echo "score seconds: $(( $(date +%s) - t ))"
     echo "== 2. evaluate, streams $STREAMS"
     dataproc/submit.sh batch/evaluate_spark.py --config "$CONFIG" --batch-out "hdfs://$FEATURES" \
