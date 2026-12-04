@@ -67,7 +67,7 @@ v0 → v1 → v2 的演变和原因见 [findings_red_sea.md](findings_red_sea.zh
 | PySpark 的 `collect()` 按**本机时区**转换 timestamp，无视 Spark 会话时区，事件被提前 5 小时登记 | 同一测试中有 2,178 处不一致 | 时间以 epoch 秒或 UTC 字符串离开 Spark；`dataproc/submit.sh` 强制所有节点使用 UTC |
 | 批处理规则会用到之后的数据（见第 2 节） | 设计实时链路时逐条核对 | 规则 v2 |
 | 处理失败重跑时会丢数据：Kafka chunk 先标记为已处理、后处理 | 冒烟测试中的一次失败 | 处理完成后才标记 |
-| 真实 GDELT 数据：批次时间戳可能早于当前时间发布；翻译流常常延迟一小时以上；`lastupdate` 中列出的文件下载仍是 404；有的文件迟到几分钟 | 第一次接入真实数据（2026-12-03） | producer 严格按顺序发布，等所配置的流的文件都到齐；超过 45 分钟宽限期仍缺的文件记为 missing |
+| 真实 GDELT 数据：批次时间戳可能早于当前时间发布；翻译流常常延迟一小时以上；`lastupdate` 中列出的文件下载仍是 404；有的文件迟到几分钟 | 第一次接入真实数据（2026-12-03） | producer 严格按顺序发布，等所配置的流的文件都到齐；超过 45 分钟宽限期仍缺的文件记为 missing。2026-12-04 GDELT 连续跳过了 3 个英文事件文件，后面每个批次都被拖住 45 分钟，所以改为：GDELT 已经发布了更晚批次的同类文件时，只等 10 分钟 |
 | NYU HDFS 配额除了 500 GB 空间，还限制**文件数 30 万个** | Dataproc 环境检查 | 每个"流 × 日期"分区只写一个文件，8 年约 2.3 万个 |
 | NYU Dataproc 默认用 cluster 部署模式，每个任务只有 2 × 1 核 × 2 GB | 同上 | `submit.sh` 改用 client 模式，默认 4 × 2 核 × 4 GB，可以调整 |
 
@@ -82,6 +82,7 @@ v0 → v1 → v2 的演变和原因见 [findings_red_sea.md](findings_red_sea.zh
 | `test_spark_matches_pandas.py`（5 项） | Spark 批处理与 pandas 参考实现逐点一致：地点关联、incident 分组、56 万个分数点、alert、summary | 切片数据 |
 | `test_live_matches_batch.py`（3 项 × 2 种流设置） | 回放 36 天、3,456 个批次，经过 Kafka、Streaming、Redis、MongoDB，结果与批处理逐点一致；两条流和只用英文各跑一遍 | Docker 服务 |
 | `test_warm_start.py`（5 项 × 全部序列 / 实时子集） | "批处理到 12-05 + 快照 + 实时续跑"等于一次批处理跑完，同时验证规则只用 t 时刻之前的数据；存入 MongoDB、再由 `load_snapshot.py` 回放的快照，与直接写入的 Redis 内容完全相同；只存配置的序列 | Docker 服务 |
+| `test_producer_wait.py`（4 项） | 实时 producer 何时发出缺文件的批次：齐了立即发；GDELT 已经往前走时等 10 分钟；否则等 45 分钟 | 无（模拟 GDELT） |
 | `test_score_store.py`（3 项） | 按天存储的文档读回的值与写入完全一致，包括批处理发布和跨午夜的实时 15 分钟更新 | 本地 MongoDB |
 | `test_ingest.py`（3 项） | 分布式下载与切片读取的文件、行数相同；用全量 canonical 数据评分，与用切片候选数据评分逐点一致 | `RUN_NETWORK_TESTS=1` |
 | `test_streams.py`（3 项） | `streams: [english]` 时 pandas 与 Spark 仍逐点一致，且只用英文时的输入严格是两条流输入的子集；`test_live_matches_batch.py` 对两种设置各跑一遍 | 切片数据 |

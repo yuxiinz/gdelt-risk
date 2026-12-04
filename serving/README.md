@@ -5,7 +5,7 @@ English · [中文](README.zh.md)
 `api.py` (FastAPI) only reads data the pipeline already maintains; it computes nothing:
 - Redis: current ranking and alert push;
 - MongoDB (`RISK_MONGO`, e.g. Atlas): score history as day documents (`common/score_store.py`; z is derived on read), alerts, batch log;
-- PortWatch daily traffic for comparison.
+- PortWatch daily traffic for comparison: MongoDB `traffic` when the cluster published it there, else the `RISK_TRAFFIC` file.
 
 ```bash
 .venv/bin/python -m uvicorn serving.api:app --port 8000

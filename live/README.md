@@ -14,7 +14,7 @@ Pass `--config` with the scorer's config so both use the same streams (default w
 
 | Mode | Use |
 | --- | --- |
-| `live` | Polls `lastupdate.txt` and catches up **in order** from the last batch recorded in `--state`. A batch is published only when all files of the configured streams can be downloaded; a file still missing after `--grace-minutes` (default 45) is recorded as missing |
+| `live` | Polls `lastupdate.txt` and catches up **in order** from the last batch recorded in `--state`. A batch is published only when all files of the configured streams can be downloaded; a file still missing after `--grace-minutes` (default 45) is recorded as missing. Once GDELT has published the same kind of file for a later batch, the wait shortens to `--skip-grace-minutes` (default 10), so one skipped file no longer holds up every batch behind it |
 | `replay --start --end [--pace]` | Sends historical data from `--data` in the same message format, for demos and tests |
 
 ## Starting from the cluster's snapshot (Atlas)

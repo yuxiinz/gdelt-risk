@@ -120,6 +120,23 @@ def publish_alerts(alerts, db, version: str) -> int:
     return len(ops)
 
 
+def publish_traffic(path: str, db) -> int:
+    """PortWatch daily transits and disruption flags, one document per location and day (tiny)."""
+    from pymongo import ReplaceOne
+    frame = pd.read_parquet(path)
+    ops = []
+    for row in frame[["location_id", "date", "n_total", "smooth", "baseline", "disrupted"]].itertuples(index=False):
+        date = pd.Timestamp(row.date).to_pydatetime()
+        doc = {"location_id": row.location_id, "date": date, "n_total": score_store._value(row.n_total),
+               "smooth": score_store._value(row.smooth), "baseline": score_store._value(row.baseline),
+               "disrupted": bool(row.disrupted)}
+        ops.append(ReplaceOne({"_id": f"{row.location_id}|{date:%Y-%m-%d}"}, doc, upsert=True))
+    if ops:
+        db.traffic.bulk_write(ops, ordered=False)
+    db.traffic.create_index([("location_id", 1), ("date", 1)])
+    return len(ops)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", required=True)
@@ -134,6 +151,8 @@ def main() -> None:
     parser.add_argument("--mongo", default=os.environ.get("RISK_MONGO", "mongodb://localhost:27017"),
                         help="default: $RISK_MONGO, else local MongoDB")
     parser.add_argument("--mongo-db", default=os.environ.get("RISK_MONGO_DB", "gdelt_risk"))
+    parser.add_argument("--traffic", help="portwatch_daily.parquet from slice_red_sea/portwatch_labels.py; "
+                        "published to MongoDB `traffic` for the dashboard")
     args = parser.parse_args()
 
     config_text = Path(args.config).read_text(encoding="utf-8")
@@ -251,6 +270,7 @@ def main() -> None:
     alerts = (spark.read.parquet(f"{out}/alerts/rules_version={version}")
               .withColumn("time_epoch", F.col("time").cast("long")).drop("time").where(allowed))
     n_alerts = publish_alerts(alerts, db, version)
+    n_traffic = publish_traffic(args.traffic, db) if args.traffic else 0
 
     def final_armed(frame: pd.DataFrame) -> pd.DataFrame:
         armed = True
@@ -289,7 +309,7 @@ def main() -> None:
         where = (f"MongoDB snapshot {meta['sid']} ({meta['ops']} operations, {meta['bytes'] / 1e6:.1f} MB "
                  f"compressed, {meta['raw_bytes'] / 1e6:.1f} MB raw)")
     print(f"bootstrapped live state up to {until} into {where}: {len(series)} series per location, "
-          f"{n_days} score day-documents, {n_alerts} alerts", flush=True)
+          f"{n_days} score day-documents, {n_alerts} alerts, {n_traffic} PortWatch days", flush=True)
     spark.stop()
 
 

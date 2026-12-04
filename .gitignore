@@ -24,6 +24,7 @@ dataproc/env.tar.gz
 dataproc/*_report.txt
 dataproc/*_out/
 dataproc/config_*.yaml
+dataproc/publish_data/
 
 # Secrets
 .env

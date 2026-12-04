@@ -5,7 +5,7 @@
 `api.py`（FastAPI）只读取流水线已经维护好的数据，不做计算：
 - Redis：当前排名、alert 推送；
 - MongoDB（`RISK_MONGO`，例如 Atlas）：按天存储的分数历史（`common/score_store.py`，z 在读取时计算）、alert、批次日志；
-- PortWatch 日数据：作为对照。
+- PortWatch 日数据，作为对照：集群发布到 MongoDB `traffic` 时读那里，否则读 `RISK_TRAFFIC` 文件。
 
 ```bash
 .venv/bin/python -m uvicorn serving.api:app --port 8000

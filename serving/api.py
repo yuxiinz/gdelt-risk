@@ -145,11 +145,20 @@ def series(location: str, variant: str | None = None, signal: str | None = None,
 
 @app.get("/api/traffic")
 def traffic(location: str, days: int = Query(30, ge=1, le=3650), end: str | None = None):
-    """PortWatch daily transits (ground truth) for the same window, with disruption days."""
-    if not TRAFFIC_PATH.exists() or location not in LOCATIONS:
+    """PortWatch daily transits (ground truth) for the same window, with disruption days.
+    Read from MongoDB `traffic` when the cluster published it there, else from RISK_TRAFFIC."""
+    if location not in LOCATIONS:
         return {"points": []}
-    frame = pd.read_parquet(TRAFFIC_PATH)
-    frame = frame[frame["location_id"] == location]
+    docs = list(DB.traffic.find({"location_id": location}, {"_id": 0}))
+    if docs:
+        frame = pd.DataFrame(docs)
+    elif TRAFFIC_PATH.exists():
+        frame = pd.read_parquet(TRAFFIC_PATH)
+        frame = frame[frame["location_id"] == location]
+    else:
+        return {"points": []}
+    if frame.empty:
+        return {"points": []}
     stop = pd.Timestamp(end).normalize() if end else frame["date"].max()
     frame = frame[(frame["date"] > stop - pd.Timedelta(days=days)) & (frame["date"] <= stop)]
     return {"points": [clean({"time": d.to_pydatetime(), "transits": float(n), "smooth": float(s),

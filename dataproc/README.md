@@ -79,9 +79,10 @@ export RISK_MONGO='mongodb+srv://USER:PASSWORD@cluster0.n27g0fr.mongodb.net/'
 dataproc/run_publish.sh 2026-10-01 2026-12-02             # -> dataproc/publish_report.txt
 ```
 
+0. fetches PortWatch daily traffic from 10 weeks before the start to today and labels disruptions (the labels feed the evaluation, the traffic goes to the dashboard);
 1. downloads the period into the canonical layer (`SKIP_INGEST=1` reuses what is there);
 2. scores it with `live/config_live.yaml` (English only, four stored series);
-3. `bootstrap_live.py --target snapshot` writes the live state as of the end date, the score history and the alerts to Atlas.
+3. `bootstrap_live.py --target snapshot` writes the live state as of the end date, the score history, the alerts and the PortWatch traffic to Atlas.
 
 All writes run on the driver, i.e. on the master node. Atlas' Network Access list only needs the master's address, which the report prints. Then on the PC: `./live/run_live.sh atlas` ([live/README.md](../live/README.md)).
 

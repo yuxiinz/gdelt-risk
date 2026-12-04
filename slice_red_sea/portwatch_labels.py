@@ -111,7 +111,8 @@ def main() -> None:
             print(f"   {episode}")
     DATA.mkdir(exist_ok=True)
     pd.concat(frames, ignore_index=True).to_parquet(DATA / "portwatch_daily.parquet", index=False)
-    pd.DataFrame(episodes).to_csv(DATA / "disruptions.csv", index=False)
+    pd.DataFrame(episodes, columns=["location_id", "start", "end", "min_ratio", "days"]).to_csv(
+        DATA / "disruptions.csv", index=False)   # header even without episodes (scorers parse it)
 
 
 if __name__ == "__main__":

@@ -77,9 +77,10 @@ export RISK_MONGO='mongodb+srv://USER:PASSWORD@cluster0.n27g0fr.mongodb.net/'
 dataproc/run_publish.sh 2026-10-01 2026-12-02             # → dataproc/publish_report.txt
 ```
 
+0. 拉取从开始日前 10 周到今天的 PortWatch 日度流量并标注中断（标签用于评估，流量给 dashboard）；
 1. 把这段时间下载进 canonical 层（`SKIP_INGEST=1` 则复用已有数据）；
 2. 用 `live/config_live.yaml` 评分（只用英文流，存 4 条序列）；
-3. `bootstrap_live.py --target snapshot` 把截至结束日的实时状态、分数历史和 alert 写进 Atlas。
+3. `bootstrap_live.py --target snapshot` 把截至结束日的实时状态、分数历史、alert 和 PortWatch 流量写进 Atlas。
 
 所有写入都在 driver（即 master 节点）上进行，Atlas 的 Network Access 只需加入 master 的地址，报告里会打印出来。然后在 PC 上运行 `./live/run_live.sh atlas`（见 [live/README.md](../live/README.zh.md)）。
 

@@ -99,8 +99,12 @@ def publish_batch(producer: KafkaProducer, topic: str, stamp: str,
 #   * the translated stream lags the English one (lastupdate-translation at 05:00 vs 05:15);
 #   * a file listed in lastupdate can return 404 for a while, and some files arrive late
 #     (English events for 04:45 / 05:00 missing while their mentions were already there).
-# So a 404 is NOT "missing" until the batch is older than --grace-minutes. Batches are
-# published strictly in order; a batch waits until all four files are there or the grace
+# So a 404 is NOT "missing" until the batch is older than --grace-minutes. Exception (seen on
+# 2026-12-04: English events for 00:15, 00:30, 00:45 never appeared while 01:00 did): once
+# GDELT has published the same kind of file for a LATER batch, a file still absent after
+# --skip-grace-minutes is treated as skipped, so one gap no longer delays every batch behind it
+# by the full grace period. Late files are picked up anyway by the next batch run on the cluster.
+# Batches are published strictly in order; a batch waits until all four files are there or the grace
 # period has passed, then goes out with the still-absent files listed in `missing`.
 # With streams: [english] the translated files are never waited for.
 
@@ -113,8 +117,24 @@ def stamp_time(stamp: str) -> datetime:
     return datetime.strptime(stamp, STAMP_FORMAT).replace(tzinfo=timezone.utc)
 
 
-def try_batch(session: requests.Session, stamp: str, cache: dict, grace: timedelta, files: list):
-    """Fetch what is not cached yet. Returns the batch when complete or past grace, else None."""
+def moved_on(session: requests.Session, stamp: str, latest: str | None, job: tuple, cache: dict) -> bool:
+    """Has GDELT already published this kind of file (stream, table) for a later batch?
+    Checks the latest listed batch; a file found there is cached for when its turn comes."""
+    if latest is None or latest <= stamp:
+        return False
+    if (latest, job) not in cache:
+        frame = fetch_table(session, latest, job[1], job[2], EVENT_COLUMNS if job[2] == "export" else MENTION_COLUMNS)
+        if frame is None:
+            return False
+        cache[(latest, job)] = frame
+    return True
+
+
+def try_batch(session: requests.Session, stamp: str, cache: dict, grace: timedelta, files: list,
+              latest: str | None = None, skip_grace: timedelta | None = None):
+    """Fetch what is not cached yet. Returns (events, mentions, global_events, missing, reason)
+    when the batch is complete, past `grace`, or past `skip_grace` with GDELT already ahead for
+    every absent file; otherwise None (keep waiting)."""
     todo = [job for job in files if (stamp, job) not in cache]
     with ThreadPoolExecutor(4) as pool:
         frames = list(pool.map(lambda job: fetch_table(
@@ -123,9 +143,16 @@ def try_batch(session: requests.Session, stamp: str, cache: dict, grace: timedel
         if frame is not None:
             cache[(stamp, job)] = frame
     absent = [job for job in files if (stamp, job) not in cache]
-    overdue = datetime.now(timezone.utc) - stamp_time(stamp) > grace
-    if absent and not overdue:
-        return None
+    age = datetime.now(timezone.utc) - stamp_time(stamp)
+    reason = ""
+    if absent:
+        if age > grace:
+            reason = "grace period over"
+        elif (skip_grace is not None and age > skip_grace
+              and all(moved_on(session, stamp, latest, job, cache) for job in absent)):
+            reason = "GDELT already published a later batch"
+        else:
+            return None
     events, mentions, global_events = {}, {}, 0
     for stream, prefix, table in files:
         columns = EVENT_COLUMNS if table == "export" else MENTION_COLUMNS
@@ -135,7 +162,7 @@ def try_batch(session: requests.Session, stamp: str, cache: dict, grace: timedel
             global_events += len(frame)
         else:
             mentions[stream] = frame
-    return events, mentions, global_events, [f"{s}.{t}" for s, _, t in absent]
+    return events, mentions, global_events, [f"{s}.{t}" for s, _, t in absent], reason
 
 
 def run_live(args, producer, topic, streams: list[str]) -> None:
@@ -143,6 +170,7 @@ def run_live(args, producer, topic, streams: list[str]) -> None:
     state = Path(args.state)
     session = requests.Session()
     grace = timedelta(minutes=args.grace_minutes)
+    skip_grace = timedelta(minutes=args.skip_grace_minutes)
     cache: dict = {}
     while True:
         try:
@@ -150,17 +178,19 @@ def run_live(args, producer, topic, streams: list[str]) -> None:
             last = state.read_text().strip() if state.exists() else stamp_after(latest, -1)
             stamp = stamp_after(last)
             while stamp <= latest:
-                batch = try_batch(session, stamp, cache, grace, files)
+                batch = try_batch(session, stamp, cache, grace, files, latest, skip_grace)
                 if batch is None:
-                    print(f"{stamp}: waiting for files (not yet {args.grace_minutes} min old)", flush=True)
+                    print(f"{stamp}: waiting for files (GDELT not ahead yet, or under "
+                          f"{args.skip_grace_minutes} min old; at most {args.grace_minutes} min)", flush=True)
                     break
-                events, mentions, global_events, missing = batch
+                events, mentions, global_events, missing, reason = batch
                 sent = publish_batch(producer, topic, stamp, events, mentions, global_events, missing, streams)
                 state.parent.mkdir(parents=True, exist_ok=True)
                 state.write_text(stamp)
                 lag = (datetime.now(timezone.utc) - stamp_time(stamp)).total_seconds() / 60
                 print(f"{stamp}: {sent} rows, global {global_events}, missing {missing or '-'}, "
-                      f"published {lag:.0f} min after stamp", flush=True)
+                      f"published {lag:.0f} min after stamp"
+                      + (f" ({reason})" if reason else ""), flush=True)
                 stamp = stamp_after(stamp)
         except Exception as error:  # noqa: BLE001 - keep polling; the next loop resumes from state
             print(f"poll failed: {type(error).__name__}: {error}", flush=True)
@@ -211,6 +241,8 @@ def main() -> None:
     parser.add_argument("--poll-seconds", type=int, default=60)
     parser.add_argument("--grace-minutes", type=int, default=45,
                         help="live: how long to wait for a late file before recording it as missing")
+    parser.add_argument("--skip-grace-minutes", type=int, default=10,
+                        help="live: shorter wait once GDELT has published the same kind of file for a later batch")
     parser.add_argument("--data", default=str(ROOT / "slice_red_sea" / "data"), help="replay source")
     parser.add_argument("--start", help="replay start date (inclusive)")
     parser.add_argument("--end", help="replay end date (inclusive)")
