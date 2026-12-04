@@ -29,7 +29,7 @@ from stream import snapshot  # noqa: E402
 
 
 def load_snapshot(db, r, prefix: str, config_out: Path) -> dict:
-    """Download, verify, and atomically swap a snapshot from MongoDB into Redis, then write config."""
+    """Download, verify, and rollback-safely swap a snapshot from MongoDB into Redis, then write config."""
     meta = snapshot.load_meta(db)
     if meta is None:
         raise RuntimeError("no snapshot in MongoDB; run batch/bootstrap_live.py --target snapshot first")
@@ -40,30 +40,47 @@ def load_snapshot(db, r, prefix: str, config_out: Path) -> dict:
         raise RuntimeError(f"snapshot {meta['sid']} has {meta['ops']} operations but {len(ops)} were read")
 
     stage_prefix = f"__stage:{meta['sid']}:{prefix}"
-    for key in r.scan_iter(f"{stage_prefix}*", count=10000):
+    backup_prefix = f"__backup:{meta['sid']}:{prefix}"
+    for key in list(r.scan_iter(f"{stage_prefix}*", count=10000)) + list(r.scan_iter(f"{backup_prefix}*", count=10000)):
         r.delete(key)
+
+    def _key_str(k) -> str:
+        return k.decode() if isinstance(k, bytes) else str(k)
+
     try:
         snapshot.apply(r, stage_prefix, ops)
-        removed = 0
-        for key in r.scan_iter(f"{prefix}*", count=10000):
-            r.delete(key)
-            removed += 1
-        for key in r.scan_iter(f"{stage_prefix}*", count=10000):
-            key_str = key.decode() if isinstance(key, bytes) else str(key)
-            suffix = key_str[len(stage_prefix):]
-            r.rename(key, f"{prefix}{suffix}")
+        backed_up: list[tuple[str, str]] = []
+        swapped: list[str] = []
+        old_keys = [_key_str(k) for k in r.scan_iter(f"{prefix}*", count=10000)]
+        try:
+            for old_key in old_keys:
+                bak_key = f"{backup_prefix}{old_key[len(prefix):]}"
+                r.rename(old_key, bak_key)
+                backed_up.append((bak_key, old_key))
+            stage_keys = [_key_str(k) for k in r.scan_iter(f"{stage_prefix}*", count=10000)]
+            for stage_key in stage_keys:
+                dst_key = f"{prefix}{stage_key[len(stage_prefix):]}"
+                r.rename(stage_key, dst_key)
+                swapped.append(dst_key)
+            config_out.parent.mkdir(parents=True, exist_ok=True)
+            tmp_cfg = config_out.with_name(config_out.name + ".tmp")
+            tmp_cfg.write_text(meta["config_yaml"], encoding="utf-8")
+            tmp_cfg.replace(config_out)
+        except Exception:
+            for dst_key in swapped:
+                r.delete(dst_key)
+            for bak_key, old_key in backed_up:
+                r.rename(bak_key, old_key)
+            raise
+        for bak_key, _ in backed_up:
+            r.delete(bak_key)
     except Exception:
         for key in r.scan_iter(f"{stage_prefix}*", count=10000):
             r.delete(key)
         raise
-
-    config_out.parent.mkdir(parents=True, exist_ok=True)
-    tmp_cfg = config_out.with_name(config_out.name + ".tmp")
-    tmp_cfg.write_text(meta["config_yaml"], encoding="utf-8")
-    tmp_cfg.replace(config_out)
     print(f"loaded snapshot {meta['sid']} (created {meta['created_at']:%Y-%m-%d %H:%M} UTC, "
           f"{meta['bytes'] / 1e6:.1f} MB): {len(ops)} operations into {prefix}* "
-          f"(removed {removed} old keys) in {time.time() - began:.0f}s; config -> {config_out}", file=sys.stderr)
+          f"(replaced {len(old_keys)} old keys) in {time.time() - began:.0f}s; config -> {config_out}", file=sys.stderr)
     return meta
 
 

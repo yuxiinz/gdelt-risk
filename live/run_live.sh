@@ -117,49 +117,72 @@ PY
     echo "Kafka topic $TOPIC is absent; clearing stale Spark checkpoint and catching up from Redis done"
     rm -rf $RUN/checkpoint
   fi
-  LAST=$($PY - "$REDIS_URL" "$REDIS_PREFIX" "$RUN/last_stamp.txt" "$TOPIC_EXISTS" <<'PY'
-import sys, pathlib, redis
-r = redis.Redis.from_url(sys.argv[1], decode_responses=True)
-p = sys.argv[2]
-until = r.get(f"{p}bootstrap_until")
-done = r.smembers(f"{p}done")
-state_file = pathlib.Path(sys.argv[3])
-produced = state_file.read_text().strip() if (sys.argv[4] == "1" and state_file.exists()) else ""
-cands = {s for s in (done | {until, produced}) if s}
-print(max(cands) if until and cands else "")
-PY
-)
-  if [[ -z "$LAST" ]]; then
-    echo "the live state is not in Redis (e.g. after docker compose down -v); reload it: ./live/run_live.sh atlas"; exit 1
-  fi
-  if [[ "$TOPIC_EXISTS" == "1" ]]; then
-    $PY - "$KAFKA_BOOTSTRAP" "$TOPIC" "$REDIS_URL" "$REDIS_PREFIX" <<'PY'
-import json, sys, redis
+  LAST=$($PY - "$KAFKA_BOOTSTRAP" "$TOPIC" "$REDIS_URL" "$REDIS_PREFIX" "$RUN/last_stamp.txt" "$TOPIC_EXISTS" <<'PY'
+import json, pathlib, sys, redis
 from kafka import KafkaConsumer, TopicPartition
 from common.gdelt import stamp_after
+
 r = redis.Redis.from_url(sys.argv[3], decode_responses=True)
 p = sys.argv[4]
 until = r.get(f"{p}bootstrap_until")
+if not until:
+    sys.exit(0)
 done = r.smembers(f"{p}done")
-last_scored = max({s for s in (done | {until}) if s})
+# Walk contiguously from `until` so any unscored gap inside `done` stops recovery cleanly.
+last_contiguous = until
+while stamp_after(last_contiguous) in done:
+    last_contiguous = stamp_after(last_contiguous)
+max_done = max(done | {until})
+if max_done > last_contiguous:
+    sys.exit(f"GAP: contiguous scored history ends at {last_contiguous}, but later stamp {max_done} exists in Redis done")
+
+state_file = pathlib.Path(sys.argv[5])
+produced = state_file.read_text().strip() if state_file.exists() else ""
+topic_exists = sys.argv[6] == "1"
+if not topic_exists:
+    print(last_contiguous)
+    sys.exit(0)
+
 c = KafkaConsumer(bootstrap_servers=sys.argv[1], consumer_timeout_ms=3000, enable_auto_commit=False)
 tp = TopicPartition(sys.argv[2], 0)
 c.assign([tp])
 beg = c.beginning_offsets([tp]).get(tp, 0)
 end = c.end_offsets([tp]).get(tp, 0)
-if end > beg:
-    c.seek(tp, beg)
-    first = next(c, None)
-    if first is not None:
-        earliest_stamp = json.loads(first.value.decode("utf-8")).get("stamp", "")
-        expected_next = stamp_after(last_scored)
-        if earliest_stamp and earliest_stamp > expected_next:
-            c.close()
-            sys.exit(f"Kafka retention gap: last scored batch is {last_scored} (expected >= {expected_next}), "
-                     f"but earliest message remaining in {sys.argv[2]} is {earliest_stamp}. "
-                     f"Reload from a newer snapshot (`./live/run_live.sh atlas`) or replay from archive/GDELT.")
+if end <= beg:
+    c.close()
+    # Topic is empty: never advance producer past the last contiguously scored batch.
+    print(last_contiguous)
+    sys.exit(0)
+
+c.seek(tp, beg)
+first_msg = next(c, None)
+c.seek(tp, end - 1)
+last_msg = next(c, None)
 c.close()
+if first_msg is None or last_msg is None:
+    print(last_contiguous)
+    sys.exit(0)
+
+first_val = json.loads(first_msg.value.decode("utf-8"))
+earliest_stamp = first_val.get("stamp", "")
+expected_next = stamp_after(last_contiguous)
+if earliest_stamp > expected_next:
+    sys.exit(f"GAP: Kafka retention gap — last contiguous scored is {last_contiguous} (need >= {expected_next}), "
+             f"earliest message in {sys.argv[2]} is {earliest_stamp}. Reload snapshot (`./live/run_live.sh atlas`) or replay.")
+if earliest_stamp == expected_next and not (first_val.get("kind") == "events" and int(first_val.get("chunk", -1)) == 0):
+    sys.exit(f"GAP: partial first batch in {sys.argv[2]} for {expected_next} "
+             f"(earliest message is kind={first_val.get('kind')}, chunk={first_val.get('chunk')}). "
+             f"Reload snapshot (`./live/run_live.sh atlas`) or replay.")
+
+latest_in_kafka = json.loads(last_msg.value.decode("utf-8")).get("stamp", "")
+if produced and produced > last_contiguous and latest_in_kafka >= produced:
+    print(produced)
+else:
+    print(last_contiguous)
 PY
+) || { echo "$LAST" >&2; exit 1; }
+  if [[ -z "$LAST" ]]; then
+    echo "the live state is not in Redis (e.g. after docker compose down -v); reload it: ./live/run_live.sh atlas"; exit 1
   fi
   echo "resuming after $LAST"
   start_live "$LAST"
@@ -167,6 +190,9 @@ PY
 fi
 
 if [[ "$CMD" == "reset" ]]; then
+  for f in $RUN/scorer.pid $RUN/archiver.pid $RUN/producer.pid; do
+    if [[ -f $f ]] && kill -0 "$(cat "$f")" 2>/dev/null; then echo "already running; ./live/run_live.sh stop first"; exit 1; fi
+  done
   echo "resetting live state (Redis prefix $REDIS_PREFIX, Mongo db $MONGO_DB, topic $TOPIC)"
   $PY - "$REDIS_URL" "$REDIS_PREFIX" "$LOCAL_MONGO" "$MONGO_DB" "$KAFKA_BOOTSTRAP" "$TOPIC" <<'PY'
 import sys, redis
@@ -186,6 +212,9 @@ PY
 fi
 
 # local mode: explicit reset + batch + live start
+for f in $RUN/scorer.pid $RUN/archiver.pid $RUN/producer.pid; do
+  if [[ -f $f ]] && kill -0 "$(cat "$f")" 2>/dev/null; then echo "already running; ./live/run_live.sh stop first"; exit 1; fi
+done
 echo "resetting live state (Redis prefix $REDIS_PREFIX, Mongo db $MONGO_DB, topic $TOPIC)"
 $PY - "$REDIS_URL" "$REDIS_PREFIX" "$LOCAL_MONGO" "$MONGO_DB" "$KAFKA_BOOTSTRAP" "$TOPIC" <<'PY'
 import sys, redis

@@ -52,7 +52,28 @@ from common.gdelt import (EVENT_COLUMNS, EVENT_KEEP, MENTION_COLUMNS, MENTION_KE
                           STAMP_FORMAT, STREAMS, config_streams, fetch_table, latest_stamp, stamp_after)
 from common.score_store import DEFAULT_TOPIC_PREFIX  # noqa: E402
 
-CHUNK = 1500   # rows per message; keeps messages well under Kafka's 1 MB default
+CHUNK = 1500   # max rows per message
+MAX_CHUNK_BYTES = 1_500_000   # serialized JSON size budget well under Kafka's 4 MB max_request_size
+
+
+def _chunk_rows(rows: list[dict], max_rows: int = CHUNK, max_bytes: int = MAX_CHUNK_BYTES) -> list[list[dict]]:
+    """Split rows into chunks respecting both max row count and max serialized JSON payload size."""
+    if not rows:
+        return [[]]
+    chunks: list[list[dict]] = []
+    cur: list[dict] = []
+    cur_bytes = 0
+    for row in rows:
+        row_bytes = len(json.dumps(row).encode("utf-8")) + 2
+        if cur and (len(cur) >= max_rows or cur_bytes + row_bytes > max_bytes):
+            chunks.append(cur)
+            cur = []
+            cur_bytes = 0
+        cur.append(row)
+        cur_bytes += row_bytes
+    if cur:
+        chunks.append(cur)
+    return chunks
 
 
 def topic_name(prefix: str) -> str:
@@ -82,7 +103,7 @@ def publish_batch(producer: KafkaProducer, topic: str, stamp: str,
         futures = []
         for stream, frame in frames.items():
             rows = frame[keep].to_dict(orient="records")
-            chunks = [rows[i:i + CHUNK] for i in range(0, len(rows), CHUNK)] or [[]]
+            chunks = _chunk_rows(rows)
             for index, chunk in enumerate(chunks):
                 futures.append(producer.send(
                     topic, key=stamp.encode(),

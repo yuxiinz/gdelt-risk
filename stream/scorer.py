@@ -79,20 +79,29 @@ class Handler:
         self.locations = locations_frame(spark, config).cache()
         self.scored = 0
 
-    def chunks(self, frame: DataFrame, topic: str, fields: list[str]) -> tuple[DataFrame | None, dict[str, list[str]]]:
+    def chunks(self, frame: DataFrame, topic: str, fields: list[str]):
         parsed = (frame.where(F.col("kind") == topic)
                   .select(F.from_json("value", envelope(fields)).alias("m")).select("m.*"))
-        names = {f"{topic}|{r.stamp}|{r.stream}|{r.chunk}": r for r in parsed.select("stamp", "stream", "chunk").collect()}
+        all_rows = parsed.select("stamp", "stream", "chunk", "n_chunks").collect()
+        names = {f"{topic}|{r.stamp}|{r.stream}|{r.chunk}": r for r in all_rows}
+        meta_by_stamp: dict[str, dict[tuple[str, str], tuple[set[int], int | None]]] = defaultdict(dict)
+        for r in all_rows:
+            seen, exp = meta_by_stamp[r.stamp].get((topic, r.stream), (set(), None))
+            if r.chunk is not None:
+                seen.add(int(r.chunk))
+            if r.n_chunks is not None:
+                exp = int(r.n_chunks)
+            meta_by_stamp[r.stamp][(topic, r.stream)] = (seen, exp)
         fresh = [r for name, r in names.items() if not self.state.applied(name)]
         by_stamp: dict[str, list[str]] = defaultdict(list)
         for r in fresh:
             by_stamp[r.stamp].append(f"{topic}|{r.stamp}|{r.stream}|{r.chunk}")
         if not fresh:
-            return None, by_stamp
+            return None, by_stamp, meta_by_stamp
         keep = self.spark.createDataFrame([(r.stamp, r.stream, r.chunk) for r in fresh],
                                           "stamp string, stream string, chunk int")
         return (parsed.join(F.broadcast(keep), ["stamp", "stream", "chunk"])
-                .select("stamp", "stream", F.explode("rows").alias("r")).select("stamp", "stream", "r.*")), by_stamp
+                .select("stamp", "stream", F.explode("rows").alias("r")).select("stamp", "stream", "r.*")), by_stamp, meta_by_stamp
 
     def __call__(self, batch: DataFrame, batch_id: int) -> None:
         began = time.time()
@@ -100,7 +109,7 @@ class Handler:
                  .withColumn("kind", F.get_json_object("value", "$.kind")).cache())
 
         tied_by_stamp: dict[str, list] = defaultdict(list)
-        events, ev_chunks = self.chunks(frame, "events", EVENT_KEEP)
+        events, ev_chunks, ev_meta = self.chunks(frame, "events", EVENT_KEEP)
         if events is not None:
             prepared = prepare_events(events, self.rules)
             tied = assign_locations(prepared, self.locations, self.rules)
@@ -114,7 +123,7 @@ class Handler:
                 tied_by_stamp[row["stamp"]].append(row.asDict())
 
         mentions_by_stamp: dict[str, list] = defaultdict(list)
-        mentions, mn_chunks = self.chunks(frame, "mentions", MENTION_KEEP)
+        mentions, mn_chunks, mn_meta = self.chunks(frame, "mentions", MENTION_KEEP)
         if mentions is not None:
             mentions = mentions.select("stamp", F.col("GLOBALEVENTID").cast("long").alias("event_id"),
                                        F.col("MentionIdentifier").alias("url")).cache()
@@ -138,8 +147,12 @@ class Handler:
             markers[r.stamp] = r.global_events
         frame.unpersist()
 
-        for stamp in sorted(set(tied_by_stamp) | set(mentions_by_stamp) | set(markers) | set(ev_chunks) | set(mn_chunks)):
+        all_stamps = (set(tied_by_stamp) | set(mentions_by_stamp) | set(markers)
+                      | set(ev_chunks) | set(mn_chunks) | set(ev_meta) | set(mn_meta))
+        for stamp in sorted(all_stamps):
+            local_meta = {**ev_meta.get(stamp, {}), **mn_meta.get(stamp, {})}
             if stamp in markers:
+                self.state.verify_complete(stamp, self.streams, local_meta)
                 tied_rows, mention_rows = self.state.pop_staged(
                     stamp, tied_by_stamp.get(stamp, []), mentions_by_stamp.get(stamp, []))
                 self.state.apply_events(tied_rows)
@@ -148,7 +161,7 @@ class Handler:
                 self.state.clear_staged(stamp, [r["event_id"] for r in tied_rows])
                 self.scored += 1
             else:
-                self.state.stage_batch(stamp, tied_by_stamp.get(stamp, []), mentions_by_stamp.get(stamp, []))
+                self.state.stage_batch(stamp, tied_by_stamp.get(stamp, []), mentions_by_stamp.get(stamp, []), local_meta)
             # Mark each stamp's chunks applied immediately after staging or scoring succeeds.
             self.state.mark_applied(ev_chunks.get(stamp, []) + mn_chunks.get(stamp, []))
         print(f"micro-batch {batch_id}: {len(markers)} GDELT batches scored "
