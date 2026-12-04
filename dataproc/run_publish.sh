@@ -34,15 +34,13 @@ PW=dataproc/publish_data          # PortWatch traffic and labels for this period
   echo "$DRIVER_PY is missing pymongo; install pymongo dnspython or rebuild dataproc/env.tar.gz with requirements-cluster.txt"
   exit 1
 }
-$PY - "$BASE_CONFIG" "$START" "$END" "$CONFIG" <<'PY'
+"$DRIVER_PY" - "$BASE_CONFIG" "$START" "$END" "$CONFIG" <<'PY'
 import sys, yaml
-from datetime import date, timedelta
-sys.path.insert(0, '.'); from common.config import load_config
+from datetime import date
+sys.path.insert(0, '.'); from common.config import load_config; from common.portwatch import effective_portwatch_start
 c = load_config(sys.argv[1])
 c["period"]["start"], c["period"]["end"] = sys.argv[2], sys.argv[3]
-# traffic labels need baseline_weeks (or ~1 year for YoY locations) before the period; PortWatch lags ~1 week
-yoy = any(loc.get("disruption", {}).get("baseline_mode") == "yoy" for loc in c["locations"])
-c["period"]["portwatch_start"] = str(date.fromisoformat(sys.argv[2]) - timedelta(weeks=62 if yoy else 10))
+c["period"]["portwatch_start"] = effective_portwatch_start({**c, "period": {**c["period"], "portwatch_start": sys.argv[2]}})
 c["period"]["portwatch_end"] = str(date.today())
 yaml.safe_dump(c, open(sys.argv[4], "w"), sort_keys=False)
 PY
@@ -53,7 +51,7 @@ PY
   mkdir -p "$PW"
   PW_TMP=$(mktemp -d)
   trap 'rm -rf "$PW_TMP"' EXIT
-  RISK_CONFIG="$CONFIG" RISK_DATA="$PW_TMP" "$PY" common/portwatch.py > "$PW_TMP/pw.log" 2>&1
+  RISK_CONFIG="$CONFIG" RISK_DATA="$PW_TMP" "$DRIVER_PY" common/portwatch.py > "$PW_TMP/pw.log" 2>&1
   grep -vE "^\s+\{" "$PW_TMP/pw.log" || true
   [[ -s "$PW_TMP/portwatch_daily.parquet" && -f "$PW_TMP/disruptions.csv" ]] || {
     echo "PortWatch fetch produced incomplete outputs in $PW_TMP"; exit 1
@@ -66,7 +64,7 @@ PY
   else
     echo "== 1. ingest"
     t=$(date +%s)
-    if ! dataproc/submit.sh batch/ingest_spark.py --start "$START" --end "$END" --out "hdfs://$HDFS_BASE" > $PW/ingest.log 2>&1; then
+    if ! PY="$DRIVER_PY" dataproc/submit.sh batch/ingest_spark.py --start "$START" --end "$END" --out "hdfs://$HDFS_BASE" > $PW/ingest.log 2>&1; then
       tail -n 20 $PW/ingest.log; exit 1
     fi
     grep -E "files,|Error|Exception" $PW/ingest.log | grep -v GoogleCloudStorageImpl | sort -u || true
@@ -74,7 +72,7 @@ PY
   fi
   echo "== 2. score"
   t=$(date +%s)
-  if ! dataproc/submit.sh batch/score_spark.py --config "$CONFIG" \
+  if ! PY="$DRIVER_PY" dataproc/submit.sh batch/score_spark.py --config "$CONFIG" \
     --events "hdfs://$HDFS_BASE/canonical/gdelt_events" --mentions "hdfs://$HDFS_BASE/canonical/gdelt_mentions" \
     --counts "hdfs://$HDFS_BASE/counts/gdelt_events" --disruptions $PW/disruptions.csv \
     --out "hdfs://$FEATURES" > $PW/score.log 2>&1; then
@@ -86,7 +84,7 @@ PY
   t=$(date +%s)
   SINCE_ARGS=()
   [[ -n "$PUBLISH_SINCE" ]] && SINCE_ARGS=(--publish-since "$PUBLISH_SINCE")
-  if ! dataproc/submit.sh batch/bootstrap_live.py --config "$CONFIG" --target snapshot \
+  if ! PY="$DRIVER_PY" dataproc/submit.sh batch/bootstrap_live.py --config "$CONFIG" --target snapshot \
     --mongo-db "$MONGO_DB" "${SINCE_ARGS[@]}" \
     --batch-out "hdfs://$FEATURES" --mentions "hdfs://$HDFS_BASE/canonical/gdelt_mentions" \
     --counts "hdfs://$HDFS_BASE/counts/gdelt_events" --traffic $PW/portwatch_daily.parquet > $PW/publish.log 2>&1; then

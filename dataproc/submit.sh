@@ -16,5 +16,7 @@ ARGS=(--master "${SPARK_MASTER:-yarn}" --deploy-mode client --conf spark.sql.ses
 if [[ -f dataproc/env.tar.gz ]]; then
   ARGS+=(--archives dataproc/env.tar.gz#env --conf spark.pyspark.python=./env/bin/python
          --conf spark.pyspark.driver.python=dataproc/venv/bin/python)
+elif [[ -n "${PY:-}" ]]; then
+  ARGS+=(--conf "spark.pyspark.driver.python=$PY")
 fi
 exec env TZ=UTC spark-submit "${ARGS[@]}" "$@"

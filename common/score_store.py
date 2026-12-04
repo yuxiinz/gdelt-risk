@@ -159,7 +159,7 @@ def read_history(db, location_id: str, loc_variant: str, signal: str, since: dat
     """S_norm values and times of whole days in [since, until), for the live baseline."""
     query = {"location_id": location_id, "loc_variant": loc_variant, "signal": signal, "day": {"$lt": until}}
     if since is not None:
-        query["day"]["$gte"] = since
+        query["day"]["$gte"] = since.replace(hour=0, minute=0, second=0, microsecond=0)
     frame = _flatten(db[COLLECTION].find(query, {"location_id": 1, "loc_variant": 1, "signal": 1, "day": 1,
                                                  "S_norm": 1}).sort([("day", 1)]), ("S_norm",))
     return frame["S_norm"].to_numpy(dtype=float), frame["time"].to_numpy(dtype="datetime64[ns]")
@@ -175,7 +175,7 @@ def alert_id(alert: dict) -> str:
 def latest_point(db, location_id: str, loc_variant: str, signal: str) -> dict | None:
     """Most recent scored 15-minute point from MongoDB (fallback when Redis has no live state)."""
     query = {"location_id": location_id, "loc_variant": loc_variant, "signal": signal}
-    for doc in db[COLLECTION].find(query).sort([("day", -1)]).limit(2):
+    for doc in db[COLLECTION].find(query).sort([("day", -1)]).limit(14):
         mu, sigma = doc.get("mu"), doc.get("sigma")
         for slot in range(SLOTS - 1, -1, -1):
             s_norm = doc["S_norm"][slot]

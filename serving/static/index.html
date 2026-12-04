@@ -179,7 +179,11 @@ function rangeQuery() {
 const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const $ = id => document.getElementById(id);
 const fmt = (v, d = 1) => v == null || Number.isNaN(v) ? "–" : Number(v).toFixed(d);
-const fmtTime = s => s ? new Date(s).toISOString().slice(0, 16).replace("T", " ") + " UTC" : "–";
+const fmtTime = s => {
+  if (!s) return "–";
+  const iso = /[Z+-]\d{0,4}$/.test(s) ? s : s + "Z";
+  return new Date(iso).toISOString().slice(0, 16).replace("T", " ") + " UTC";
+};
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
 const api = path => fetch(path).then(r => r.json());
 

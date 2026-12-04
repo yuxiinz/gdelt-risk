@@ -146,7 +146,7 @@ def ranking():
         loc_since = None
         if cur:
             row.update({"z": _num(cur.get("z")), "level_pct": _num(cur.get("level_pct")),
-                        "n_events": int(float(cur.get("n_events", 0))), "time": cur.get("time")})
+                        "n_events": int(_num(cur.get("n_events")) or 0), "time": cur.get("time")})
             if cur.get("time"):
                 loc_since = datetime.fromisoformat(cur["time"])
         last = DB.alerts.find_one({"location_id": loc_id, **_primary()}, sort=[("time", -1)])
@@ -176,9 +176,12 @@ RESOLUTIONS = [(timedelta(days=730), "1D"), (timedelta(days=120), "6h"), (timede
 def _window(days: int, start: str | None, end: str | None, last: datetime | None):
     """(start, end) of a request: start / end dates (YYYY-MM-DD, end inclusive) if given, else the
     last `days` days up to `last`; days = 0 means everything."""
-    stop = datetime.fromisoformat(end) + timedelta(days=1) if end else None
-    if start:
-        return datetime.fromisoformat(start), stop
+    try:
+        stop = datetime.fromisoformat(end) + timedelta(days=1) if end else None
+        if start:
+            return datetime.fromisoformat(start), stop
+    except ValueError as err:
+        raise HTTPException(400, f"invalid date: {err}") from err
     if days == 0 or last is None:
         return None, stop
     return (stop or last) - timedelta(days=days), stop
@@ -235,8 +238,8 @@ def traffic(location: str, days: int = Query(30, ge=0, le=36500), start: str | N
     else:
         first = frame["date"].min() if days == 0 else stop - pd.Timedelta(days=days) + pd.Timedelta(days=1)
     frame = frame[(frame["date"] >= first) & (frame["date"] <= stop)].sort_values("date")
-    return {"points": [clean({"time": d.to_pydatetime(), "transits": float(n), "smooth": float(s),
-                              "baseline": float(b), "disrupted": bool(x)})
+    return {"points": [clean({"time": d.to_pydatetime(), "transits": _num(n), "smooth": _num(s),
+                              "baseline": _num(b), "disrupted": bool(x)})
                        for d, n, s, b, x in frame[["date", "n_total", "smooth", "baseline", "disrupted"]]
                        .itertuples(index=False)]}
 

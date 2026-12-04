@@ -13,21 +13,25 @@ cd "$(dirname "$0")/.."
 START=$1; END=$2
 BASE_CONFIG=${BASE_CONFIG:-live/config_live.yaml}
 HDFS_BASE=${HDFS_BASE:-/user/$USER/gdelt-risk}
-PY=${PY:-python3}
+if [[ -z "${PY:-}" && -f dataproc/env.tar.gz && -x dataproc/venv/bin/python ]]; then
+  PY=dataproc/venv/bin/python
+else
+  PY=${PY:-python3}
+fi
 OUT=dataproc/backtest
 mkdir -p $OUT/inputs
 {
   echo "== $(date -u)  backtest $START .. $END  locations from $BASE_CONFIG"
   echo "== 0. PortWatch labels and GDACS hazards"
-  $PY - "$BASE_CONFIG" "$START" "$END" "$OUT/inputs/config.yaml" <<'PY'
+  "$PY" - "$BASE_CONFIG" "$START" "$END" "$OUT/inputs/config.yaml" <<'PY'
 import sys
-from datetime import date, timedelta
+from datetime import date
 sys.path.insert(0, "."); from common.config import load_config, dump_config
+from common.portwatch import effective_portwatch_start
 c = load_config(sys.argv[1])
-yoy = any(loc.get("disruption", {}).get("baseline_mode") == "yoy" for loc in c["locations"])
 c["period"] = {"start": sys.argv[2], "end": sys.argv[3],
-               "portwatch_start": str(date.fromisoformat(sys.argv[2]) - timedelta(weeks=62 if yoy else 10)),
-               "portwatch_end": str(date.today())}
+               "portwatch_start": sys.argv[2], "portwatch_end": str(date.today())}
+c["period"]["portwatch_start"] = effective_portwatch_start(c)
 dump_config(c, sys.argv[4])
 PY
   IN_TMP=$(mktemp -d)

@@ -88,18 +88,24 @@ for SIZE in $SIZES; do
         paths=$($PY -c "
 import pandas as pd
 print(' '.join(f'$HDFS_BASE/canonical/gdelt_events/stream=$STREAM/dt={d:%Y-%m-%d}' for d in pd.date_range('$START', '$END')))")
+        # Individual outage days may legitimately have 0 rows (no dt= folder), so verify non-empty copy afterwards.
         hdfs dfs -get $paths $WORK/events_$SIZE/stream=$STREAM/ 2>/dev/null || true
       done
-      record subtask dask copy_to_local $SIZE 1 16 $(( $(date +%s) - t )) "" "$(du -sm $WORK/events_$SIZE | cut -f1)MB"
-      t=$(date +%s)
-      if $PY benchmark/subtask_dask.py --config $WORK/config.yaml --events $WORK/events_$SIZE --size $SIZE \
-            --out $WORK/dask_$SIZE.csv --workers 16 > $WORK/subtask_dask_$SIZE.log 2>&1; then
-        log=$(grep RESULT $WORK/subtask_dask_$SIZE.log || true)
-        record subtask dask local $SIZE 1 16 $(( $(date +%s) - t )) "$(echo "$log" | result_field seconds)" "$(echo "$log" | result_field rows)"
-        OUTS+=("dask=$WORK/dask_$SIZE.csv")
-      else
-        echo "   (failed, see $WORK/subtask_dask_$SIZE.log)" >&2
+      if [[ -z "$(find "$WORK/events_$SIZE" -name '*.parquet' -print -quit 2>/dev/null)" ]]; then
+        echo "   (failed: no Parquet files copied from HDFS for size $SIZE)" >&2
         FAILURES=$((FAILURES + 1))
+      else
+        record subtask dask copy_to_local $SIZE 1 16 $(( $(date +%s) - t )) "" "$(du -sm $WORK/events_$SIZE | cut -f1)MB"
+        t=$(date +%s)
+        if $PY benchmark/subtask_dask.py --config $WORK/config.yaml --events $WORK/events_$SIZE --size $SIZE \
+              --out $WORK/dask_$SIZE.csv --workers 16 > $WORK/subtask_dask_$SIZE.log 2>&1; then
+          log=$(grep RESULT $WORK/subtask_dask_$SIZE.log || true)
+          record subtask dask local $SIZE 1 16 $(( $(date +%s) - t )) "$(echo "$log" | result_field seconds)" "$(echo "$log" | result_field rows)"
+          OUTS+=("dask=$WORK/dask_$SIZE.csv")
+        else
+          echo "   (failed, see $WORK/subtask_dask_$SIZE.log)" >&2
+          FAILURES=$((FAILURES + 1))
+        fi
       fi
       rm -rf $WORK/events_$SIZE
     else

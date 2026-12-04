@@ -8,6 +8,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 KEYS = ["location_id", "day"]
@@ -30,11 +31,27 @@ def main() -> None:
     frames = {kind: read(kind, path) for kind, path in outputs.items()}
     (ref_kind, ref), failures = next(iter(frames.items())), 0
     for kind, frame in frames.items():
-        merged = ref.merge(frame, on=KEYS, how="outer", suffixes=("_ref", "_x"), indicator=True)
+        dups = int(frame.duplicated(KEYS).sum())
+        nans = int(frame[["n_events", "weight_sum"]].isna().any(axis=1).sum())
+        if dups or nans or len(frame) != len(ref):
+            missing = counts = weights = 0
+            if not dups and not int(ref.duplicated(KEYS).sum()):
+                merged = ref.merge(frame, on=KEYS, how="outer", suffixes=("_ref", "_x"), indicator=True)
+                missing = int((merged["_merge"] != "both").sum())
+                both = merged[merged["_merge"] == "both"]
+                counts = int((both["n_events_ref"] != both["n_events_x"]).sum())
+                weights = int((~np.isclose(both["weight_sum_ref"], both["weight_sum_x"],
+                                           rtol=0, atol=1e-6, equal_nan=False)).sum())
+            failures += 1
+            print(f"FAIL  {kind}: {len(frame)} rows (ref {len(ref)}, dups {dups}, nans {nans}); "
+                  f"vs {ref_kind}: {missing} rows on one side only, {counts} counts and {weights} weight sums differ")
+            continue
+        merged = ref.merge(frame, on=KEYS, how="outer", suffixes=("_ref", "_x"), indicator=True, validate="one_to_one")
         missing = int((merged["_merge"] != "both").sum())
         both = merged[merged["_merge"] == "both"]
         counts = int((both["n_events_ref"] != both["n_events_x"]).sum())
-        weights = int(((both["weight_sum_ref"] - both["weight_sum_x"]).abs() > 1e-6).sum())
+        weights = int((~np.isclose(both["weight_sum_ref"], both["weight_sum_x"],
+                                   rtol=0, atol=1e-6, equal_nan=False)).sum())
         ok = not (missing or counts or weights)
         failures += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {kind}: {len(frame)} rows; vs {ref_kind}: {missing} rows on one side only, "

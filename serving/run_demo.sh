@@ -35,6 +35,9 @@ case "${1:-}" in
 esac
 
 mkdir -p $RUN
+for f in $RUN/scorer.pid $RUN/producer.pid; do
+  if [[ -f $f ]] && kill -0 "$(cat "$f")" 2>/dev/null; then echo "demo already running; ./serving/run_demo.sh stop first"; exit 1; fi
+done
 $PY - "$DEMO_CONFIG" "$HISTORY_END" "$RUN/history.yaml" <<'PY'
 import sys, yaml
 sys.path.insert(0, '.'); from common.config import load_config

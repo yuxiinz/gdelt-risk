@@ -13,7 +13,7 @@ def main() -> None:
         out.write(f"{location_id}\t{day}\t{n}\t{round(total, 6)!r}\n")
 
     for line in sys.stdin:
-        k, value = line.rstrip("\n").split("\t")
+        k, value = line.rstrip("\r\n").split("\t")
         if k != key:
             if key is not None:
                 emit()

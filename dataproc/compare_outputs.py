@@ -73,13 +73,19 @@ def main() -> None:
     report("incident grouping", partition(pe) == partition(se))
 
     ss = read_spark(args.spark_out, "score_15min", version)
-    merged = ps.merge(ss, on=[*KEYS, "time"], how="outer", suffixes=("_pd", "_sp"), indicator=True)
-    report("same score points", (merged["_merge"] == "both").all(), f"{len(ps)} reference, {len(ss)} spark")
-    both = merged[merged["_merge"] == "both"]
-    for column in ("S", "n_events", "S_norm", "mu", "sigma", "z", "level_pct"):
-        x, y = both[f"{column}_pd"].to_numpy(float), both[f"{column}_sp"].to_numpy(float)
-        bad = ~np.isclose(x, y, rtol=1e-9, atol=1e-9, equal_nan=True)
-        report(f"score column {column}", not bad.any(), f"{bad.sum()} of {len(x)} differ")
+    ps_dups = int(ps.duplicated([*KEYS, "time"]).sum())
+    ss_dups = int(ss.duplicated([*KEYS, "time"]).sum())
+    if ps_dups or ss_dups:
+        report("same score points", False, f"duplicate keys: reference={ps_dups}, spark={ss_dups}")
+    else:
+        merged = ps.merge(ss, on=[*KEYS, "time"], how="outer", suffixes=("_pd", "_sp"), indicator=True,
+                          validate="one_to_one")
+        report("same score points", (merged["_merge"] == "both").all(), f"{len(ps)} reference, {len(ss)} spark")
+        both = merged[merged["_merge"] == "both"]
+        for column in ("S", "n_events", "S_norm", "mu", "sigma", "z", "level_pct"):
+            x, y = both[f"{column}_pd"].to_numpy(float), both[f"{column}_sp"].to_numpy(float)
+            bad = ~np.isclose(x, y, rtol=1e-9, atol=1e-9, equal_nan=True)
+            report(f"score column {column}", not bad.any(), f"{bad.sum()} of {len(x)} differ")
 
     sa = read_spark(args.spark_out, "alerts", version)
     a = set(map(tuple, pa[[*KEYS, "time"]].astype(str).to_numpy()))

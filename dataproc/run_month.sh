@@ -34,8 +34,14 @@ PY
   else
     echo "== 1. ingest"
     t=$(date +%s)
-    dataproc/submit.sh batch/ingest_spark.py --start "$START" --end "$END" --out "hdfs://$HDFS_BASE" 2>&1 \
-      | grep -E "files,|Error|Exception" | grep -v GoogleCloudStorageImpl | sort -u || true
+    INGEST_LOG=$(mktemp)
+    if ! dataproc/submit.sh batch/ingest_spark.py --start "$START" --end "$END" --out "hdfs://$HDFS_BASE" > "$INGEST_LOG" 2>&1; then
+      tail -n 20 "$INGEST_LOG"
+      rm -f "$INGEST_LOG"
+      exit 1
+    fi
+    grep -E "files,|Error|Exception" "$INGEST_LOG" | grep -v GoogleCloudStorageImpl | sort -u || true
+    rm -f "$INGEST_LOG"
     echo "ingest seconds: $(( $(date +%s) - t ))"
   fi
   hdfs dfs -du -s -h "$HDFS_BASE/canonical/gdelt_events" "$HDFS_BASE/canonical/gdelt_mentions"
