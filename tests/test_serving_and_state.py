@@ -52,6 +52,10 @@ class _FakeCollection:
                         return False
                     if "$nin" in v and val in v["$nin"]:
                         return False
+                    if "$ne" in v and val == v["$ne"]:
+                        return False
+                    if "$exists" in v and ((k in d) != bool(v["$exists"])):
+                        return False
                 elif val != v:
                     return False
             return True
@@ -96,26 +100,37 @@ class _FakeCollection:
     def replace_one(self, filt, doc, upsert=False):
         if self.fail_write:
             raise RuntimeError("transient Atlas error")
+        self.docs = [d for d in self.docs if d.get("_id") != filt.get("_id")]
+        self.docs.append({"_id": filt.get("_id"), **doc})
 
     def update_one(self, *args, **kwargs):
         if self.fail_write:
             raise RuntimeError("transient Atlas error")
+
+    def update_many(self, query, update):
+        if self.fail_write:
+            raise RuntimeError("transient Atlas error")
+        for d in self.find(query):
+            for k, v in update.get("$set", {}).items():
+                d[k] = v
 
     def estimated_document_count(self):
         return len(self.docs)
 
 
 class _FakeDB:
-    def __init__(self, scores=None, alerts=None, batches=None, fail_write=False):
+    def __init__(self, scores=None, alerts=None, batches=None, traffic=None, fail_write=False):
         self._cols = {
             score_store.COLLECTION: _FakeCollection(scores, fail_write=fail_write),
             "alerts": _FakeCollection(alerts, fail_write=fail_write),
             "batches": _FakeCollection(batches, fail_write=fail_write),
+            "traffic": _FakeCollection(traffic, fail_write=fail_write),
             "snapshot_meta": _FakeCollection(),
             "snapshot_chunks": _FakeCollection(),
         }
         self.alerts = self._cols["alerts"]
         self.batches = self._cols["batches"]
+        self.traffic = self._cols["traffic"]
         self.snapshot_meta = self._cols["snapshot_meta"]
         self.snapshot_chunks = self._cols["snapshot_chunks"]
 
@@ -323,10 +338,16 @@ def test_serving_api_meta_ranking_fallback_and_alerts_window(monkeypatch):
             {"location_id": "bab_el_mandeb", "loc_variant": "gazetteer", "signal": "incident",
              "time": datetime(2023, 6, 1, 0, 0), "z": 3.1},
         ],
+        traffic=[{"location_id": "bab_el_mandeb", "date": datetime(2024, 1, 1),
+                  "n_total": 10.0, "smooth": None, "baseline": None, "disrupted": False}],
     )
     monkeypatch.setattr(api, "DB", fake_db)
     monkeypatch.setattr(api, "_redis_hgetall", lambda _k: {})
     monkeypatch.setattr(api, "_redis_get", lambda _k: None)
+
+    tr = api.traffic(location="bab_el_mandeb", days=0, start=None, end=None)
+    assert tr["points"] == [{"time": "2024-01-01T00:00:00Z", "transits": 10.0, "smooth": None,
+                             "baseline": None, "disrupted": False}]
 
     meta = api.meta()
     assert all({"lat", "lon", "radius_km", "kind", "smooth_days"} <= set(loc) for loc in meta["locations"])
@@ -387,11 +408,14 @@ def test_livestate_history_cache_loads_once_and_invalidates_on_new_snapshot(tmp_
     r = _FakeRedis()
     r.set("t:bootstrap_until", "20230801234500")
     s1 = [1.0] * 96
-    db = _FakeDB(scores=[{
-        "location_id": "bab_el_mandeb", "loc_variant": "gazetteer", "signal": "incident",
-        "day": datetime(2023, 8, 1), "mu": 1.0, "sigma": 0.7, "S_norm": s1,
-        "level_pct": [50.0] * 96, "n_events": [1] * 96,
-    }])
+    db = _FakeDB(scores=[
+        {"location_id": "bab_el_mandeb", "loc_variant": "gazetteer", "signal": "incident",
+         "day": datetime(2023, 7, 1), "mu": 1.0, "sigma": 0.7, "S_norm": [100.0] * 96,
+         "level_pct": [99.0] * 96, "n_events": [9] * 96},
+        {"location_id": "bab_el_mandeb", "loc_variant": "gazetteer", "signal": "incident",
+         "day": datetime(2023, 8, 1), "mu": 1.0, "sigma": 0.7, "S_norm": s1,
+         "level_pct": [50.0] * 96, "n_events": [1] * 96},
+    ])
 
     calls = []
     orig_read = score_store.read_history
@@ -402,10 +426,11 @@ def test_livestate_history_cache_loads_once_and_invalidates_on_new_snapshot(tmp_
 
     monkeypatch.setattr(score_store, "read_history", tracked_read)
 
-    # First run: hits MongoDB once and populates local cache.
+    # First run: reads only from self.origin (ignoring pre-origin 2023-07-01) and caches locally.
     st1 = LiveState(cfg, r, db, prefix="t:", history_cache_dir=tmp_path)
     st1._day_stats(datetime(2023, 8, 2), ("bab_el_mandeb", "gazetteer", "incident"))
-    assert calls == [(None, datetime(2023, 8, 2))]
+    assert calls == [(datetime(2023, 8, 1), datetime(2023, 8, 2))]
+    assert (st1._history[("bab_el_mandeb", "gazetteer", "incident")][0] == 1.0).all()
 
     # Second run (same day, same snapshot): zero MongoDB history queries.
     st2 = LiveState(cfg, r, db, prefix="t:", history_cache_dir=tmp_path)
@@ -420,7 +445,7 @@ def test_livestate_history_cache_loads_once_and_invalidates_on_new_snapshot(tmp_
     r.set("t:bootstrap_until", "20230802234500")
     st3 = LiveState(cfg, r, db, prefix="t:", history_cache_dir=tmp_path)
     st3._day_stats(datetime(2023, 8, 3), ("bab_el_mandeb", "gazetteer", "incident"))
-    assert calls[-1] == (None, datetime(2023, 8, 3))
+    assert calls[-1] == (datetime(2023, 8, 1), datetime(2023, 8, 3))
 
 
 def test_archiver_writes_canonical_parquet_on_marker(tmp_path):
@@ -663,10 +688,214 @@ def test_bootstrap_live_rejects_out_of_range_publish_since_and_replace_mix(tmp_p
     cfg_path = tmp_path / "cfg.yaml"
     cfg_path.write_text(yaml.safe_dump(cfg))
 
-    for extra in (["--publish-since", "2026-10-01"], ["--publish-since", "2026-11-15", "--replace-version"]):
+    for extra in (["--publish-since", "2026-10-01"],
+                  ["--publish-since", "2026-11-15T12:00:00"],
+                  ["--publish-since", "2026-11-15", "--replace-version"]):
         monkeypatch.setattr(sys, "argv", [
             "bootstrap_live.py", "--config", str(cfg_path),
             "--batch-out", str(tmp_path), "--mentions", str(tmp_path), "--counts", str(tmp_path), *extra,
         ])
         with pytest.raises(SystemExit):
             bootstrap_live.main()
+
+
+def test_load_snapshot_rollback_on_rename_failure_and_concurrent_saves(tmp_path, monkeypatch):
+    import zlib
+    from live.load_snapshot import load_snapshot
+    from stream.snapshot import SnapshotSink
+
+    # 1. Rollback if second rename into live prefix fails.
+    r = _FakeRedis()
+    r.set("keep:bootstrap_until", "20230801234500")
+    r.sadd("keep:done", "20230801234500")
+    cfg_out = tmp_path / "live_cfg.yaml"
+    cfg_out.write_text("old: true\n")
+    chunk = zlib.compress(b'["set","bootstrap_until","20230802234500",null]\n'
+                          b'["set","bootstrap_id","new_sid",null]\n')
+    db = _FakeDB()
+    db.snapshot_meta.docs = [{
+        "_id": "current", "sid": "s2", "until": "20230802234500", "chunks": 1, "ops": 2,
+        "bytes": len(chunk), "created_at": datetime(2023, 8, 3), "config_yaml": "old: false\n",
+    }]
+    db.snapshot_chunks.docs = [{"_id": "s2:00000", "sid": "s2", "i": 0, "data": chunk}]
+
+    orig_rename = r.rename
+    live_renames = 0
+
+    def flaky_rename(old, new):
+        nonlocal live_renames
+        if new.startswith("keep:"):
+            live_renames += 1
+            if live_renames == 2:
+                raise RuntimeError("injected rename failure")
+        return orig_rename(old, new)
+
+    monkeypatch.setattr(r, "rename", flaky_rename)
+    with pytest.raises(RuntimeError, match="injected rename failure"):
+        load_snapshot(db, r, "keep:", cfg_out)
+    assert r.get("keep:bootstrap_until") == "20230801234500"
+    assert r.sismember("keep:done", "20230801234500")
+    assert cfg_out.read_text() == "old: true\n"
+    assert not r.scan_iter("__stage:*") and not r.scan_iter("__backup:*")
+
+    # 2. Overlapping SnapshotSink.save() must not wipe each other's chunks.
+    db2 = _FakeDB()
+    sa, sb = SnapshotSink(), SnapshotSink()
+    sa.add("set", "k", "a")
+    sb.add("set", "k", "b")
+    meta_a = sa.save(db2, "20230801234500", "a: 1\n")
+    meta_b = sb.save(db2, "20230802234500", "b: 2\n")
+    active_chunks = [c for c in db2.snapshot_chunks.docs if c["sid"] == meta_b["sid"]]
+    assert len(active_chunks) == meta_b["chunks"] and db2.snapshot_meta.docs[0]["sid"] == meta_b["sid"]
+    # Retired chunks of A are preserved during grace window for concurrent readers.
+    assert any(c["sid"] == meta_a["sid"] and "retired_at" in c for c in db2.snapshot_chunks.docs)
+
+
+def test_verify_complete_and_scoring_fingerprint():
+    from batch.bootstrap_live import scoring_fingerprint
+
+    cfg = load_config(ROOT / "slice_red_sea" / "config.yaml")
+    cfg["location_ids"] = ["bab_el_mandeb"]
+    cfg["locations"] = [loc for loc in cfg["locations"] if loc["id"] == "bab_el_mandeb"]
+    cfg["series"] = [["gazetteer", "incident"]]
+    r = _FakeRedis()
+    state = LiveState(cfg, r, _FakeDB(), prefix="c:")
+
+    # Marker alone without events/mentions chunks must fail completeness verification.
+    with pytest.raises(RuntimeError, match="incomplete Kafka batch"):
+        state.verify_complete("20230802000000", ["english"], {})
+
+    # Staged events + current micro-batch mentions passes verification cleanly.
+    state.stage_batch("20230802000000", [], [], {("events", "english"): ({0}, 1)})
+    state.verify_complete("20230802000000", ["english"], {("mentions", "english"): ({0}, 1)})
+
+    # Changing a location coordinate/radius must change scoring_fingerprint even when rules.version stays same.
+    fp1 = scoring_fingerprint(cfg, ["english"], [("gazetteer", "incident")])
+    cfg_moved = {**cfg, "locations": [{**cfg["locations"][0], "radius_km": cfg["locations"][0]["radius_km"] + 5}]}
+    fp2 = scoring_fingerprint(cfg_moved, ["english"], [("gazetteer", "incident")])
+    assert fp1 != fp2
+
+
+def test_livestate_gap_guard_and_utc_z_pubsub_and_config_replace_rollback(tmp_path, monkeypatch):
+    import json
+    import zlib
+    from pathlib import Path
+    from live.load_snapshot import load_snapshot
+
+    cfg = load_config(ROOT / "slice_red_sea" / "config.yaml")
+    cfg["location_ids"] = ["bab_el_mandeb"]
+    cfg["locations"] = [loc for loc in cfg["locations"] if loc["id"] == "bab_el_mandeb"]
+    cfg["series"] = [["gazetteer", "incident"]]
+    cfg["rules"] = {**cfg["rules"], "baseline_days": 1, "baseline_exclude_hours": 0, "alert_z": 1.0, "sigma_floor": 0.1}
+
+    r = _FakeRedis()
+    r.set("g:bootstrap_until", "20230801234500")
+    db = _FakeDB(scores=[
+        {"location_id": "bab_el_mandeb", "loc_variant": "gazetteer", "signal": "incident",
+         "day": datetime(2023, 8, 1), "mu": 0.0, "sigma": 0.1, "S_norm": [0.0] * 96,
+         "level_pct": [0.0] * 96, "n_events": [0] * 96},
+    ])
+    for b in range(96):
+        r.hset("g:global_rolling", str(b), "10.0")
+
+    st = LiveState(cfg, r, db, prefix="g:")
+    # Skipping 20230802000000 and jumping to 00:15 must fail loudly.
+    with pytest.raises(RuntimeError, match="missing batch 20230802000000"):
+        st.score("20230802001500", 10)
+    assert not r.sismember("g:done", "20230802001500")
+
+    # Scoring 00:00 with an alert must emit UTC 'Z' in the Redis pub/sub message.
+    st.r.hset("g:win:bab_el_mandeb|gazetteer|incident:96", "u1", "5")
+    st.r.hset("g:w:bab_el_mandeb|gazetteer|incident", "u1", "2.0")
+    st.r.sadd("g:evbin:bab_el_mandeb|gazetteer:96", "1", "2", "3")
+    st.score("20230802000000", 10)
+    assert r.published and json.loads(r.published[-1][1])["time"] == "2023-08-02T00:00:00Z"
+
+    # Config file replace failure in load_snapshot must also roll back Redis keys cleanly.
+    r2 = _FakeRedis()
+    r2.set("k:bootstrap_until", "20230801234500")
+    cfg_out = tmp_path / "cfg.yaml"
+    cfg_out.write_text("old: true\n")
+    chunk = zlib.compress(b'["set","bootstrap_until","20230802234500",null]\n')
+    db.snapshot_meta.docs = [{
+        "_id": "current", "sid": "s9", "until": "20230802234500", "chunks": 1, "ops": 1,
+        "bytes": len(chunk), "created_at": datetime(2023, 8, 3), "config_yaml": "new: true\n",
+    }]
+    db.snapshot_chunks.docs = [{"_id": "s9:00000", "sid": "s9", "i": 0, "data": chunk}]
+
+    orig_replace = Path.replace
+    def fail_cfg_replace(self, target):
+        if Path(target) == cfg_out:
+            raise OSError("disk full")
+        return orig_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", fail_cfg_replace)
+    with pytest.raises(OSError, match="disk full"):
+        load_snapshot(db, r2, "k:", cfg_out)
+    assert r2.get("k:bootstrap_until") == "20230801234500" and cfg_out.read_text() == "old: true\n"
+
+    # Bad ISO date in /api/series raises 400 HTTPException cleanly, and latest_point scans past >2 empty days.
+    import serving.api as api
+    from fastapi import HTTPException
+    monkeypatch.setattr(api, "DB", db)
+    with pytest.raises(HTTPException) as exc:
+        api.series(location="bab_el_mandeb", start="not-a-date", end=None)
+    assert exc.value.status_code == 400
+
+    empty_days = [
+        {"location_id": "bab_el_mandeb", "loc_variant": "gazetteer", "signal": "incident",
+         "day": datetime(2023, 8, d), "mu": 0.0, "sigma": 0.1, "S_norm": [None] * 96,
+         "level_pct": [None] * 96, "n_events": [None] * 96}
+        for d in (3, 4, 5)
+    ]
+    db[score_store.COLLECTION].docs.extend(empty_days)
+    pt2 = score_store.latest_point(db, "bab_el_mandeb", "gazetteer", "incident")
+    assert pt2 is not None and pt2["time"] == "2023-08-02T00:00:00"
+
+
+def test_bootstrap_live_legacy_fingerprint_and_empty_db_incremental_check(tmp_path, monkeypatch):
+    import yaml
+    from pymongo import MongoClient
+    from batch import bootstrap_live
+
+    cfg = load_config(ROOT / "slice_red_sea" / "config.yaml")
+    cfg["location_ids"] = ["bab_el_mandeb"]
+    cfg["locations"] = [loc for loc in cfg["locations"] if loc["id"] == "bab_el_mandeb"]
+    cfg["series"] = [["gazetteer", "incident"]]
+    cfg["period"] = {"start": "2026-11-01", "end": "2026-11-30"}
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(yaml.safe_dump(cfg))
+
+    legacy_cfg = {**cfg, "locations": [{**cfg["locations"][0], "radius_km": 999}]}
+    fake_db = _FakeDB()
+
+    class _FakeClient:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def __getitem__(self, _name):
+            return fake_db
+
+    monkeypatch.setattr(MongoClient, "__new__", classmethod(lambda cls, *a, **kw: _FakeClient()))
+
+    # Empty DB refuses --publish-since.
+    monkeypatch.setattr(sys, "argv", [
+        "bootstrap_live.py", "--target", "snapshot", "--config", str(cfg_path),
+        "--batch-out", str(tmp_path), "--mentions", str(tmp_path), "--counts", str(tmp_path),
+        "--publish-since", "2026-11-15",
+    ])
+    with pytest.raises(SystemExit):
+        bootstrap_live.main()
+
+    # Legacy snapshot without `config_fingerprint` still derives fingerprint from `config_yaml`.
+    fake_db.snapshot_meta.docs = [{
+        "_id": "current", "sid": "old", "until": "20261130234500", "rules_version": cfg["rules"]["version"],
+        "config_yaml": yaml.safe_dump(legacy_cfg),
+    }]
+    monkeypatch.setattr(sys, "argv", [
+        "bootstrap_live.py", "--target", "snapshot", "--config", str(cfg_path),
+        "--batch-out", str(tmp_path), "--mentions", str(tmp_path), "--counts", str(tmp_path),
+        "--publish-since", "2026-11-15",
+    ])
+    with pytest.raises(SystemExit):
+        bootstrap_live.main()

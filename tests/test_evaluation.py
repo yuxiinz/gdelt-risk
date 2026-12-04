@@ -222,6 +222,87 @@ def test_slice_score_main_handles_empty_events_cleanly(tmp_path, monkeypatch):
     assert (scores["S"] == 0.0).all() and (out_dir / "alerts.csv").exists()
 
 
+def test_evaluate_all_14d_window_independent_of_30d_window():
+    # Aug 1-2 excluded: 14d blind window ends Aug 17; 30d blind window covers Aug 20 disruption.
+    alerts = pd.DataFrame({"location_id": "x", "loc_variant": "circle", "signal": "incident", "rule": "z3",
+                           "time": pd.to_datetime(["2024-08-18"])})
+    disruptions = pd.DataFrame({"location_id": "x", "start": pd.to_datetime(["2024-08-20"]),
+                                "end": pd.to_datetime(["2024-08-25"])})
+    base_cfg = {**CFG, "exclude_periods": [{"start": "2024-08-01", "end": "2024-08-02"}], "random_trials": 5}
+    period = {"start": "2024-07-01", "end": "2024-09-10"}
+    m14, _, _ = ev.evaluate_all(alerts, disruptions, None, [LOC], [("circle", "incident")], ["z3"],
+                                period, {**base_cfg, "windows_days": [14]})
+    mboth, _, _ = ev.evaluate_all(alerts, disruptions, None, [LOC], [("circle", "incident")], ["z3"],
+                                  period, {**base_cfg, "windows_days": [14, 30]})
+    row_single = m14[(m14["location_id"] == "x") & (m14["split"] == "all")].iloc[0]
+    row_both = mboth[(mboth["location_id"] == "x") & (mboth["split"] == "all") & (mboth["window_days"] == 14)].iloc[0]
+    assert row_single["lead"] == 1 and row_single["false"] == 0
+    assert row_both["lead"] == row_single["lead"] and row_both["false"] == row_single["false"]
+    assert row_both["warned"] == row_single["warned"]
+
+
+def test_portwatch_zero_baseline_is_not_disruption():
+    from common.portwatch import label
+
+    dates = pd.date_range("2024-01-01", periods=90, freq="D")
+    frame = pd.DataFrame({"date": dates, "n_total": np.zeros(90, dtype=float)})
+    rules = {**load_config(ROOT / "slice_red_sea" / "config.yaml")["disruption"]}
+    out, episodes = label(frame, rules)
+    assert episodes == [] and not out["disrupted"].any()
+
+
+def test_fetch_gdacs_raises_on_http_error_body(monkeypatch):
+    import requests
+    from datetime import date
+    from tools import fetch_gdacs
+
+    class _BadResp:
+        text = '{"error": "service unavailable"}'
+
+        def raise_for_status(self):
+            raise requests.HTTPError("503 Service Unavailable")
+
+        def json(self):
+            return {"error": "service unavailable"}
+
+    class _FakeSess:
+        def get(self, *args, **kwargs):
+            return _BadResp()
+
+    monkeypatch.setattr(fetch_gdacs.time, "sleep", lambda _s: None)
+    with pytest.raises(requests.HTTPError):
+        fetch_gdacs.fetch_year(_FakeSess(), "TC", 2024, date(2024, 12, 31))
+
+
+def test_portwatch_missing_gap_not_merged_into_continuous_disruption():
+    from common.portwatch import label
+
+    dates = pd.date_range("2024-01-01", "2024-03-31", freq="D")
+    vals = np.full(len(dates), 100.0)
+    vals[(dates >= "2024-03-01") & (dates <= "2024-03-03")] = 10.0
+    vals[(dates >= "2024-03-22") & (dates <= "2024-03-31")] = 10.0
+    frame = pd.DataFrame({"date": dates, "n_total": vals})
+    # Drop March 4..21 (18 missing days > merge_gap_days=7).
+    frame = frame[(frame["date"] < "2024-03-04") | (frame["date"] > "2024-03-21")].reset_index(drop=True)
+    rules = {**load_config(ROOT / "slice_red_sea" / "config.yaml")["disruption"], "smooth_days": 1, "min_days": 2}
+    _, episodes = label(frame, rules)
+    assert len(episodes) == 2 and episodes[0]["end"].isoformat() == "2024-03-03"
+    assert episodes[1]["start"].isoformat() == "2024-03-22"
+
+
+def test_compare_subtask_rejects_duplicates_and_nans(tmp_path, monkeypatch):
+    from benchmark import compare_subtask
+
+    spark_csv = tmp_path / "spark.csv"
+    dask_csv = tmp_path / "dask.csv"
+    spark_csv.write_text("location_id,day,n_events,weight_sum\nhormuz,2024-01-01,2,3.0\n")
+    dask_csv.write_text("location_id,day,n_events,weight_sum\nhormuz,2024-01-01,2,3.0\nhormuz,2024-01-01,2,\n")
+    monkeypatch.setattr(sys, "argv", ["compare_subtask.py", f"spark={spark_csv}", f"dask={dask_csv}"])
+    with pytest.raises(SystemExit) as exc:
+        compare_subtask.main()
+    assert exc.value.code == 1
+
+
 def test_excluded_periods_drop_alerts_disruptions_and_days():
     """A data outage (evaluation.exclude_periods) removes its alerts, the disruptions whose warning
     window overlaps it, its days from the false-alarm denominator, and its time from the random baseline."""

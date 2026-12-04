@@ -122,3 +122,14 @@ def test_publish_batch_raises_on_failed_kafka_future():
     with pytest.raises(RuntimeError, match="broker error"):
         producer.publish_batch(p_mk, "gdelt.batches", "20240101000000", {"english": ev}, {"english": mn}, 1, [], ["english"])
     assert p_mk.sent[-1] == "marker"
+
+
+def test_chunk_rows_splits_oversized_messages_by_byte_budget():
+    import json
+
+    big_url = "https://example.com/" + ("x" * 2800)
+    rows = [{"GLOBALEVENTID": str(i), "MentionIdentifier": big_url} for i in range(60)]
+    chunks = producer._chunk_rows(rows, max_rows=1500, max_bytes=50_000)
+    assert len(chunks) > 1
+    assert sum(len(c) for c in chunks) == 60
+    assert all(len(json.dumps(c).encode("utf-8")) <= 50_200 for c in chunks)
