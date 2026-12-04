@@ -16,6 +16,11 @@ evaluation:
   rule_variants:                  # alert rules compared on the same scores
     z3: {}                                    # the live rule
     z3_level90: {alert_min_level: 90}         # candidate: also long-run level >= 90%
+  # Periods left out of the evaluation (inclusive dates): no GDELT data, then the 28-day baseline
+  # recovering from it. Alerts in them are not counted, nor disruptions whose warning window
+  # overlaps them, and the random baseline does not sample them.
+  exclude_periods:
+    - {start: "2025-06-14", end: "2025-07-30", reason: "GDELT outage 2025-06-14 17:00 to 2025-07-02 02:30 UTC (every file missing upstream), plus 28 days of baseline recovery"}
   random_trials: 200              # random-alert baseline
   random_seed: 7
   hazard_window_days: [2, 3]      # a GDACS hazard explains alerts from 2 days before to 3 after it

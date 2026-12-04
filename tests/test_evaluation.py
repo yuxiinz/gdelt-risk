@@ -220,3 +220,34 @@ def test_slice_score_main_handles_empty_events_cleanly(tmp_path, monkeypatch):
     scores = pd.read_parquet(out_dir / "scores.parquet")
     assert len(scores) == len(cfg["locations"]) * 4 * 3 * 96
     assert (scores["S"] == 0.0).all() and (out_dir / "alerts.csv").exists()
+
+
+def test_excluded_periods_drop_alerts_disruptions_and_days():
+    """A data outage (evaluation.exclude_periods) removes its alerts, the disruptions whose warning
+    window overlaps it, its days from the false-alarm denominator, and its time from the random baseline."""
+    cfg = {**CFG, "splits": {}, "windows_days": [30], "random_trials": 50,
+           "exclude_periods": [{"start": "2024-06-01", "end": "2024-06-30"}]}
+    alerts = pd.DataFrame({"location_id": "x", "loc_variant": "circle", "signal": "incident", "rule": "z3",
+                           "time": pd.to_datetime(["2024-03-01", "2024-06-15", "2024-07-10", "2024-09-20"])})
+    disruptions = pd.DataFrame({"location_id": "x",
+                                "start": pd.to_datetime(["2024-07-15", "2024-10-01"]),   # first: window hits June
+                                "end": pd.to_datetime(["2024-07-20", "2024-10-05"])})
+    base = {**cfg, "exclude_periods": []}
+    full, _, _ = ev.evaluate_all(alerts, disruptions, None, [LOC], [("circle", "incident")], ["z3"], PERIOD, base)
+    cut, classified, warned = ev.evaluate_all(alerts, disruptions, None, [LOC], [("circle", "incident")], ["z3"],
+                                              PERIOD, cfg)
+    full, cut = full[full["location_id"] == "x"].iloc[0], cut[cut["location_id"] == "x"].iloc[0]
+    assert (full["alerts"], full["disruptions"]) == (4, 2)
+    assert (cut["alerts"], cut["disruptions"]) == (3, 1)                 # June alert and July disruption gone
+    assert cut["region_days"] == pytest.approx(full["region_days"] - 30)
+    assert "2024-06-15" not in classified["time"].astype(str).str[:10].tolist()
+    assert warned["start"].astype(str).str[:10].tolist() == ["2024-10-01"]
+
+
+def test_random_baseline_never_samples_excluded_time():
+    pieces = ev.segments(*ns("2024-01-01", "2024-03-01"), [tuple(ns("2024-01-20", "2024-02-10"))])
+    assert len(pieces) == 2 and pieces[0][1] == ns("2024-01-20")[0] and pieces[1][0] == ns("2024-02-10")[0]
+    starts, ends = ns("2024-01-25"), ns("2024-01-27")       # inside the gap: random alerts cannot be "during"
+    expected = ev.random_expectation(20, pieces, starts, ends, np.zeros(0, "int64"), np.zeros(0, "int64"), 1,
+                                     {**CFG, "random_trials": 100}, np.random.default_rng(3))
+    assert expected["during"] == 0

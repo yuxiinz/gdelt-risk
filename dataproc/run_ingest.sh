@@ -14,9 +14,12 @@ START=$1; END=$2
 HDFS_BASE=${HDFS_BASE:-/user/$USER/gdelt-risk}
 PY=${PY:-python3}
 OUT=dataproc/ingest_report.txt
-# Work list: every day missing from the canonical layer (events and mentions, both streams),
-# as ranges of consecutive days within one month. A month that is complete is never re-downloaded;
-# days missing in the middle of a month are found too.
+# Work list: every day never downloaded, as ranges of consecutive days within one month. A day
+# counts as downloaded when the per-file counts table has it for events and mentions, both streams:
+# that includes days whose files GDELT itself lacks (e.g. its 2025-06-14..07-02 outage), which have
+# counts but no canonical data and must not be retried on every run. Days missing in the middle of
+# a month are found too. Files that failed after retries show in the log ("N failed"); re-run that
+# range with batch/ingest_spark.py directly.
 mapfile -t MONTHS < <($PY - "$START" "$END" "$HDFS_BASE" <<'PY'
 import re, subprocess, sys
 from datetime import date, timedelta
@@ -25,7 +28,7 @@ want = {start + timedelta(days=i) for i in range((end - start).days + 1)}
 have = None
 for table in ("gdelt_events", "gdelt_mentions"):
     for stream in ("english", "translated"):
-        listing = subprocess.run(["hdfs", "dfs", "-ls", f"{base}/canonical/{table}/stream={stream}"],
+        listing = subprocess.run(["hdfs", "dfs", "-ls", f"{base}/counts/{table}/stream={stream}"],
                                  capture_output=True, text=True).stdout
         days = {date.fromisoformat(d) for d in re.findall(r"dt=(\d{4}-\d{2}-\d{2})$", listing, re.M)}
         have = days if have is None else have & days
@@ -37,7 +40,7 @@ for day in sorted(want - have):
         ranges.append([day, day])
 for first, last in ranges:
     print(first, last)
-print(f"{len(want - have)} of {len(want)} days missing", file=sys.stderr)
+print(f"{len(want - have)} of {len(want)} days not downloaded yet", file=sys.stderr)
 PY
 )
 echo "== $(date -u)  ingest $START .. $END in ${#MONTHS[@]} jobs (missing days only)  (executors ${SPARK_EXECUTORS:-4} x ${SPARK_EXECUTOR_CORES:-2})" | tee -a "$OUT"

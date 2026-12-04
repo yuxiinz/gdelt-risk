@@ -109,14 +109,40 @@ def ratios(c: dict, region_days: float) -> dict:
             "false_per_30d": round(30 * c["false"] / region_days, 2) if region_days else None}
 
 
-def random_expectation(n_alerts: int, region: tuple[int, int], starts, ends, h_starts, h_ends,
+def segments(lo: int, hi: int, excluded: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """[lo, hi) minus the excluded intervals, as sorted [start, end) pieces (int64 ns)."""
+    pieces = [(lo, hi)]
+    for ex_lo, ex_hi in excluded:
+        pieces = [p for a, b in pieces for p in ((a, min(b, ex_lo)), (max(a, ex_hi), b)) if p[1] > p[0]]
+    return pieces
+
+
+def in_segments(times: np.ndarray, pieces: list[tuple[int, int]]) -> np.ndarray:
+    mask = np.zeros(len(times), dtype=bool)
+    for a, b in pieces:
+        mask |= (times >= a) & (times < b)
+    return mask
+
+
+def excluded_periods(cfg: dict) -> list[tuple[int, int]]:
+    """Config evaluation.exclude_periods ({start, end} inclusive dates) as int64 ns [start, end + 1 day)."""
+    return [(int(pd.Timestamp(p["start"]).value), int((pd.Timestamp(p["end"]) + pd.Timedelta(days=1)).value))
+            for p in cfg.get("exclude_periods", [])]
+
+
+def random_expectation(n_alerts: int, region, starts, ends, h_starts, h_ends,
                        window_days: float, cfg: dict, rng: np.random.Generator,
                        ongoing_starts=None, ongoing_ends=None) -> dict:
-    """Expected counts for n_alerts alerts at uniformly random times in the region."""
+    """Expected counts for n_alerts alerts at uniformly random times in the region: one [lo, hi)
+    interval, or a list of pieces (the region minus excluded periods)."""
+    pieces = [region] if isinstance(region, tuple) else list(region)
+    offsets = np.cumsum([0] + [b - a for a, b in pieces])
     trials = cfg["random_trials"]
     totals = dict.fromkeys(COUNT_KEYS, 0.0)
     for _ in range(trials):
-        times = np.sort(rng.integers(region[0], region[1], size=n_alerts))
+        u = rng.integers(0, offsets[-1], size=n_alerts) if offsets[-1] > 0 else np.zeros(0, "int64")
+        piece = np.searchsorted(offsets, u, side="right") - 1
+        times = np.sort(np.array([pieces[i][0] for i in piece], dtype="int64") + (u - offsets[piece]))
         classes = classify(times, starts, ends, h_starts, h_ends, window_days, cfg,
                            ongoing_starts=ongoing_starts, ongoing_ends=ongoing_ends)
         warned = warnings(times, starts, window_days, cfg)["warned"].to_numpy() if len(starts) else np.zeros(0)
@@ -146,6 +172,10 @@ def evaluate_all(alerts: pd.DataFrame, disruptions: pd.DataFrame, hazards: pd.Da
     location (plus location_id "ALL", pooled) x variant x signal x rule x split x window."""
     rng = np.random.default_rng(cfg["random_seed"])
     regions = split_regions(period, cfg)
+    excluded = excluded_periods(cfg)
+    # A disruption whose warning window overlaps an excluded period could not have been warned
+    # (no news then), so it is not counted either.
+    blind = [(lo, hi + int(max(cfg["windows_days"]) * DAY_NS)) for lo, hi in excluded]
     alerts = alerts.copy()
     alerts["t"] = _ns(alerts["time"])
     rows, classified, warned_rows = [], [], []
@@ -160,21 +190,22 @@ def evaluate_all(alerts: pd.DataFrame, disruptions: pd.DataFrame, hazards: pd.Da
             mine = alerts[(alerts["location_id"] == loc_id) & (alerts["loc_variant"] == variant)
                           & (alerts["signal"] == signal) & (alerts["rule"] == rule)].sort_values("t")
             for split, (lo, hi) in regions.items():
+                pieces = segments(lo, hi, excluded)
                 times = mine["t"].to_numpy()
-                times = times[(times >= lo) & (times < hi)]
-                in_split = (d_start >= lo) & (d_start < hi)
+                times = times[in_segments(times, pieces)]
+                in_split = (d_start >= lo) & (d_start < hi) & ~in_segments(d_start, blind)
                 starts, ends = d_start[in_split], d_end[in_split]
                 # Disruptions that started earlier and remain active inside [lo, hi) still explain
                 # ongoing ("during") alerts, without leaking future onsets into `starts`.
                 ongoing = (d_start < hi) & (d_end + DAY_NS >= lo)
                 o_starts, o_ends = d_start[ongoing], d_end[ongoing]
-                region_days = (hi - lo) / DAY_NS
+                region_days = sum(b - a for a, b in pieces) / DAY_NS
                 for window in cfg["windows_days"]:
                     classes = classify(times, starts, ends, h_start, h_end, window, cfg,
                                        ongoing_starts=o_starts, ongoing_ends=o_ends)
                     warn = warnings(times, starts, window, cfg)
                     c = counts(classes, warn["warned"].to_numpy())
-                    rand = random_expectation(len(times), (lo, hi), starts, ends, h_start, h_end, window, cfg, rng,
+                    rand = random_expectation(len(times), pieces, starts, ends, h_start, h_end, window, cfg, rng,
                                               ongoing_starts=o_starts, ongoing_ends=o_ends)
                     key = {"location_id": loc_id, "loc_variant": variant, "signal": signal, "rule": rule,
                            "split": split, "window_days": window}

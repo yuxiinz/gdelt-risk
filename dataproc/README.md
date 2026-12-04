@@ -80,6 +80,8 @@ tail -f ~/ingest.log
 
 Measured on 2022 with 8 × 4 cores: about 400 s per month (0 failures; a few batches missing upstream). Five years is about 6.5 hours, about 55 GB and 15,000 files. End at yesterday: today's GDELT is not complete yet. Scoring and publishing the full history waits until the locations and rules are final, since both change the scores.
 
+**Result on 2026-12-04: complete.** 2022-01-01 to 2026-12-03 is in HDFS: 17.2 GB of events and 28.7 GB of mentions, 15.7k files. 1,781 of the 1,798 days have data. **GDELT itself has no files from about 2025-06-14 17:00 to 2025-07-02 02:30 UTC** (every 15-minute file returns 404 upstream). Those days are recorded as missing and not retried, and the evaluation leaves out the outage plus the 28 days of baseline recovery after it (`exclude_periods` in `common/rules.yaml`).
+
 ## Backtest (after the full history and the gazetteer)
 
 ```bash
