@@ -23,7 +23,9 @@
 | dashboard（FastAPI + SSE 推送） | ✅ | 地点排名、z、长期水平、PortWatch 对照、alert 证据 |
 | 接入真实 GDELT 实时数据 | ✅ | 2026-12-03 运行；处理了翻译流延迟和迟到文件 |
 | NYU Dataproc：环境检查、2 天端到端 | ✅ | YARN 与 local 模式结果逐点一致 |
-| NYU Dataproc：两个月真实数据 | 🔄 运行中 | `run_month.sh 2023-11-01 2023-12-31`，与本机预期结果比较 |
+| NYU Dataproc：两个月真实数据 | ✅ | `run_month.sh 2023-11-01 2023-12-31`：用 8 × 4 核 607 秒下载 23,424 个文件、4,400 万行；每个分数点和 alert 都与本机 pandas 参考结果一致 |
+| 实时层只用英文流（`streams`） | ✅ | 实时配置不再等翻译流；案例研究中只用英文提前量不变 |
+| 交接：集群 → MongoDB Atlas → PC | 🔄 | `dataproc/run_publish.sh` 与 `./live/run_live.sh atlas` 已写好并在本机测试通过（快照路径与直接写入的 Redis 状态完全相同）；尚未实际运行。PC 和 Dataproc master 都能连上 Atlas |
 
 **待做**（按优先级）：
 
@@ -31,7 +33,7 @@
 2. 在 Dataproc 上导入全量历史（2019 年至今约 87 GB，配额 500 GB、30 万个文件）。
 3. 全量回测与指标：event precision（GDACS、PortWatch disruption events）、impact precision、recall、按事件类型的 lead time；随机报警和朴素计数两个对照组；候选规则"z 加长期水平"用留出期验证。
 4. 基准测试：1%、10%、100% 数据量，单机与集群，Spark 与 MapReduce 与 Dask。
-5. 云上 MongoDB：增加"只写主序列"选项；检查课程提供的账号（`serving/check_mongo.py`）。
+5. 实际运行交接：集群把最近两个月发布到 Atlas，PC 接着实时运行（即完整的端到端 MVP）。
 6. 每晚批处理加快照的自动化，用来补上迟到的 GDELT 文件。
 7. 可选：GKG 标题、embedding、语义搜索。
 
@@ -118,7 +120,7 @@ RISK_CONFIG=live/config_live.yaml RISK_TRAFFIC=live/data/portwatch_daily.parquet
 
 ### 6. NYU Dataproc
 
-见 [dataproc/README.md](dataproc/README.zh.md)：环境检查 → 2 天端到端 → 两个月真实数据。代码通过 `git clone` 上集群。
+见 [dataproc/README.md](dataproc/README.zh.md)：环境检查 → 2 天端到端 → 两个月真实数据 → 发布到 Atlas。代码通过 `git clone` 上集群。
 
 ## 数据来源
 

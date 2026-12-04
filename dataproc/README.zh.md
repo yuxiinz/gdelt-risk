@@ -65,7 +65,27 @@ SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_month.sh 2023-11-01 2023-1
 
 下载主要是在等网络，所以临时多要一些 executor 会更快。重跑同一区间只覆盖对应日期的分区。加 `SKIP_INGEST=1` 可以跳过下载，直接对 HDFS 里已有的数据重新评分。
 
-**状态：** 2026-12-03 下载完成（8 × 4 核）：每张表 11,712 个文件，事件 1,189 万行、报道 3,217 万行，上游缺 9 批，0 失败，用时 607 秒；HDFS 中事件 0.67 GB、报道 1.2 GB。第一次比较发现参考结果少了 90 条 Suez 事件，原因是案例研究的下载框止于东经 32°（见 [findings](../docs/findings_red_sea.zh.md)）。放宽框并重建预期结果后，本机 Spark 与之完全一致；集群上的比较待重跑。
+**2026-12-03 结果：通过。** 用 8 × 4 核下载：每张表 11,712 个文件，事件 1,189 万行、报道 3,217 万行，上游缺 9 批，0 失败，用时 607 秒；HDFS 中事件 0.67 GB、报道 1.2 GB。评分与 pandas 参考结果逐点一致：36,391 条地点关联、140,544 个分数点、136 条 alert。（第一次比较发现的是*参考结果*少了 90 条 Suez 事件：案例研究的下载框止于东经 32°。下载框已放宽、预期结果已重建，见 [findings](../docs/findings_red_sea.zh.md)。）
+
+## 第 4 步：发布到 MongoDB Atlas，供实时层使用
+
+实时层在 PC 上，集群连不到它；两边通过 MongoDB Atlas 交接（见 [docs/design.md](../docs/design.zh.md) 第 6 节）。
+
+```bash
+python3 -m pip install --user pymongo dnspython          # 只需一次
+export RISK_MONGO='mongodb+srv://USER:PASSWORD@cluster0.n27g0fr.mongodb.net/'
+dataproc/run_publish.sh 2026-10-01 2026-12-02             # → dataproc/publish_report.txt
+```
+
+1. 把这段时间下载进 canonical 层（`SKIP_INGEST=1` 则复用已有数据）；
+2. 用 `live/config_live.yaml` 评分（只用英文流，存 4 条序列）；
+3. `bootstrap_live.py --target snapshot` 把截至结束日的实时状态、分数历史和 alert 写进 Atlas。
+
+所有写入都在 driver（即 master 节点）上进行，Atlas 的 Network Access 只需加入 master 的地址，报告里会打印出来。然后在 PC 上运行 `./live/run_live.sh atlas`（见 [live/README.md](../live/README.zh.md)）。
+
+结束日期尽量接近今天：PC 会从那里开始用 GDELT 存档补跑到当前。
+
+**状态：已实现并在本机测试通过（快照路径得到的 Redis 状态与直接写入完全相同）；尚未在集群上实际运行。**
 
 ## 容量
 
@@ -79,6 +99,7 @@ SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_month.sh 2023-11-01 2023-1
 | `check_env.sh`、`env_probe.py` | 第 1 步 |
 | `run_smoke.sh`、`compare_outputs.py` | 第 2 步；`compare_outputs.py` 可以与 pandas 参考结果（`--pandas-out`）或另一份 Spark 输出（`--spark-ref`）比较 |
 | `run_month.sh`、`expected/` | 第 3 步 |
+| `run_publish.sh` | 第 4 步 |
 | `diagnose_diff.py` | 比较失败时用：按地点、变体、日期列出哪些事件和分数点不一致 |
 | `run_slice.sh` | 可选：把本机的切片数据传上去，与 pandas 参考实现比较 |
 | `build_env.sh`、`requirements-cluster.txt`、`package_code.sh` | 备用：打包 Python 环境、打包代码 |

@@ -19,8 +19,11 @@ Redis (prefix-namespaced, logical times stored as bin numbers so replays work):
   channel {prefix}alerts   pub/sub push of new alerts
 
 MongoDB:
-  scores    one document per series per 15 minutes (history for baseline and level, dashboard)
-  alerts    one document per alert, with the top contributing incidents/events and URLs
+  scores_day  one document per series per day, 96 slots (common/score_store.py): history for the
+              baseline and long-run level, and the dashboard's series
+  alerts      one document per alert (deterministic _id), with the top contributing incidents/events
+
+Only the configured series (config key `series`, default every variant x signal) are kept.
   batches   one document per scored batch: rows, processing time, lag behind GDELT
 
 All decisions go through common.scoring, the same code the batch job uses.
@@ -40,6 +43,7 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from common import score_store  # noqa: E402
 from common.scoring import alert_step, day_baseline, global_reference, level_pct, normalise  # noqa: E402
 
 VARIANTS = ("circle", "gazetteer", "region", "region+country")
@@ -60,13 +64,17 @@ class LiveState:
         self.registry_seconds = self.rules["event_registry_days"] * 86400
         self.gap_seconds = self.rules["incident_gap_hours"] * 3600
         self.primary = config.get("primary", {"loc_variant": "gazetteer", "signal": "incident"})
-        self.series = [(loc["id"], var, sig) for loc in config["locations"] for var in VARIANTS for sig in SIGNALS]
+        self.pairs = set(score_store.config_series(config))
+        self.variants = {var for var, _ in self.pairs}
+        self.series = [(loc["id"], var, sig) for loc in config["locations"] for var in VARIANTS for sig in SIGNALS
+                       if (var, sig) in self.pairs]
         # Warm start: batch/bootstrap_live.py covered everything up to this stamp.
         self.until = self.r.get(self.k("bootstrap_until")) or ""
         self.until_epoch = (self.epoch(datetime.strptime(self.until, "%Y%m%d%H%M%S")) if self.until else -1)
         self._reference: dict = {}   # day -> global reference
         self._baseline: dict = {}    # (day, series) -> day_baseline() result
-        self.db.scores.create_index([("location_id", 1), ("loc_variant", 1), ("signal", 1), ("time", 1)], unique=True)
+        self._history: dict = {}     # series -> (S_norm values, times, first day not loaded yet)
+        score_store.ensure_indexes(self.db)
         self.db.alerts.create_index([("time", 1)])
 
     # ------------------------------------------------------------ helpers
@@ -105,7 +113,7 @@ class LiveState:
         """Assign incidents and register tied events. `tied` rows come from the shared Spark
         assign_locations(): event_id, location_id, loc_variant, added_epoch (UTC seconds),
         weight, EventRootCode, Actor1Code, Actor2Code, SOURCEURL."""
-        tied = [row for row in tied if int(row["added_epoch"]) > self.until_epoch]
+        tied = [row for row in tied if int(row["added_epoch"]) > self.until_epoch and row["loc_variant"] in self.variants]
         if not tied:
             return
         for row in tied:
@@ -163,6 +171,8 @@ class LiveState:
                 loc, var = entry["loc"], entry["var"]
                 for signal, unit, weight in (("incident", entry["incident"], entry["iw"]),
                                              ("event", event_id, entry["w"]), ("count", "_", 1.0)):
+                    if (var, signal) not in self.pairs:
+                        continue
                     series = f"{loc}|{var}|{signal}"
                     sightings.append((self.k("seen", series, unit, url), series, unit, weight, loc, var, event_id))
         if not sightings:
@@ -212,11 +222,12 @@ class LiveState:
     def _day_stats(self, day: datetime, series: tuple):
         key = (day, series)
         if key not in self._baseline:
-            loc, var, sig = series
-            docs = list(self.db.scores.find({"location_id": loc, "loc_variant": var, "signal": sig,
-                                             "time": {"$lt": day}}, {"_id": 0, "time": 1, "S_norm": 1}).sort("time", 1))
-            values = np.array([d["S_norm"] for d in docs], dtype=float)
-            times = np.array([np.datetime64(d["time"], "ns") for d in docs], dtype="datetime64[ns]")
+            # History is read incrementally: only the days not loaded yet (whole days before `day`).
+            values, times, loaded_until = self._history.get(series, (np.empty(0), np.empty(0, "datetime64[ns]"), None))
+            if loaded_until is None or loaded_until < day:
+                new_values, new_times = score_store.read_history(self.db, *series, loaded_until, day)
+                values, times = np.concatenate([values, new_values]), np.concatenate([times, new_times])
+                self._history[series] = (values, times, day)
             self._baseline[key] = day_baseline(values, times, np.datetime64(day, "ns"),
                                                np.datetime64(self.origin, "ns"), self.rules)
         return self._baseline[key]
@@ -294,12 +305,13 @@ class LiveState:
         if armed_updates:
             self.r.hset(self.k("armed"), mapping=armed_updates)
 
-        from pymongo import UpdateOne
-        self.db.scores.bulk_write([UpdateOne({k: d[k] for k in ("location_id", "loc_variant", "signal", "time")},
-                                             {"$set": d}, upsert=True) for d in docs], ordered=False)
+        ops = [op for d in docs for op in score_store.point_updates(
+            d["location_id"], d["loc_variant"], d["signal"], d["time"], d, d["mu"], d["sigma"])]
+        if ops:
+            self.db[score_store.COLLECTION].bulk_write(ops, ordered=True)   # create-if-missing before set
         for alert in alerts:
-            self.db.alerts.insert_one(dict(alert))
-            alert.pop("_id", None)
+            self.db.alerts.replace_one({"_id": score_store.alert_id(alert)},
+                                       {**alert, "_id": score_store.alert_id(alert), "source": "live"}, upsert=True)
             self.r.publish(self.k("alerts"), json.dumps(alert, default=str))
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         batch_doc = {"stamp": stamp, "time": t, "global_events": global_events, "alerts": len(alerts),

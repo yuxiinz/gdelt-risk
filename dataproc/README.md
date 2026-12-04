@@ -67,7 +67,27 @@ SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_month.sh 2023-11-01 2023-1
 - Downloading mostly waits on the network, so a few extra executors for the duration speed it up.
 - Re-running a period overwrites only the partitions of the days it covers. `SKIP_INGEST=1` skips the download and re-scores what is already in HDFS.
 
-**Status:** ingest done on 2026-12-03 (8 × 4 cores): 11,712 files per table, 11.89M events and 32.17M mentions, 9 batches missing upstream, 0 failures, 607 s; 0.67 GB events + 1.2 GB mentions in HDFS. The first comparison found 90 Suez events missing from the reference, because the case-study download box ended at 32°E (see [findings](../docs/findings_red_sea.md)). With the box widened and the expected result rebuilt, a local Spark run matches it exactly; the cluster comparison is to be re-run.
+**Result on 2026-12-03: passed.** Ingest with 8 × 4 cores: 11,712 files per table, 11.89M events and 32.17M mentions, 9 batches missing upstream, 0 failures, 607 s; 0.67 GB events + 1.2 GB mentions in HDFS. Scores match the pandas reference at every point: 36,391 location matches, 140,544 score points, 136 alerts. (The first comparison found 90 Suez events missing from the *reference*: the case-study download box ended at 32°E. The box was widened and the expected result rebuilt; see [findings](../docs/findings_red_sea.md).)
+
+## Step 4: publish to MongoDB Atlas for the live machine
+
+The live layer runs on a PC, which the cluster cannot reach; the two meet in MongoDB Atlas ([docs/design.md](../docs/design.md), section 6).
+
+```bash
+python3 -m pip install --user pymongo dnspython          # once
+export RISK_MONGO='mongodb+srv://USER:PASSWORD@cluster0.n27g0fr.mongodb.net/'
+dataproc/run_publish.sh 2026-10-01 2026-12-02             # -> dataproc/publish_report.txt
+```
+
+1. downloads the period into the canonical layer (`SKIP_INGEST=1` reuses what is there);
+2. scores it with `live/config_live.yaml` (English only, four stored series);
+3. `bootstrap_live.py --target snapshot` writes the live state as of the end date, the score history and the alerts to Atlas.
+
+All writes run on the driver, i.e. on the master node. Atlas' Network Access list only needs the master's address, which the report prints. Then on the PC: `./live/run_live.sh atlas` ([live/README.md](../live/README.md)).
+
+Choose an end date close to today: the PC replays from there to now from the GDELT archive.
+
+**Status: implemented and tested locally (the snapshot path gives exactly the Redis state of the direct path); first run on the cluster pending.**
 
 ## Capacity
 
@@ -83,6 +103,7 @@ SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_month.sh 2023-11-01 2023-1
 | `check_env.sh`, `env_probe.py` | Step 1 |
 | `run_smoke.sh`, `compare_outputs.py` | Step 2; `compare_outputs.py` compares against the pandas reference (`--pandas-out`) or another Spark output (`--spark-ref`) |
 | `run_month.sh`, `expected/` | Step 3 |
+| `run_publish.sh` | Step 4 |
 | `diagnose_diff.py` | When a comparison fails: which events and score points differ, by location, variant and day |
 | `run_slice.sh` | Optional: upload the local case-study data and compare with the pandas reference |
 | `build_env.sh`, `requirements-cluster.txt`, `package_code.sh` | Fallbacks: package a Python environment, package the code |

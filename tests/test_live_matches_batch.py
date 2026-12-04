@@ -28,6 +28,10 @@ SLICE = ROOT / "slice_red_sea"
 START, END = "2023-11-15", "2023-12-20"
 KEYS = ["location_id", "loc_variant", "signal"]
 TOL = dict(rtol=1e-9, atol=1e-9)
+LOCAL_MONGO = "mongodb://localhost:27017"   # never $RISK_MONGO (Atlas)
+
+sys.path.insert(0, str(ROOT))
+from common import score_store  # noqa: E402
 
 
 def reachable(port: int) -> bool:
@@ -62,18 +66,19 @@ def run(request, tmp_path_factory):
                     "--start", START, "--end", END], check=True, capture_output=True)
     produced = time.time()
     scorer = subprocess.run([sys.executable, str(ROOT / "stream" / "scorer.py"), "--once", "--config", str(config_path),
-                             "--topic-prefix", tag, "--redis-prefix", f"{tag}:", "--mongo-db", tag,
+                             "--topic-prefix", tag, "--redis-prefix", f"{tag}:", "--mongo", LOCAL_MONGO,
+                             "--mongo-db", tag,
                              "--checkpoint", str(tmp / "checkpoint")], capture_output=True, text=True)
     assert scorer.returncode == 0, scorer.stderr[-3000:]
     print(f"\nreplay {produced - began:.0f}s, scoring {time.time() - produced:.0f}s")
 
-    db = MongoClient()[tag]
-    live_scores = pd.DataFrame(list(db.scores.find({}, {"_id": 0})))
+    db = MongoClient(LOCAL_MONGO)[tag]
+    live_scores = score_store.read_points(db)
     live_alerts = pd.DataFrame(list(db.alerts.find({}, {"_id": 0})))
     batches = pd.DataFrame(list(db.batches.find({}, {"_id": 0})))
     yield {"batch": tmp / "batch", "scores": live_scores, "alerts": live_alerts, "batches": batches}
 
-    MongoClient().drop_database(tag)
+    MongoClient(LOCAL_MONGO).drop_database(tag)
     r = redis.Redis()
     for key in r.scan_iter(f"{tag}:*", count=10000):
         r.delete(key)
@@ -93,7 +98,7 @@ def test_scores_match_batch(run):
     live = run["scores"]
     merged = batch.merge(live, on=[*KEYS, "time"], how="left", suffixes=("_batch", "_live"), indicator=True)
     assert (merged["_merge"] == "both").all(), "live is missing points the batch has"
-    for column in ("S", "n_events", "S_norm", "mu", "sigma", "z", "level_pct"):
+    for column in ("n_events", "S_norm", "mu", "sigma", "z", "level_pct"):   # S itself is not stored
         a = merged[f"{column}_batch"].to_numpy(dtype=float)
         b = merged[f"{column}_live"].to_numpy(dtype=float)
         bad = ~np.isclose(a, b, equal_nan=True, **TOL)

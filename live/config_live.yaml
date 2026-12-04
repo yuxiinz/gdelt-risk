@@ -23,6 +23,13 @@ candidate_filter:
 # English only: the live path no longer waits for the translated feed, which lags by
 # 15-60+ minutes (see live/README.md). The warm-start batch reads the same key.
 streams: [english]
+# Series scored live and stored in MongoDB (Atlas budget); the batch job still computes all
+# twelve per location into HDFS for research.
+series:
+- [gazetteer, incident]
+- [gazetteer, event]
+- [gazetteer, count]
+- [circle, incident]
 locations:
 - id: bab_el_mandeb
   name: Bab el-Mandeb Strait

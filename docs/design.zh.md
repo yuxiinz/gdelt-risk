@@ -55,7 +55,7 @@ v0 → v1 → v2 的演变和原因见 [findings_red_sea.md](findings_red_sea.zh
 | HDFS（Parquet） | canonical Events/Mentions（按 `stream=`、`dt=` 分区，每个分区一个文件）；`relevant_events`、`score_15min`、`alerts` | Spark 全量扫描：回测、基线、基准测试。数据量超过单机。原始 zip 不存，GDELT 本身就是永久存档 |
 | Kafka | 一个 topic、一个分区，消息分 `events`、`mentions`、`marker` 三种 | 多个消费者解耦；消费者失败后从 offset 续读；可以回放 |
 | Redis | 事件登记表、incident 链式状态、(单位, URL) 最后出现时间、每个分箱的计数、全球量、报警状态、当前排名；pub/sub 推送 alert | scorer 每批需要几千次毫秒级读写；可以从批处理快照重建，丢失不怕 |
-| MongoDB | 分数历史、alert 和证据、批次日志 | 夜间基线和长期水平需要历史；dashboard 按地点和时间范围查询；alert 是嵌套文档 |
+| MongoDB（Atlas） | 分数历史，每个序列每天一个文档（`scores_day`，96 个时间格：`S_norm`、`level_pct`、`n_events`，加当天的 `mu` / `sigma`；z 由此计算）、alert 和证据、批次日志、最新的实时状态快照 | 实时基线和长期水平需要各序列的历史（增量读取，每次只读新的一天）；dashboard 按地点和时间范围查询；alert 是嵌套文档；快照把集群的状态带给实时机器 |
 
 不存的数据：历史 raw zip、MongoDB 中的原始事件（与 HDFS 重复，也没有人查询）、全量 GKG（尚未使用）。
 
@@ -81,7 +81,8 @@ v0 → v1 → v2 的演变和原因见 [findings_red_sea.md](findings_red_sea.zh
 | --- | --- | --- |
 | `test_spark_matches_pandas.py`（5 项） | Spark 批处理与 pandas 参考实现逐点一致：地点关联、incident 分组、56 万个分数点、alert、summary | 切片数据 |
 | `test_live_matches_batch.py`（3 项 × 2 种流设置） | 回放 36 天、3,456 个批次，经过 Kafka、Streaming、Redis、MongoDB，结果与批处理逐点一致；两条流和只用英文各跑一遍 | Docker 服务 |
-| `test_warm_start.py`（3 项） | "批处理到 12-05 + 快照 + 实时续跑"等于一次批处理跑完；同时验证规则只用 t 时刻之前的数据 | Docker 服务 |
+| `test_warm_start.py`（5 项 × 全部序列 / 实时子集） | "批处理到 12-05 + 快照 + 实时续跑"等于一次批处理跑完，同时验证规则只用 t 时刻之前的数据；存入 MongoDB、再由 `load_snapshot.py` 回放的快照，与直接写入的 Redis 内容完全相同；只存配置的序列 | Docker 服务 |
+| `test_score_store.py`（3 项） | 按天存储的文档读回的值与写入完全一致，包括批处理发布和跨午夜的实时 15 分钟更新 | 本地 MongoDB |
 | `test_ingest.py`（3 项） | 分布式下载与切片读取的文件、行数相同；用全量 canonical 数据评分，与用切片候选数据评分逐点一致 | `RUN_NETWORK_TESTS=1` |
 | `test_streams.py`（3 项） | `streams: [english]` 时 pandas 与 Spark 仍逐点一致，且只用英文时的输入严格是两条流输入的子集；`test_live_matches_batch.py` 对两种设置各跑一遍 | 切片数据 |
 | `test_config.py`（3 项） | 案例研究的下载框包含所有地点的圆圈和区域框（止于东经 32° 的框曾悄悄漏掉 Suez 事件，由集群运行发现） | — |
@@ -92,7 +93,7 @@ v0 → v1 → v2 的演变和原因见 [findings_red_sea.md](findings_red_sea.zh
 
 **部署**：批处理层（HDFS 存档、评分、回测、基准测试）在 Dataproc 上。实时层不放在课程集群上：没有 Kafka，常驻的流处理任务会长期占用共享资源，浏览器 SSH 关闭后进程也会结束。实时层放在 PC（或一台小型云虚拟机）上，只需在要打分时开机：重启后 producer 会按顺序补齐。
 
-**通过 MongoDB Atlas 交接（2026-12-03 确定，尚未实现）**：集群连不到 PC，PC 也读不到 HDFS，所以两边在一个双方都能访问的 Atlas M0 集群（512 MB）里交接：
+**通过 MongoDB Atlas 交接（2026-12-03 确定并实现，尚未在集群上实际运行）**：集群连不到 PC，PC 也读不到 HDFS，所以两边在一个双方都能访问的 Atlas M0 集群（512 MB）里交接：
 
 ```
 GDELT 存档 ─▶ 集群：HDFS canonical ─▶ Spark 评分 / 回测 ─▶ publish（只从 driver 写）─┐
@@ -105,11 +106,12 @@ GDELT 15 分钟流 ─▶ PC：producer ─▶ Kafka ─▶ scorer ─▶ Redis 
 
 - **集群只从 driver（master 节点）写入 Atlas**，白名单里只需要一个集群 IP，不用管不断变化的 executor IP。几百 MB 的数据量，单点写入足够。
 - **批处理覆盖实时**：分数文档以"序列 + 时间"为键；实时写入的点标记为 `source: live`，集群用完整数据（含迟到的 GDELT 文件）重新发布同一时间时会覆盖它们。
-- **截至 T 的快照**：PC 把最新快照加载进 Redis，再从 GDELT 存档补跑 T 到当前。新快照意味着重置加补跑，结果是确定的（热启动测试检验的正是这一点）。
+- **截至 T 的快照**（`stream/snapshot.py`）：`bootstrap_live.py --target snapshot` 把它对 Redis 的写入记录为操作序列，连同所用配置压缩存入 Atlas，只保留最新一份（先写新分块，再切换指针，最后删除旧分块）。PC 上的 `live/load_snapshot.py` 把这些操作回放进 Redis，并把该配置写出给 scorer 和 producer 使用，二者从 T 开始补跑。热启动测试检验：快照路径得到的 Redis 内容与直接写入完全相同，且从它续跑的结果等于一次完整的批处理。
+- **配置的序列**（配置项 `series`）：实时配置每个地点存 4 条序列（gazetteer × 3 种信号、circle × incident）；批处理仍把全部 12 条算进 HDFS。
 - **课程的 MongoDB 账号用不了**：它的主机名只在课程 JupyterHub 内部能解析，PC 和集群都连不上。
 - **2026-12-03 实测**：PC 和 Dataproc master（加入其出口 IP 后）都能连上 Atlas；写 1,000 个分数文档约 2.9 秒；带索引的 1,000 条范围读取 13–29 毫秒。
 
-**存储预算**：每个 15 分钟点一个文档约 220 字节，即**每个序列一年 8 MB**。计划范围是 10 个地点 × 约 5 年。分数将改为**每个序列每天一个文档**，96 个值存成数组（每个序列一年约 1.6 MB，仍然每 15 分钟更新）。这样主变体的三种信号加 circle 变体的全量 15 分钟数据、alert、PortWatch 流量和快照合计约 360 MB，给实时追加留出余量。其他变体留在 HDFS。
+**存储预算**：每个 15 分钟点一个文档约 220 字节，即**每个序列一年 8 MB**。计划范围是 10 个地点 × 约 5 年。分数存为**每个序列每天一个文档**，96 个值存成数组（仍然每 15 分钟更新；每个序列一年约 1.1 MB，待全量数据确认）。4 条序列 × 10 个地点 × 5 年约 220 MB，加上 alert、PortWatch 流量和快照，仍给实时追加留出余量。其他变体留在 HDFS。
 
 **Redis** 与 scorer 放在同一台机器：需要低延迟，丢了可以用快照重建。连接串只放在环境变量或 `.env` 里。
 

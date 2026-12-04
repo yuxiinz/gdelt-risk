@@ -156,8 +156,9 @@ def main() -> None:
     parser.add_argument("--topic-prefix", default="gdelt")
     parser.add_argument("--redis", default="redis://localhost:6379/0")
     parser.add_argument("--redis-prefix", default="risk:")
-    parser.add_argument("--mongo", default="mongodb://localhost:27017")
-    parser.add_argument("--mongo-db", default="gdelt_risk")
+    parser.add_argument("--mongo", default=os.environ.get("RISK_MONGO", "mongodb://localhost:27017"),
+                        help="default: $RISK_MONGO (e.g. Atlas), else local MongoDB")
+    parser.add_argument("--mongo-db", default=os.environ.get("RISK_MONGO_DB", "gdelt_risk"))
     parser.add_argument("--checkpoint", default=str(ROOT / "stream" / "checkpoints" / "scorer"))
     parser.add_argument("--max-messages", type=int, default=600, help="Kafka messages per micro-batch")
     parser.add_argument("--once", action="store_true", help="process everything available, then stop")

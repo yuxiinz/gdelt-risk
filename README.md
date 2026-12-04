@@ -23,7 +23,9 @@ So far the platform covers two locations, the Bab el-Mandeb Strait and the Suez 
 | Dashboard (FastAPI + server-sent events) | ✅ | Location ranking, z, long-run level, PortWatch traffic, alert evidence |
 | Live GDELT feed | ✅ | Ran on 2026-12-03; handles the translated feed's lag and late files |
 | NYU Dataproc: environment check, 2-day end-to-end run | ✅ | Results on YARN and in local mode are identical |
-| NYU Dataproc: two months of real data | 🔄 running | `run_month.sh 2023-11-01 2023-12-31`, compared against results computed locally |
+| NYU Dataproc: two months of real data | ✅ | `run_month.sh 2023-11-01 2023-12-31`: 23,424 files and 44M rows downloaded in 607 s on 8 × 4 cores; every score point and alert matches the local pandas reference |
+| Live path on English only (`streams`) | ✅ | The live config no longer waits for the translated feed; on the case study English alone keeps the lead times |
+| Hand-off: cluster → MongoDB Atlas → PC | 🔄 | `dataproc/run_publish.sh` and `./live/run_live.sh atlas` are written and tested locally (the snapshot path gives exactly the direct Redis state); first real run pending. Atlas is reachable from the PC and the Dataproc master |
 
 **Next steps**, in priority order:
 
@@ -36,7 +38,7 @@ So far the platform covers two locations, the Bab el-Mandeb Strait and the Suez 
    - two baselines for comparison (random alerts, naive article count);
    - a held-out check of the candidate rule "z plus long-run level".
 4. Benchmarks at 1%, 10% and 100% of the data: one machine against the cluster, and Spark against MapReduce and Dask.
-5. Cloud MongoDB: add an option to write only the primary series, and check the course-provided account with `serving/check_mongo.py`.
+5. Run the hand-off for real: publish two recent months from the cluster to Atlas and continue live on the PC (the full end-to-end MVP).
 6. Automate the nightly batch run and snapshot, so late GDELT files are backfilled.
 7. Optional: GKG article titles, embeddings and semantic search.
 
@@ -124,7 +126,7 @@ To use another period, edit `period` in `live/config_live.yaml`; `start` must be
 
 ### 6. NYU Dataproc
 
-See [dataproc/README.md](dataproc/README.md): environment check → 2-day end-to-end run → two months of real data. The code reaches the cluster with `git clone`.
+See [dataproc/README.md](dataproc/README.md): environment check → 2-day end-to-end run → two months of real data → publish to Atlas. The code reaches the cluster with `git clone`.
 
 ## Data sources
 

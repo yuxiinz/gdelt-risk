@@ -17,7 +17,22 @@
 | `live` | 轮询 `lastupdate.txt`，从 `--state` 中记录的最后一个批次之后**按顺序**补齐。一个批次要等所配置的流的文件都能下载才发布；超过 `--grace-minutes`（默认 45 分钟）仍缺的文件记为 missing |
 | `replay --start --end [--pace]` | 用 `--data` 中的历史数据发送同样格式的消息，用于演示和测试 |
 
-## 接入真实 GDELT
+## 从集群快照（Atlas）启动
+
+集群上运行 `dataproc/run_publish.sh` 之后（见 [dataproc/README.md](../dataproc/README.zh.md) 第 4 步）：
+
+```bash
+docker compose up -d
+echo "export RISK_MONGO='mongodb+srv://USER:PASSWORD@cluster0.n27g0fr.mongodb.net/'" > .env && chmod 600 .env   # 只需一次；.env 不会提交
+source .env
+./live/run_live.sh atlas      # 快照 → Redis，然后 scorer（写入 Atlas）+ producer 从 T 开始补跑
+RISK_CONFIG=live/run/config.yaml .venv/bin/python -m uvicorn serving.api:app --port 8000
+./live/run_live.sh stop
+```
+
+`live/load_snapshot.py` 会用快照替换 Redis 前缀下的全部内容，并把集群用的配置写到 `live/run/config.yaml`。之后 scorer 和 producer 用的周期起点（决定 bin 编号）、规则、流和序列都与集群完全一致。
+
+## 接入真实 GDELT（全部在本机）
 
 ```bash
 docker compose up -d

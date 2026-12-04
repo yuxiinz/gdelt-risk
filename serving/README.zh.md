@@ -4,7 +4,7 @@
 
 `api.py`（FastAPI）只读取流水线已经维护好的数据，不做计算：
 - Redis：当前排名、alert 推送；
-- MongoDB：分数历史、alert、批次日志；
+- MongoDB（`RISK_MONGO`，例如 Atlas）：按天存储的分数历史（`common/score_store.py`，z 在读取时计算）、alert、批次日志；
 - PortWatch 日数据：作为对照。
 
 ```bash
@@ -34,4 +34,4 @@
 
 **其他脚本**：
 - `run_demo.sh`：回放演示。批处理到 2023-12-10，生成快照，再从 12-11 起每批 0.5 秒回放。可以用 `PACE`、`REPLAY_END` 调整。
-- `check_mongo.py`：检查一个 MongoDB 账号（例如课程提供的）能否连接、读写，并估算容量。用法：`RISK_MONGO='<连接串>' .venv/bin/python serving/check_mongo.py`。
+- `check_mongo.py`：检查一个 MongoDB 账号（Atlas 可用；课程提供的只能在 JupyterHub 内部访问）能否连接、读写，并估算容量。用法：`RISK_MONGO='<连接串>' .venv/bin/python serving/check_mongo.py`。

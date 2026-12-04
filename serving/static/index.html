@@ -235,7 +235,15 @@ async function init() {
   $("f-sig").innerHTML = state.meta.signals.map(s => `<option value="${s}">${SIGNAL_LABEL[s]}</option>`).join("");
   $("f-var").value = state.variant; $("f-sig").value = state.signal;
   $("f-loc").onchange = e => select(e.target.value);
-  $("f-var").onchange = e => { state.variant = e.target.value; renderDetail(); };
+  // Only configured (variant, signal) pairs are stored: offer the signals stored for the chosen variant.
+  const signalsFor = v => state.meta.series.filter(p => p[0] === v).map(p => p[1]);
+  const syncSignals = () => {
+    const ok = signalsFor(state.variant);
+    for (const o of $("f-sig").options) o.disabled = !ok.includes(o.value);
+    if (!ok.includes(state.signal)) { state.signal = ok[0]; $("f-sig").value = state.signal; }
+  };
+  syncSignals();
+  $("f-var").onchange = e => { state.variant = e.target.value; syncSignals(); renderDetail(); };
   $("f-sig").onchange = e => { state.signal = e.target.value; renderDetail(); };
   for (const b of $("f-range").querySelectorAll("button")) b.onclick = () => {
     $("f-range").querySelectorAll("button").forEach(x => x.classList.toggle("on", x === b));

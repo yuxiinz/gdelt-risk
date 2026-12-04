@@ -17,7 +17,22 @@ Pass `--config` with the scorer's config so both use the same streams (default w
 | `live` | Polls `lastupdate.txt` and catches up **in order** from the last batch recorded in `--state`. A batch is published only when all files of the configured streams can be downloaded; a file still missing after `--grace-minutes` (default 45) is recorded as missing |
 | `replay --start --end [--pace]` | Sends historical data from `--data` in the same message format, for demos and tests |
 
-## Running on the real GDELT feed
+## Starting from the cluster's snapshot (Atlas)
+
+After `dataproc/run_publish.sh` on the cluster ([dataproc/README.md](../dataproc/README.md), step 4):
+
+```bash
+docker compose up -d
+echo "export RISK_MONGO='mongodb+srv://USER:PASSWORD@cluster0.n27g0fr.mongodb.net/'" > .env && chmod 600 .env   # once; .env is git-ignored
+source .env
+./live/run_live.sh atlas      # snapshot -> Redis, then scorer (writing to Atlas) + producer catching up from T
+RISK_CONFIG=live/run/config.yaml .venv/bin/python -m uvicorn serving.api:app --port 8000
+./live/run_live.sh stop
+```
+
+`live/load_snapshot.py` replaces everything under the Redis prefix with the snapshot and writes the cluster's config to `live/run/config.yaml`. The scorer and producer then use exactly the period start (bin numbers), rules, streams and series the cluster used.
+
+## Running on the real GDELT feed (everything local)
 
 ```bash
 docker compose up -d

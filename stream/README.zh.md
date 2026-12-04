@@ -21,7 +21,7 @@
 | 内容 | 存储 |
 | --- | --- |
 | 事件登记表、incident 链式状态、(单位, URL) 最后出现的分箱、每个分箱的新报道计数和活跃事件、全球事件量、报警滞回状态、当前排名 `rank:*` 和 `current:*`、alert 推送频道 | Redis（键带前缀） |
-| `scores`（每个序列每 15 分钟一条）、`alerts`（带证据）、`batches`（处理耗时与延迟） | MongoDB |
+| `scores_day`（每个序列每天一个文档、96 个时间格，见 `common/score_store.py`）、`alerts`（带证据，id 确定）、`batches`（处理耗时与延迟） | MongoDB（`--mongo`，默认 `$RISK_MONGO`） |
 
 - 所有过期判断都用**分箱号**（逻辑时间），因此回放与实时运行行为相同；Redis TTL 只用于垃圾回收。
 - 如果存在 `bootstrap_until`（由 `batch/bootstrap_live.py` 写入），该时刻及之前的数据一律跳过。

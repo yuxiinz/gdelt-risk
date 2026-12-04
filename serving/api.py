@@ -33,6 +33,7 @@ from pymongo import MongoClient
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from common import score_store  # noqa: E402
 from common.gdelt import config_streams  # noqa: E402
 
 CONFIG = yaml.safe_load(Path(os.environ.get("RISK_CONFIG", ROOT / "slice_red_sea" / "config.yaml")).read_text())
@@ -43,6 +44,7 @@ TRAFFIC_PATH = Path(os.environ.get("RISK_TRAFFIC", ROOT / "slice_red_sea" / "dat
 R = redis.Redis.from_url(REDIS_URL, decode_responses=True)
 PRIMARY = CONFIG.get("primary", {"loc_variant": "gazetteer", "signal": "incident"})
 LOCATIONS = {loc["id"]: loc for loc in CONFIG["locations"]}
+SERIES = score_store.config_series(CONFIG)
 
 app = FastAPI(title="Supply chain risk API")
 STATIC = Path(__file__).resolve().parent / "static"
@@ -70,7 +72,9 @@ def index():
 @app.get("/api/meta")
 def meta():
     return {"locations": [{"id": k, "name": v["name"], "portwatch_id": v["portwatch_id"]} for k, v in LOCATIONS.items()],
-            "variants": ["gazetteer", "circle", "region", "region+country"], "signals": ["incident", "event", "count"],
+            # only the configured series are stored; the dashboard offers these combinations
+            "variants": list(dict.fromkeys(v for v, _ in SERIES)), "signals": list(dict.fromkeys(s for _, s in SERIES)),
+            "series": [list(p) for p in SERIES],
             "primary": PRIMARY, "rules_version": CONFIG["rules"]["version"], "streams": config_streams(CONFIG),
             "alert_z": CONFIG["rules"]["alert_z"], "rearm_z": CONFIG["rules"]["alert_rearm_z"]}
 
@@ -129,13 +133,11 @@ def series(location: str, variant: str | None = None, signal: str | None = None,
         raise HTTPException(404, "unknown location")
     query = {"location_id": location, "loc_variant": variant or PRIMARY["loc_variant"],
              "signal": signal or PRIMARY["signal"]}
-    last = DB.scores.find_one(query, sort=[("time", -1)])
+    last = DB[score_store.COLLECTION].find_one(query, {"day": 1}, sort=[("day", -1)])
     if not last:
         return {"points": []}
-    start = last["time"] - timedelta(days=days)
-    docs = list(DB.scores.find({**query, "time": {"$gt": start}},
-                               {"_id": 0, "time": 1, "z": 1, "level_pct": 1, "S": 1, "n_events": 1}).sort("time", 1))
-    frame = pd.DataFrame(docs)
+    start = last["day"] + timedelta(days=1) - timedelta(days=days)
+    frame = score_store.read_points(DB, query, start=start)[["time", "z", "level_pct", "S_norm", "n_events"]]
     if days > 30 and len(frame):
         frame = frame.set_index("time").resample("1h").max().dropna(how="all").reset_index()
     return {"points": [clean(r) for r in frame.to_dict(orient="records")]}

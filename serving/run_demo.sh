@@ -9,6 +9,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 PY=.venv/bin/python
+LOCAL_MONGO=mongodb://localhost:27017   # local modes never use $RISK_MONGO
 RUN=serving/demo_run
 PACE=${PACE:-0.5}
 REPLAY_END=${REPLAY_END:-2024-01-15}
@@ -47,11 +48,11 @@ echo "1/4 batch history (Spark)"
 $PY batch/score_spark.py --config $RUN/history.yaml --events $D/candidates/events --mentions $D/candidates/mentions \
   --counts $D/counts/events --disruptions $D/disruptions.csv --out $RUN/batch --shuffle-partitions 16 > $RUN/batch.log 2>&1
 echo "2/4 bootstrap live state"
-$PY batch/bootstrap_live.py --config $RUN/history.yaml --batch-out $RUN/batch --mentions $D/candidates/mentions \
+$PY batch/bootstrap_live.py --mongo $LOCAL_MONGO --config $RUN/history.yaml --batch-out $RUN/batch --mentions $D/candidates/mentions \
   --counts $D/counts/events > $RUN/bootstrap.log 2>&1
 tail -1 $RUN/bootstrap.log
 echo "3/4 live scorer (logs: $RUN/scorer.log)"
-nohup $PY stream/scorer.py --config slice_red_sea/config.yaml --checkpoint $RUN/checkpoint --trigger-seconds 5 \
+nohup $PY stream/scorer.py --mongo $LOCAL_MONGO --config slice_red_sea/config.yaml --checkpoint $RUN/checkpoint --trigger-seconds 5 \
   > $RUN/scorer.log 2>&1 & echo $! > $RUN/scorer.pid
 sleep 5
 echo "4/4 replay 2023-12-11 .. $REPLAY_END at ${PACE}s per batch (logs: $RUN/producer.log)"

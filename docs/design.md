@@ -55,7 +55,7 @@ How the rules evolved from v0 through v2, and why, is in [findings_red_sea.md](f
 | HDFS (Parquet) | Canonical Events / Mentions, partitioned by `stream=` and `dt=` with one file per partition; `relevant_events`, `score_15min`, `alerts` | Full scans in Spark for backtests, baselines and benchmarks; the data is larger than one machine. Raw zips are not kept: GDELT itself is the permanent archive |
 | Kafka | One topic with one partition; message kinds `events`, `mentions`, `marker` | Decouples consumers; a failed consumer resumes from its offset; history can be replayed |
 | Redis | Event registry, incident chain state, last sighting of each (unit, URL), per-bin counts, global volume, alert state, current ranking; pub/sub alert push | The scorer needs thousands of millisecond reads and writes per batch. The state can be rebuilt from a batch snapshot, so losing it is harmless |
-| MongoDB | Score history, alerts with evidence, batch log | The nightly baseline and long-run level need history; the dashboard queries by location and time range; alerts are nested documents |
+| MongoDB (Atlas) | Score history as one document per series per day (`scores_day`, 96 slots: `S_norm`, `level_pct`, `n_events`, plus that day's `mu` / `sigma`; z is derived), alerts with evidence, batch log, the latest live-state snapshot | The live baseline and long-run level need each series' history (read incrementally, one new day at a time); the dashboard queries by location and time range; alerts are nested documents; the snapshot carries the cluster's state to the live machine |
 
 Deliberately not stored: historical raw zips; raw events in MongoDB (they duplicate HDFS and nothing queries them); the full GKG (not used yet).
 
@@ -83,7 +83,8 @@ Deliberately not stored: historical raw zips; raw events in MongoDB (they duplic
 | --- | --- | --- |
 | `test_spark_matches_pandas.py` (5 tests) | The Spark batch job matches the pandas reference: location matches, incident grouping, 562k score points, alerts, summary | Case-study data |
 | `test_live_matches_batch.py` (3 tests × 2 stream settings) | A replay of 36 days (3,456 batches) through Kafka, Spark Streaming, Redis and MongoDB matches batch point by point, with both streams and with English only | Docker services |
-| `test_warm_start.py` (3 tests) | Batch up to Dec 5 + snapshot + live continuation equals one batch run over the whole period; this also confirms the rules use only data available at time t | Docker services |
+| `test_warm_start.py` (5 tests × all series / the live subset) | Batch up to Dec 5 + snapshot + live continuation equals one batch run over the whole period, which also confirms the rules use only data available at time t; the snapshot stored in MongoDB and replayed by `load_snapshot.py` gives exactly the Redis contents of writing directly; only the configured series are stored | Docker services |
+| `test_score_store.py` (3 tests) | Day documents give back exactly what was written, for batch publishing and for live 15-minute updates across midnight | Local MongoDB |
 | `test_ingest.py` (3 tests) | The distributed downloader reads the same files and rows as the case study, and scoring the full canonical data matches scoring the case-study candidates | `RUN_NETWORK_TESTS=1` |
 | `test_streams.py` (3 tests) | With `streams: [english]`, pandas and Spark still agree point by point, and the English-only inputs are a strict subset of the two-stream inputs; `test_live_matches_batch.py` runs for both settings | Slice data |
 | `test_config.py` (3 tests) | The case-study download box contains every location circle and region box (a box ending at 32°E silently dropped Suez events; found by the cluster run) | — |
@@ -99,7 +100,7 @@ On NYU Dataproc, `dataproc/run_smoke.sh` uses the same comparison to confirm tha
 
 Instead, the speed layer runs on a PC (or a small cloud VM) that only needs to be on while it should score: after a restart the producer catches up in order.
 
-**Hand-off through MongoDB Atlas (decided 2026-12-03; implementation pending).** The cluster cannot reach the PC and the PC cannot read HDFS, so the two meet in an Atlas M0 cluster (512 MB), which both can reach:
+**Hand-off through MongoDB Atlas (decided and implemented 2026-12-03; first cluster run pending).** The cluster cannot reach the PC and the PC cannot read HDFS, so the two meet in an Atlas M0 cluster (512 MB), which both can reach:
 
 ```
 GDELT archive ─▶ cluster: HDFS canonical ─▶ Spark scoring / backtest ─▶ publish (driver only) ─┐
@@ -112,11 +113,12 @@ GDELT 15-min feed ─▶ PC: producer ─▶ Kafka ─▶ scorer ─▶ Redis   
 
 - **The cluster publishes from the driver (master node) only**, so the Atlas access list holds one cluster IP instead of the changing executor IPs. A few hundred MB is small enough for one writer.
 - **Batch overwrites live.** Score documents are keyed by series and time; live points are marked `source: live` and replaced when the cluster republishes the same times with complete data (late GDELT files).
-- **Snapshot as of T**: the PC loads the latest snapshot into Redis, then replays from T to now from the GDELT archive. A new snapshot means reset and replay, which is deterministic (the warm-start test checks exactly this).
+- **Snapshot as of T** (`stream/snapshot.py`): `bootstrap_live.py --target snapshot` records its Redis writes as operations, stores them compressed in Atlas with the config it used, and keeps only the latest snapshot (new chunks first, then the pointer, then old chunks deleted). On the PC `live/load_snapshot.py` replays them into Redis and writes that config for the scorer and producer, which then catch up from T. The warm-start test checks that the snapshot path gives exactly the Redis contents of writing directly, and that continuing from it equals one batch run.
+- **Configured series** (config key `series`): the live config stores four series per location (gazetteer × three signals, circle × incident); the batch job still computes all twelve into HDFS.
 - **The course MongoDB account cannot be used**: its host only resolves inside the course JupyterHub, so neither the PC nor the cluster can reach it.
 - **Measured 2026-12-03**: Atlas reachable from the PC and from the Dataproc master (after adding the master's egress IP); 1,000 score documents written in about 2.9 s; an indexed range read of 1,000 in 13 to 29 ms.
 
-**Storage budget.** One document per 15-minute point is about 220 bytes, i.e. **8 MB per series-year**. Planned scope: 10 locations × about 5 years. Scores will be stored as **one document per series per day** holding the 96 values as arrays (about 1.6 MB per series-year, still updated every 15 minutes). This fits the primary variant's three signals plus the circle variant at full 15-minute resolution, the alerts, the PortWatch traffic and the snapshot in roughly 360 MB, leaving headroom for live appends. All other variants stay in HDFS.
+**Storage budget.** One document per 15-minute point is about 220 bytes, i.e. **8 MB per series-year**. Planned scope: 10 locations × about 5 years. Scores are stored as **one document per series per day** holding the 96 values as arrays (still updated every 15 minutes; about 1.1 MB per series-year, to be confirmed on the full data). Four series × 10 locations × 5 years is about 220 MB; with alerts, PortWatch traffic and the snapshot this leaves headroom for live appends. All other variants stay in HDFS.
 
 **Redis** runs on the same machine as the scorer: it needs low latency and can be rebuilt from a snapshot. Connection strings live in environment variables or `.env` only.
 

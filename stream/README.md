@@ -21,7 +21,7 @@ English · [中文](README.zh.md)
 | Contents | Store |
 | --- | --- |
 | Event registry, incident chain state, last bin each (unit, URL) was seen, per-bin new-article counts and active events, global event volume, alert hysteresis state, current ranking (`rank:*`, `current:*`), alert push channel | Redis (prefixed keys) |
-| `scores` (one per series per 15 minutes), `alerts` (with evidence), `batches` (processing time and lag) | MongoDB |
+| `scores_day` (one document per series per day, 96 slots; see `common/score_store.py`), `alerts` (with evidence, deterministic ids), `batches` (processing time and lag) | MongoDB (`--mongo`, default `$RISK_MONGO`) |
 
 - All expiry checks use **bin numbers** (logical time), so replay and live runs behave identically; Redis TTLs exist only for garbage collection.
 - If `bootstrap_until` exists (written by `batch/bootstrap_live.py`), everything up to and including that time is skipped.
