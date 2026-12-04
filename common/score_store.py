@@ -27,9 +27,16 @@ import pandas as pd
 
 COLLECTION = "scores_day"
 SLOTS = 96
+BIN_SECONDS = 15 * 60
+WINDOW_BINS = 96
+GC_SECONDS = 40 * 86400
 FIELDS = ("S_norm", "level_pct", "n_events")
 VARIANTS = ("circle", "gazetteer", "region", "region+country")
 SIGNALS = ("incident", "event", "count")
+DEFAULT_PRIMARY = {"loc_variant": "gazetteer", "signal": "incident"}
+DEFAULT_MONGO_DB = "gdelt_risk"
+DEFAULT_REDIS_PREFIX = "risk:"
+DEFAULT_TOPIC_PREFIX = "gdelt"
 
 
 def config_series(config: dict) -> list[tuple[str, str]]:
@@ -163,3 +170,24 @@ def alert_id(alert: dict) -> str:
     t = alert["time"]
     t = t.isoformat() if hasattr(t, "isoformat") else str(t)
     return f"{alert['location_id']}|{alert['loc_variant']}|{alert['signal']}|{t}"
+
+
+def latest_point(db, location_id: str, loc_variant: str, signal: str) -> dict | None:
+    """Most recent scored 15-minute point from MongoDB (fallback when Redis has no live state)."""
+    query = {"location_id": location_id, "loc_variant": loc_variant, "signal": signal}
+    for doc in db[COLLECTION].find(query).sort([("day", -1)]).limit(2):
+        mu, sigma = doc.get("mu"), doc.get("sigma")
+        for slot in range(SLOTS - 1, -1, -1):
+            s_norm = doc["S_norm"][slot]
+            if s_norm is None:
+                continue
+            z = ((s_norm - mu) / sigma) if (mu is not None and sigma) else None
+            n_ev = doc["n_events"][slot]
+            return {
+                "time": (doc["day"] + timedelta(minutes=15 * slot)).isoformat(),
+                "z": z,
+                "level_pct": doc["level_pct"][slot],
+                "n_events": int(n_ev) if n_ev is not None else 0,
+                "S_norm": s_norm,
+            }
+    return None

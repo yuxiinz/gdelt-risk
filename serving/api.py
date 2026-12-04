@@ -19,7 +19,7 @@ import asyncio
 import math
 import os
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -36,14 +36,15 @@ sys.path.insert(0, str(ROOT))
 from common import score_store  # noqa: E402
 from common.config import load_config  # noqa: E402
 from common.gdelt import config_streams  # noqa: E402
+from common.score_store import DEFAULT_MONGO_DB, DEFAULT_PRIMARY, DEFAULT_REDIS_PREFIX  # noqa: E402
 
 CONFIG = load_config(os.environ.get("RISK_CONFIG", ROOT / "slice_red_sea" / "config.yaml"))
 REDIS_URL = os.environ.get("RISK_REDIS", "redis://localhost:6379/0")
-PREFIX = os.environ.get("RISK_REDIS_PREFIX", "risk:")
-DB = MongoClient(os.environ.get("RISK_MONGO", "mongodb://localhost:27017"))[os.environ.get("RISK_MONGO_DB", "gdelt_risk")]
+PREFIX = os.environ.get("RISK_REDIS_PREFIX", DEFAULT_REDIS_PREFIX)
+DB = MongoClient(os.environ.get("RISK_MONGO", "mongodb://localhost:27017"))[os.environ.get("RISK_MONGO_DB", DEFAULT_MONGO_DB)]
 TRAFFIC_PATH = Path(os.environ.get("RISK_TRAFFIC", ROOT / "slice_red_sea" / "data" / "portwatch_daily.parquet"))
-R = redis.Redis.from_url(REDIS_URL, decode_responses=True)
-PRIMARY = CONFIG.get("primary", {"loc_variant": "gazetteer", "signal": "incident"})
+R = redis.Redis.from_url(REDIS_URL, decode_responses=True, socket_connect_timeout=1.0, socket_timeout=1.0)
+PRIMARY = CONFIG.get("primary", DEFAULT_PRIMARY)
 LOCATIONS = {loc["id"]: loc for loc in CONFIG["locations"]}
 SERIES = score_store.config_series(CONFIG)
 
@@ -72,7 +73,13 @@ def index():
 
 @app.get("/api/meta")
 def meta():
-    return {"locations": [{"id": k, "name": v["name"], "portwatch_id": v["portwatch_id"]} for k, v in LOCATIONS.items()],
+    default_smooth = CONFIG["disruption"]["smooth_days"]
+    return {"locations": [{"id": k, "name": v["name"], "portwatch_id": v["portwatch_id"],
+                           "lat": float(v["lat"]), "lon": float(v["lon"]), "radius_km": float(v["radius_km"]),
+                           "region_bbox": v.get("region_bbox"),
+                           "kind": "port" if v["portwatch_id"].startswith("port") else "chokepoint",
+                           "smooth_days": v.get("disruption", {}).get("smooth_days", default_smooth)}
+                          for k, v in LOCATIONS.items()],
             # only the configured series are stored; the dashboard offers these combinations
             "variants": list(dict.fromkeys(v for v, _ in SERIES)), "signals": list(dict.fromkeys(s for _, s in SERIES)),
             "series": [list(p) for p in SERIES],
@@ -80,34 +87,71 @@ def meta():
             "alert_z": CONFIG["rules"]["alert_z"], "rearm_z": CONFIG["rules"]["alert_rearm_z"]}
 
 
+def _redis_get(key: str):
+    try:
+        return R.get(key)
+    except redis.RedisError:
+        return None
+
+
+def _redis_hgetall(key: str) -> dict:
+    try:
+        return R.hgetall(key)
+    except redis.RedisError:
+        return {}
+
+
+def _age_seconds(ts) -> int | None:
+    if ts is None:
+        return None
+    if isinstance(ts, str):
+        ts = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    if ts.tzinfo is not None:
+        ts = ts.astimezone(timezone.utc).replace(tzinfo=None)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    return max(0, int((now - ts).total_seconds()))
+
+
 @app.get("/api/status")
 def status():
     """Latest scored batch and processing statistics over the last 96 batches."""
     recent = list(DB.batches.find({}, {"_id": 0}).sort("stamp", -1).limit(96))
     if not recent:
-        return {"latest": None}
+        latest = None
+        for loc_id in LOCATIONS:
+            pt = score_store.latest_point(DB, loc_id, PRIMARY["loc_variant"], PRIMARY["signal"])
+            if pt and (latest is None or pt["time"] > latest):
+                latest = pt["time"]
+        return clean({"latest": latest, "age_seconds": _age_seconds(latest)}) if latest else {"latest": None}
     ms = sorted(b["processing_ms"] for b in recent)
-    return clean({"latest": recent[0]["time"], "scored_at": recent[0]["scored_at"],
-                  "lag_seconds": recent[0]["lag_seconds"], "processing_ms_median": ms[len(ms) // 2],
+    latest_time = recent[0]["time"]
+    age_s = _age_seconds(recent[0].get("scored_at") or latest_time)
+    return clean({"latest": latest_time, "scored_at": recent[0]["scored_at"],
+                  "lag_seconds": recent[0]["lag_seconds"], "batch_lag_seconds": recent[0]["lag_seconds"],
+                  "age_seconds": age_s, "processing_ms_median": ms[len(ms) // 2],
                   "processing_ms_max": ms[-1], "batches_scored": DB.batches.estimated_document_count(),
-                  "bootstrap_until": R.get(PREFIX + "bootstrap_until")})
+                  "bootstrap_until": _redis_get(PREFIX + "bootstrap_until")})
 
 
 @app.get("/api/ranking")
 def ranking():
-    """Current state of every location for the primary series, highest z first."""
+    """Current state of every location for the primary series, highest z first.
+    Uses Redis hot state when available, falling back to the latest MongoDB scores_day slot."""
     rows = []
-    since = None
     for loc_id, loc in LOCATIONS.items():
-        cur = R.hgetall(f"{PREFIX}current:{loc_id}")
+        cur = _redis_hgetall(f"{PREFIX}current:{loc_id}")
+        if not cur:
+            cur = score_store.latest_point(DB, loc_id, PRIMARY["loc_variant"], PRIMARY["signal"]) or {}
         row = {"id": loc_id, "name": loc["name"], "z": None, "level_pct": None, "n_events": None, "time": None}
+        loc_since = None
         if cur:
             row.update({"z": _num(cur.get("z")), "level_pct": _num(cur.get("level_pct")),
                         "n_events": int(float(cur.get("n_events", 0))), "time": cur.get("time")})
-            since = since or datetime.fromisoformat(cur["time"])
+            if cur.get("time"):
+                loc_since = datetime.fromisoformat(cur["time"])
         last = DB.alerts.find_one({"location_id": loc_id, **_primary()}, sort=[("time", -1)])
         row["last_alert"] = clean(last["time"]) if last else None
-        row["alert_24h"] = bool(last and since and last["time"] > since - timedelta(hours=24))
+        row["alert_24h"] = bool(last and loc_since and last["time"] > loc_since - timedelta(hours=24))
         rows.append(row)
     rows.sort(key=lambda r: -(r["z"] if r["z"] is not None else -1e9))
     return rows
@@ -157,12 +201,15 @@ def series(location: str, variant: str | None = None, signal: str | None = None,
     lo, hi = _window(days, start, end, last["day"] + timedelta(days=1))
     frame = score_store.read_points(DB, query, start=lo, end=hi)[["time", "z", "level_pct", "S_norm", "n_events"]]
     resolution = "15min"
+    latest_point = None
     if len(frame):
+        latest_point = clean(frame.iloc[-1].to_dict())
         span = frame["time"].iloc[-1] - frame["time"].iloc[0]
         resolution = next((r for limit, r in RESOLUTIONS if span > limit), "15min")
         if resolution != "15min":
             frame = frame.set_index("time").resample(resolution).max().dropna(how="all").reset_index()
-    return {"points": [clean(r) for r in frame.to_dict(orient="records")], "resolution": resolution}
+    return {"points": [clean(r) for r in frame.to_dict(orient="records")], "resolution": resolution,
+            "latest": latest_point}
 
 
 @app.get("/api/traffic")
@@ -196,10 +243,27 @@ def traffic(location: str, days: int = Query(30, ge=0, le=36500), start: str | N
 
 @app.get("/api/alerts")
 def alerts(location: str | None = None, variant: str | None = None, signal: str | None = None,
-           limit: int = Query(20, ge=1, le=200)):
-    query = {"loc_variant": variant or PRIMARY["loc_variant"], "signal": signal or PRIMARY["signal"]}
+           days: int = Query(0, ge=0, le=36500, description="0 = all history"),
+           start: str | None = Query(None, description="YYYY-MM-DD; overrides days"),
+           end: str | None = Query(None, description="YYYY-MM-DD, inclusive"),
+           limit: int = Query(200, ge=1, le=2000)):
+    query: dict = {"loc_variant": variant or PRIMARY["loc_variant"], "signal": signal or PRIMARY["signal"]}
     if location:
         query["location_id"] = location
+    if days or start or end:
+        last_t = None
+        if days and not end and not start:
+            score_q = {k: query[k] for k in ("location_id", "loc_variant", "signal") if k in query}
+            last_score = DB[score_store.COLLECTION].find_one(score_q, {"day": 1}, sort=[("day", -1)])
+            if last_score:
+                last_t = last_score["day"] + timedelta(days=1)
+        lo, hi = _window(days, start, end, last_t)
+        if lo is not None or hi is not None:
+            query["time"] = {}
+            if lo is not None:
+                query["time"]["$gte"] = lo
+            if hi is not None:
+                query["time"]["$lt"] = hi
     return [clean(a) for a in DB.alerts.find(query).sort("time", -1).limit(limit)]
 
 
@@ -207,10 +271,10 @@ def alerts(location: str | None = None, variant: str | None = None, signal: str 
 async def stream():
     """Server-sent events: one message per new alert, from the scorer's Redis channel."""
     async def events():
-        client = aioredis.from_url(REDIS_URL, decode_responses=True)
+        client = aioredis.from_url(REDIS_URL, decode_responses=True, socket_connect_timeout=1.0)
         pubsub = client.pubsub()
-        await pubsub.subscribe(PREFIX + "alerts")
         try:
+            await pubsub.subscribe(PREFIX + "alerts")
             yield "event: hello\ndata: {}\n\n"
             while True:
                 message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=15)
@@ -219,7 +283,12 @@ async def stream():
                 else:
                     yield ": keep-alive\n\n"
                 await asyncio.sleep(0.1)
+        except Exception:
+            yield ": stream unavailable (redis offline)\n\n"
         finally:
-            await pubsub.unsubscribe()
+            try:
+                await pubsub.unsubscribe()
+            except Exception:
+                pass
             await client.aclose()
     return StreamingResponse(events(), media_type="text/event-stream")

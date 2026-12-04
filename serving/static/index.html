@@ -33,6 +33,27 @@ header h1 { font-size: 16px; margin: 0; font-weight: 600; }
 .dot.stale { background: var(--ink-3); }
 main { display: grid; grid-template-columns: minmax(260px, 320px) 1fr; gap: 16px; padding: 16px 20px; }
 @media (max-width: 860px) { main { grid-template-columns: 1fr; padding: 12px 16px; } }
+.map-card { grid-column: 1 / -1; }
+.map-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
+.map-head h2 { margin: 0; }
+.map-legend { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 11px; color: var(--ink-2); }
+.map-scale { display: inline-flex; align-items: center; gap: 5px; }
+.map-scale i { display: inline-block; width: 64px; height: 7px; border-radius: 4px;
+  background: linear-gradient(90deg, #2a78d6 0%, #1baf7a 35%, #e8a23b 70%, #d03b3b 100%); }
+.map-wrap { position: relative; border: 1px solid var(--grid); border-radius: 6px; overflow: hidden;
+  background: var(--page); }
+.map-wrap svg { display: block; width: 100%; height: auto; }
+.map-land { fill: var(--surface); stroke: var(--border); stroke-width: 0.7; stroke-linejoin: round; }
+.map-grid { stroke: var(--grid); stroke-width: 0.5; stroke-dasharray: 2 3; }
+.map-lane { fill: none; stroke: var(--ink-3); stroke-opacity: 0.25; stroke-width: 1; stroke-dasharray: 4 4; }
+.map-node { cursor: pointer; }
+.map-node circle.core { transition: r .15s ease; }
+.map-node:hover circle.core { stroke-width: 2.5; }
+.map-node text { fill: var(--ink-2); font-size: 9.5px; font-weight: 500; paint-order: stroke;
+  stroke: var(--page); stroke-width: 3px; stroke-linejoin: round; pointer-events: none; }
+.map-node.selected text { fill: var(--ink); font-weight: 700; }
+@keyframes pulse { 0% { r: 6; opacity: .9; } 100% { r: 22; opacity: 0; } }
+.map-pulse { fill: none; stroke: var(--critical); stroke-width: 1.6; animation: pulse 2s ease-out infinite; pointer-events: none; }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 14px; min-width: 0; }
 .card h2 { font-size: 13px; margin: 0 0 10px; font-weight: 600; color: var(--ink-2); text-transform: uppercase; letter-spacing: .03em; }
 table { width: 100%; border-collapse: collapse; }
@@ -97,6 +118,21 @@ svg text { fill: var(--ink-3); font-size: 10px; }
   <div class="status" id="status">Loading…</div>
 </header>
 <main>
+  <section class="card map-card">
+    <div class="map-head">
+      <h2>Global Risk Heatmap</h2>
+      <div class="map-legend">
+        <span class="map-scale">Cool <i aria-hidden="true"></i> Critical</span>
+        <span>Glow radius &amp; intensity reflect active risk</span>
+        <span class="seg" id="map-metric">
+          <button data-m="z" class="on">Risk z</button><button data-m="level">Long-run %</button>
+        </span>
+      </div>
+    </div>
+    <div class="map-wrap" id="world-map">
+      <div class="tip" id="map-tip" hidden></div>
+    </div>
+  </section>
   <section class="card">
     <h2>Locations</h2>
     <table>
@@ -126,13 +162,14 @@ svg text { fill: var(--ink-3); font-size: 10px; }
 </main>
 <div class="toast" id="toast"></div>
 
+<script src="/static/world_coast.js"></script>
 <script>
 const CAMEO = {"13": "Threaten", "14": "Protest", "15": "Military posture", "17": "Coerce",
                "18": "Assault", "19": "Fight", "20": "Mass violence"};
 const VARIANT_LABEL = {"gazetteer": "Gazetteer (radius + named sea areas)", "circle": "Radius only",
                        "region": "Region box", "region+country": "Region box + country"};
 const SIGNAL_LABEL = {"incident": "Incident-weighted", "event": "Event-weighted", "count": "Article count"};
-const state = { loc: null, variant: null, signal: null, days: 30, from: "", to: "", request: 0, meta: null, latest: null, hoverT: null };
+const state = { loc: null, variant: null, signal: null, days: 30, from: "", to: "", request: 0, meta: null, latest: null, hoverT: null, mapMetric: "z", ranking: [] };
 const SNAP_MS = {"15min": 9e5, "1h": 36e5, "6h": 216e5, "1D": 864e5};
 // Window of the detail charts: one of the day buttons (0 = all history), or From / To dates.
 function rangeQuery() {
@@ -265,6 +302,11 @@ async function init() {
   };
   $("rank-note").textContent = `Ranked by z of the ${SIGNAL_LABEL[state.meta.primary.signal].toLowerCase()} signal, ` +
     `${VARIANT_LABEL[state.meta.primary.loc_variant].toLowerCase()}. Rules ${state.meta.rules_version}.`;
+  for (const b of $("map-metric").querySelectorAll("button")) b.onclick = () => {
+    $("map-metric").querySelectorAll("button").forEach(x => x.classList.toggle("on", x === b));
+    state.mapMetric = b.dataset.m;
+    renderMap(state.ranking);
+  };
   await refresh(true);
   setInterval(() => refresh(false), 15000);
   const es = new EventSource("/api/stream");
@@ -275,20 +317,119 @@ async function init() {
 
 async function refresh(first) {
   const [status, ranking] = await Promise.all([api("/api/status"), api("/api/ranking")]);
-  renderStatus(status); renderRanking(ranking);
+  state.ranking = ranking;
+  renderStatus(status); renderRanking(ranking); renderMap(ranking);
   if (first) select(ranking[0]?.id || state.meta.locations[0].id);
   else if (status.latest !== state.latest) renderDetail();
   state.latest = status.latest;
 }
 
+// ---------------------------------------------------------------- world risk heatmap (SVG)
+const MAP_W = 1000, MAP_H = 380;
+const projX = lon => ((lon + 180) / 360) * MAP_W;
+const projY = lat => ((78 - lat) / 138) * MAP_H;   // 78N down to -60S
+const LABEL_OFFSET = {
+  bab_el_mandeb: [10, 10], suez: [-10, -10], hormuz: [10, -8], bosporus: [0, -10],
+  luzon: [10, 8], taiwan_strait: [-10, -10], panama: [-10, 12], baltimore: [10, -8],
+  malacca: [-10, 12], dover: [-10, -10],
+};
+const SEA_LANES = [
+  [[-79.7, 9.1], [-76.6, 39.26], [1.45, 51.0]],
+  [[-79.7, 9.1], [-5.6, 36.0], [32.33, 30.6], [43.35, 12.6], [56.3, 26.7]],
+  [[43.35, 12.6], [80.0, 6.0], [101.2, 2.7], [119.6, 24.2], [121.0, 20.6], [135.0, 34.0]],
+];
+function heatIntensity(row) {
+  if (state.mapMetric === "level") {
+    return row.level_pct == null ? 0.08 : Math.max(0.08, Math.min(1, row.level_pct / 100));
+  }
+  if (row.z == null) return 0.08;
+  const az = state.meta?.alert_z || 3.0;
+  return Math.max(0.08, Math.min(1, (row.z + 0.5) / (az + 1.5)));
+}
+function heatColor(t) {
+  if (t >= 0.72) return "#d03b3b";
+  if (t >= 0.48) return "#e88b33";
+  if (t >= 0.28) return "#1baf7a";
+  return "#2a78d6";
+}
+function renderMap(rows) {
+  const wrap = $("world-map");
+  if (!state.meta) return;
+  const byId = Object.fromEntries((rows || []).map(r => [r.id, r]));
+  const coastPaths = (window.WORLD_COAST || []).map(poly =>
+    "M" + poly.map(([lo, la]) => `${projX(lo).toFixed(1)},${projY(la).toFixed(1)}`).join("L") + "Z").join(" ");
+  let grid = "";
+  for (const la of [-30, 0, 30, 60])
+    grid += `<line class="map-grid" x1="0" x2="${MAP_W}" y1="${projY(la).toFixed(1)}" y2="${projY(la).toFixed(1)}"/>`;
+  for (const lo of [-120, -60, 0, 60, 120])
+    grid += `<line class="map-grid" y1="0" y2="${MAP_H}" x1="${projX(lo).toFixed(1)}" x2="${projX(lo).toFixed(1)}"/>`;
+  const lanes = SEA_LANES.map(pts =>
+    `<path class="map-lane" d="M${pts.map(([lo, la]) => `${projX(lo).toFixed(1)},${projY(la).toFixed(1)}`).join("L")}"/>`).join("");
+
+  let defs = `<filter id="heat-blur" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="7"/></filter>`;
+  let glows = "", nodes = "";
+  for (const loc of state.meta.locations) {
+    const row = byId[loc.id] || { id: loc.id, name: loc.name, z: null, level_pct: null, n_events: null, alert_24h: false };
+    const cx = projX(loc.lon), cy = projY(loc.lat);
+    const t = heatIntensity(row), col = heatColor(t);
+    const gid = `g-${loc.id}`;
+    const rGlow = 16 + t * 34;
+    defs += `<radialGradient id="${gid}"><stop offset="0%" stop-color="${col}" stop-opacity="${(0.35 + t * 0.5).toFixed(2)}"/>` +
+            `<stop offset="55%" stop-color="${col}" stop-opacity="${(0.14 + t * 0.22).toFixed(2)}"/>` +
+            `<stop offset="100%" stop-color="${col}" stop-opacity="0"/></radialGradient>`;
+    glows += `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${rGlow.toFixed(1)}" fill="url(#${gid})" filter="url(#heat-blur)"/>`;
+    const [dx, dy] = LABEL_OFFSET[loc.id] || [8, -8];
+    const anchor = dx < 0 ? "end" : (dx > 0 ? "start" : "middle");
+    const sel = loc.id === state.loc ? "selected" : "";
+    const shortName = loc.name.replace(" Strait", "").replace(" Canal", "").replace("Strait of ", "").replace("Port of ", "");
+    nodes += `<g class="map-node ${sel}" data-id="${loc.id}">` +
+      (row.alert_24h ? `<circle class="map-pulse" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="6"/>` : "") +
+      (sel ? `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="8.5" fill="none" stroke="var(--ink)" stroke-width="1.5"/>` : "") +
+      `<circle class="core" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${(4 + t * 3).toFixed(1)}" fill="${col}" stroke="var(--page)" stroke-width="1.5"/>` +
+      `<text x="${(cx + dx).toFixed(1)}" y="${(cy + dy).toFixed(1)}" text-anchor="${anchor}">${esc(shortName)}</text></g>`;
+  }
+
+  let tip = $("map-tip");
+  if (!tip) { tip = document.createElement("div"); tip.id = "map-tip"; tip.className = "tip"; tip.hidden = true; }
+  wrap.innerHTML = `<svg viewBox="0 0 ${MAP_W} ${MAP_H}"><defs>${defs}</defs>${grid}<path class="map-land" d="${coastPaths}"/>${lanes}<g>${glows}</g><g>${nodes}</g></svg>`;
+  wrap.appendChild(tip);
+  for (const g of wrap.querySelectorAll(".map-node")) {
+    const id = g.dataset.id, loc = state.meta.locations.find(l => l.id === id), row = byId[id] || {};
+    g.onclick = () => select(id);
+    g.onmousemove = e => {
+      const box = wrap.getBoundingClientRect();
+      tip.innerHTML = `<div><b>${esc(loc.name)}</b></div>` +
+        `<div class="t">z: <b>${fmt(row.z)}</b> · level: <b>${row.level_pct == null ? "–" : fmt(row.level_pct, 0) + "%"}</b></div>` +
+        `<div class="t">events (24h): <b>${row.n_events ?? "–"}</b>${row.alert_24h ? ' · <span style="color:var(--critical)">▲ Alert 24h</span>' : ""}</div>`;
+      tip.hidden = false;
+      const x = e.clientX - box.left + 12, y = e.clientY - box.top - 10;
+      tip.style.left = `${Math.min(x, wrap.clientWidth - tip.offsetWidth - 8)}px`;
+      tip.style.top = `${Math.max(6, Math.min(y, wrap.clientHeight - tip.offsetHeight - 6))}px`;
+    };
+    g.onmouseleave = () => { tip.hidden = true; };
+  }
+}
+
 function renderStatus(s) {
   if (!s.latest) { $("status").textContent = "No scored batches yet."; return; }
-  const replay = s.lag_seconds > 86400;
-  $("status").innerHTML = `<span><span class="dot ${replay ? "stale" : ""}"></span>Latest GDELT batch <b>${fmtTime(s.latest)}</b></span>` +
-    `<span>${replay ? "Replaying history" : `Lag <b>${Math.round(s.lag_seconds / 60)} min</b>`}</span>` +
-    `<span>Scoring <b>${fmt(s.processing_ms_median, 0)} ms</b> median per batch</span>` +
-    `<span>${s.batches_scored.toLocaleString()} batches live` +
-    `${s.bootstrap_until ? ` · history from batch up to ${s.bootstrap_until.slice(0, 8)}` : ""}</span>`;
+  const stale = s.age_seconds != null && s.age_seconds > 2700;
+  const ageText = s.age_seconds == null ? null
+    : s.age_seconds >= 86400 ? `${Math.round(s.age_seconds / 86400)} d`
+    : s.age_seconds >= 3600 ? `${Math.round(s.age_seconds / 3600)} h`
+    : `${Math.round(s.age_seconds / 60)} min`;
+  const replay = s.lag_seconds != null && s.lag_seconds > 86400;
+  const parts = [`<span><span class="dot ${stale || replay ? "stale" : ""}"></span>Latest batch <b>${fmtTime(s.latest)}</b></span>`];
+  if (ageText != null)
+    parts.push(`<span>${stale ? `Stale · updated <b>${ageText} ago</b>` : `Updated <b>${ageText} ago</b>`}</span>`);
+  if (s.lag_seconds != null)
+    parts.push(`<span>${replay ? "Replaying history" : `Batch lag <b>${Math.round(s.lag_seconds / 60)} min</b>`}</span>`);
+  if (s.processing_ms_median != null)
+    parts.push(`<span>Scoring <b>${fmt(s.processing_ms_median, 0)} ms</b> median per batch</span>`);
+  if (s.batches_scored != null)
+    parts.push(`<span>${s.batches_scored.toLocaleString()} batches live${s.bootstrap_until ? ` · history from batch up to ${s.bootstrap_until.slice(0, 8)}` : ""}</span>`);
+  else
+    parts.push(`<span>Batch history (Atlas)</span>`);
+  $("status").innerHTML = parts.join("");
 }
 
 function renderRanking(rows) {
@@ -303,6 +444,7 @@ function renderRanking(rows) {
 function select(id) {
   state.loc = id; $("f-loc").value = id;
   for (const tr of $("ranking").querySelectorAll("tr")) tr.classList.toggle("selected", tr.dataset.id === id);
+  renderMap(state.ranking);
   renderDetail();
 }
 
@@ -314,19 +456,26 @@ async function renderDetail(redrawOnly) {
     const q = `location=${state.loc}&variant=${encodeURIComponent(state.variant)}&signal=${state.signal}`;
     const series = await api(`/api/series?${q}&${rangeQuery()}`);
     const end = series.points.length ? series.points.at(-1).time.slice(0, 10) : "";
-    const trafficWindow = state.from || state.to ? rangeQuery() : `days=${state.days}&end=${end}`;
-    const [traffic, alerts] = await Promise.all([api(`/api/traffic?location=${state.loc}&${trafficWindow}`),
-                                                 api(`/api/alerts?${q}&limit=50`)]);
+    const windowQuery = state.from || state.to ? rangeQuery()
+      : (state.days && end ? `days=${state.days}&end=${end}` : `days=${state.days}`);
+    const [traffic, alerts] = await Promise.all([api(`/api/traffic?location=${state.loc}&${windowQuery}`),
+                                                 api(`/api/alerts?${q}&${windowQuery}&limit=500`)]);
     if (ticket !== state.request) return;
     cache = {series, traffic, alerts};
   }
   const {series, traffic, alerts} = cache;
   const pts = series.points.map(p => ({...p, t: Date.parse(p.time)}));
   charts.length = 0;
-  if (!pts.length) { for (const id of ["c-z", "c-level", "c-traffic"]) $(id).innerHTML = ""; $("tiles").innerHTML = '<p class="empty">No data for this series yet.</p>'; return; }
-  state.xDomain = [pts[0].t, pts.at(-1).t + 9e5];
+  if (!pts.length) {
+    for (const id of ["c-z", "c-level", "c-traffic"]) $(id).innerHTML = "";
+    $("tiles").innerHTML = '<p class="empty">No data for this series yet.</p>';
+    renderAlerts([]);
+    return;
+  }
+  const last = series.latest || pts.at(-1);
+  const endTs = Math.max(pts.at(-1).t, Date.parse(last.time));
+  state.xDomain = [pts[0].t, endTs + 9e5];
   const inWindow = alerts.filter(a => Date.parse(a.time) >= state.xDomain[0] && Date.parse(a.time) < state.xDomain[1]);
-  const last = pts.at(-1);
   $("tiles").innerHTML = [
     [state.to ? "z at end of window" : "Current z", fmt(last.z), `alert at z ≥ ${state.meta.alert_z}`],
     ["Long-run level", last.level_pct == null ? "–" : `${fmt(last.level_pct, 0)}%`, "percentile of all history"],
@@ -336,11 +485,12 @@ async function renderDetail(redrawOnly) {
 
   const markers = inWindow.map(a => ({t: Date.parse(a.time), label: `Alert, z ${fmt(a.z)}`}));
   const zs = pts.map(p => p.z).filter(v => v != null);
-  const zMax = Math.max(state.meta.alert_z + 1, Math.min(30, Math.max(...zs, 0) * 1.1));
+  const Z_CLIP = 30;
+  const zMax = Math.max(state.meta.alert_z + 1, Math.min(Z_CLIP, Math.max(...zs, 0) * 1.1));
   const snap = SNAP_MS[series.resolution] || 9e5;
   lineChart($("c-z"), {
     title: `<b>Risk z</b><span class="key" style="color:${css("--s1")}"><i></i>${SIGNAL_LABEL[state.signal]}</span>
-            <span class="key" style="color:var(--critical)">▲ alert</span><span>clipped at 30</span>`,
+            <span class="key" style="color:var(--critical)">▲ alert</span><span>clipped at ${Z_CLIP}</span>`,
     height: 170, yDomain: [Math.min(-2, ...zs), zMax], snapMs: snap, tipFormat: v => fmt(v, 2),
     series: [{name: "z", color: css("--s1"), points: pts.map(p => ({t: p.t, v: p.z}))}],
     refs: [{v: state.meta.alert_z, label: `alert threshold z = ${state.meta.alert_z}`}], markers,
@@ -356,8 +506,11 @@ async function renderDetail(redrawOnly) {
     const lastBand = bands.at(-1);
     if (lastBand && p.t - lastBand[1] <= 864e5) lastBand[1] = p.t + 864e5; else bands.push([p.t, p.t + 864e5]);
   }
+  const locMeta = state.meta.locations.find(l => l.id === state.loc);
+  const trafficNoun = locMeta?.kind === "port" ? "port calls" : "transits";
+  const smoothDays = locMeta?.smooth_days ?? 3;
   if (!tp.length) {
-    $("c-traffic").innerHTML = `<div class="title"><b>PortWatch daily transits</b></div>
+    $("c-traffic").innerHTML = `<div class="title"><b>PortWatch daily ${trafficNoun}</b></div>
       <p class="empty">No PortWatch data in this window yet: PortWatch publishes weekly, about a week behind.
       Pick a longer range to compare with traffic.</p>`;
     renderAlerts(alerts);
@@ -365,12 +518,12 @@ async function renderDetail(redrawOnly) {
   }
   const tMax = Math.max(1, ...tp.map(p => Math.max(p.transits, p.baseline || 0)));
   lineChart($("c-traffic"), {
-    title: `<b>PortWatch daily transits</b> <span>(ground truth, published weekly)</span>
-            <span class="key" style="color:${css("--ink")}"><i></i>3-day mean</span>
+    title: `<b>PortWatch daily ${trafficNoun}</b> <span>(ground truth, published weekly)</span>
+            <span class="key" style="color:${css("--ink")}"><i></i>${smoothDays}-day mean</span>
             <span class="key" style="color:${css("--ink-2")}"><i class="dash"></i>baseline</span>
             <span class="key" style="color:${css("--serious")}"><i class="box" style="background:var(--shade)"></i>disruption</span>`,
     height: 130, yDomain: [0, tMax * 1.1], snapMs: 864e5, tipFormat: v => fmt(v, 0), bands,
-    series: [{name: "3-day mean", color: css("--ink"), points: tp.map(p => ({t: p.t, v: p.smooth}))},
+    series: [{name: `${smoothDays}-day mean`, color: css("--ink"), points: tp.map(p => ({t: p.t, v: p.smooth}))},
              {name: "baseline", color: css("--ink-2"), dash: true, width: 1.5, points: tp.map(p => ({t: p.t, v: p.baseline}))}],
   });
   renderAlerts(alerts);
