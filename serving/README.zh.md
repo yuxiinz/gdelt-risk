@@ -18,13 +18,14 @@
 | `GET /api/meta` | 地点、关联方式、信号、主序列、规则版本、阈值 |
 | `GET /api/status` | 最新批次、延迟、处理耗时 |
 | `GET /api/ranking` | 各地点当前状态，按 z 从高到低 |
-| `GET /api/series?location=&variant=&signal=&days=` | 分数序列（30 天以内为 15 分钟粒度，更长时为每小时最大值） |
-| `GET /api/traffic?location=&days=&end=` | PortWatch 日数据 |
+| `GET /api/series?location=&variant=&signal=&days=` 或 `&start=&end=` | 最近 `days` 天（`0` 表示全部历史）或两个日期之间的分数序列；30 天以内为 15 分钟粒度，更长时取每小时、每 6 小时或每天的最大值（见 `resolution`） |
+| `GET /api/traffic?location=&days=&start=&end=` | 同一时间窗口的 PortWatch 日数据 |
 | `GET /api/alerts?location=&variant=&signal=&limit=` | alert 及证据 |
 | `GET /api/stream` | SSE：每条新 alert 推送一次 |
 
 **dashboard**（`static/index.html`）：
 - 顶部状态栏；
+- 时间窗口：3、14、30、120 天，全部历史，或任意起止日期；
 - 地点排名；
 - 三张共享时间轴的图（z、长期水平、PortWatch 流量），鼠标悬停时十字线同步；
 - alert 列表及证据：CAMEO 类别、actor、贡献值、样例链接；

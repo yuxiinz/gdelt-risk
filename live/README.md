@@ -26,11 +26,19 @@ docker compose up -d
 echo "export RISK_MONGO='mongodb+srv://USER:PASSWORD@cluster0.n27g0fr.mongodb.net/'" > .env && chmod 600 .env   # once; .env is git-ignored
 source .env
 ./live/run_live.sh atlas      # snapshot -> Redis, then scorer (writing to Atlas) + producer catching up from T
-RISK_CONFIG=live/run/config.yaml RISK_TRAFFIC=live/data/portwatch_daily.parquet .venv/bin/python -m uvicorn serving.api:app --port 8000
+RISK_CONFIG=live/run/config.yaml .venv/bin/python -m uvicorn serving.api:app --port 8000   # PortWatch comes from Atlas
 ./live/run_live.sh stop
 ```
 
 `live/load_snapshot.py` replaces everything under the Redis prefix with the snapshot and writes the cluster's config to `live/run/config.yaml`. The scorer and producer then use exactly the period start (bin numbers), rules, streams and series the cluster used.
+
+**Day to day, the cluster is not needed.** After a stop, a reboot or `docker compose down`:
+
+```bash
+source .env && docker compose up -d && ./live/run_live.sh resume
+```
+
+`resume` keeps the live state in Redis, which persists in a Docker volume, and continues after the last scored batch. The producer catches up from the GDELT archive: a day off is about 96 batches, a few minutes. Use `atlas` again only to take a newer snapshot from the cluster (refreshed history with late GDELT files, new rules or locations), or if the Redis state is gone (`docker compose down -v`).
 
 ## Running on the real GDELT feed (everything local)
 

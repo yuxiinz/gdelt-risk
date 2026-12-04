@@ -6,6 +6,8 @@
 #     1. load_snapshot.py: snapshot -> local Redis, and the cluster's config -> live/run/config.yaml
 #     2. live scorer, writing new points to Atlas next to the cluster's history
 #     3. producer: catches up from the snapshot time T, then follows the live feed
+#   ./live/run_live.sh resume  after a stop or reboot: keep the Redis state and continue from the
+#                              last scored batch (no cluster, no snapshot; catches up from GDELT)
 #
 #   ./live/run_live.sh         everything local (backfill below, local MongoDB):
 #     1. Spark batch on the backfilled history (period in live/config_live.yaml)
@@ -32,9 +34,7 @@ if [[ "${1:-}" == "stop" ]]; then
 fi
 mkdir -p $RUN
 
-if [[ "${1:-}" == "atlas" ]]; then
-  [[ -n "${RISK_MONGO:-}" ]] || { echo "set RISK_MONGO to the Atlas connection string (e.g. source .env)"; exit 1; }
-  echo "resetting the Kafka topic and checkpoint (Atlas keeps the cluster's history)"
+reset_kafka() {   # the topic only carries batches in flight; the producer re-publishes from its state file
   $PY -c "
 from kafka.admin import KafkaAdminClient
 admin = KafkaAdminClient(bootstrap_servers='localhost:9092')
@@ -42,18 +42,53 @@ if 'gdelt.batches' in admin.list_topics():
     admin.delete_topics(['gdelt.batches'])
 admin.close()"
   rm -rf $RUN/checkpoint
-  echo "1/3 load the cluster's snapshot from Atlas into Redis"
-  UNTIL=$($PY live/load_snapshot.py --config-out $RUN/config.yaml)
-  CONFIG=$RUN/config.yaml
-  echo "$UNTIL" > $RUN/last_stamp.txt          # producer resumes right after the snapshot
-  echo "2/3 live scorer, writing to Atlas (log: $RUN/scorer.log)"
+}
+
+start_live() {   # $1 = last batch stamp already in the live state; scorer + producer continue after it
+  echo "$1" > $RUN/last_stamp.txt
+  echo "live scorer, writing to Atlas (log: $RUN/scorer.log)"
   nohup $PY stream/scorer.py --config $CONFIG --checkpoint $RUN/checkpoint --trigger-seconds 30 \
     > $RUN/scorer.log 2>&1 & echo $! > $RUN/scorer.pid
-  echo "3/3 producer, live GDELT feed from $UNTIL (log: $RUN/producer.log)"
+  echo "producer, live GDELT feed after $1 (log: $RUN/producer.log)"
   nohup $PY live/producer.py live --config $CONFIG --state $RUN/last_stamp.txt --poll-seconds 60 \
     > $RUN/producer.log 2>&1 & echo $! > $RUN/producer.pid
-  echo "dashboard (with RISK_MONGO set): RISK_CONFIG=$CONFIG RISK_TRAFFIC=$D/portwatch_daily.parquet $PY -m uvicorn serving.api:app --port 8000"
-  echo "  (refresh PortWatch first if needed: RISK_CONFIG=$CONFIG RISK_DATA=$D $PY slice_red_sea/portwatch_labels.py)"
+  echo "dashboard: source .env && RISK_CONFIG=$CONFIG $PY -m uvicorn serving.api:app --port 8000"
+}
+
+if [[ "${1:-}" == "atlas" || "${1:-}" == "resume" ]]; then
+  [[ -n "${RISK_MONGO:-}" ]] || { echo "set RISK_MONGO to the Atlas connection string (e.g. source .env)"; exit 1; }
+  for f in $RUN/scorer.pid $RUN/producer.pid; do
+    if [[ -f $f ]] && kill -0 "$(cat "$f")" 2>/dev/null; then echo "already running; ./live/run_live.sh stop first"; exit 1; fi
+  done
+fi
+
+if [[ "${1:-}" == "atlas" ]]; then
+  echo "resetting the Kafka topic and checkpoint (Atlas keeps the cluster's history)"
+  reset_kafka
+  echo "loading the cluster's latest snapshot from Atlas into Redis"
+  UNTIL=$($PY live/load_snapshot.py --config-out $RUN/config.yaml)
+  CONFIG=$RUN/config.yaml
+  start_live "$UNTIL"
+  exit 0
+fi
+
+if [[ "${1:-}" == "resume" ]]; then
+  # Continue from the live state already in Redis (after a reboot, a stop, docker restart).
+  # No cluster, no snapshot: the producer catches up from the last scored batch.
+  [[ -f $RUN/config.yaml ]] || { echo "no $RUN/config.yaml: start once with ./live/run_live.sh atlas"; exit 1; }
+  CONFIG=$RUN/config.yaml
+  LAST=$($PY -c "
+import redis
+r = redis.Redis(decode_responses=True)
+until = r.get('risk:bootstrap_until')
+done = r.smembers('risk:done')
+print(max(done | {until}) if until else '')")
+  if [[ -z "$LAST" ]]; then
+    echo "the live state is not in Redis (e.g. after docker compose down -v); reload it: ./live/run_live.sh atlas"; exit 1
+  fi
+  echo "resuming after the last scored batch $LAST (Redis state kept; Kafka topic and checkpoint reset)"
+  reset_kafka
+  start_live "$LAST"
   exit 0
 fi
 

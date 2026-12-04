@@ -124,27 +124,48 @@ def _primary():
     return {"loc_variant": PRIMARY["loc_variant"], "signal": PRIMARY["signal"]}
 
 
+# Coarsest bucket first: the chart cannot show more points than it has pixels.
+RESOLUTIONS = [(timedelta(days=730), "1D"), (timedelta(days=120), "6h"), (timedelta(days=30), "1h")]
+
+
+def _window(days: int, start: str | None, end: str | None, last: datetime | None):
+    """(start, end) of a request: start / end dates (YYYY-MM-DD, end inclusive) if given, else the
+    last `days` days up to `last`; days = 0 means everything."""
+    stop = datetime.fromisoformat(end) + timedelta(days=1) if end else None
+    if start:
+        return datetime.fromisoformat(start), stop
+    if days == 0 or last is None:
+        return None, stop
+    return (stop or last) - timedelta(days=days), stop
+
+
 @app.get("/api/series")
 def series(location: str, variant: str | None = None, signal: str | None = None,
-           days: int = Query(30, ge=1, le=3650)):
-    """z, long-run level and S for one series. Points are 15-minute values up to 30 days,
-    hourly maxima beyond that (the chart cannot show more points than pixels anyway)."""
+           days: int = Query(30, ge=0, le=36500, description="0 = all history"),
+           start: str | None = Query(None, description="YYYY-MM-DD; overrides days"),
+           end: str | None = Query(None, description="YYYY-MM-DD, inclusive")):
+    """z, long-run level and S_norm for one series over a window. 15-minute values up to 30 days;
+    longer windows are bucketed (maximum per hour, 6 hours or day) and say so in `resolution`."""
     if location not in LOCATIONS:
         raise HTTPException(404, "unknown location")
     query = {"location_id": location, "loc_variant": variant or PRIMARY["loc_variant"],
              "signal": signal or PRIMARY["signal"]}
     last = DB[score_store.COLLECTION].find_one(query, {"day": 1}, sort=[("day", -1)])
     if not last:
-        return {"points": []}
-    start = last["day"] + timedelta(days=1) - timedelta(days=days)
-    frame = score_store.read_points(DB, query, start=start)[["time", "z", "level_pct", "S_norm", "n_events"]]
-    if days > 30 and len(frame):
-        frame = frame.set_index("time").resample("1h").max().dropna(how="all").reset_index()
-    return {"points": [clean(r) for r in frame.to_dict(orient="records")]}
+        return {"points": [], "resolution": "15min"}
+    lo, hi = _window(days, start, end, last["day"] + timedelta(days=1))
+    frame = score_store.read_points(DB, query, start=lo, end=hi)[["time", "z", "level_pct", "S_norm", "n_events"]]
+    resolution = "15min"
+    if len(frame):
+        span = frame["time"].iloc[-1] - frame["time"].iloc[0]
+        resolution = next((r for limit, r in RESOLUTIONS if span > limit), "15min")
+        if resolution != "15min":
+            frame = frame.set_index("time").resample(resolution).max().dropna(how="all").reset_index()
+    return {"points": [clean(r) for r in frame.to_dict(orient="records")], "resolution": resolution}
 
 
 @app.get("/api/traffic")
-def traffic(location: str, days: int = Query(30, ge=1, le=3650), end: str | None = None):
+def traffic(location: str, days: int = Query(30, ge=0, le=36500), start: str | None = None, end: str | None = None):
     """PortWatch daily transits (ground truth) for the same window, with disruption days.
     Read from MongoDB `traffic` when the cluster published it there, else from RISK_TRAFFIC."""
     if location not in LOCATIONS:
@@ -159,8 +180,13 @@ def traffic(location: str, days: int = Query(30, ge=1, le=3650), end: str | None
         return {"points": []}
     if frame.empty:
         return {"points": []}
+    frame["date"] = pd.to_datetime(frame["date"])
     stop = pd.Timestamp(end).normalize() if end else frame["date"].max()
-    frame = frame[(frame["date"] > stop - pd.Timedelta(days=days)) & (frame["date"] <= stop)]
+    if start:
+        first = pd.Timestamp(start).normalize()
+    else:
+        first = frame["date"].min() if days == 0 else stop - pd.Timedelta(days=days) + pd.Timedelta(days=1)
+    frame = frame[(frame["date"] >= first) & (frame["date"] <= stop)].sort_values("date")
     return {"points": [clean({"time": d.to_pydatetime(), "transits": float(n), "smooth": float(s),
                               "baseline": float(b), "disrupted": bool(x)})
                        for d, n, s, b, x in frame[["date", "n_total", "smooth", "baseline", "disrupted"]]

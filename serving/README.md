@@ -18,13 +18,14 @@ Connections are set through environment variables: `RISK_CONFIG`, `RISK_REDIS`, 
 | `GET /api/meta` | Locations, location matches, signals, primary series, rules version, thresholds |
 | `GET /api/status` | Latest batch, lag, processing time |
 | `GET /api/ranking` | Current state of each location, highest z first |
-| `GET /api/series?location=&variant=&signal=&days=` | Score series (15-minute points up to 30 days, hourly maxima beyond that) |
-| `GET /api/traffic?location=&days=&end=` | PortWatch daily traffic |
+| `GET /api/series?location=&variant=&signal=&days=` or `&start=&end=` | Score series for the last `days` days (`0` = all history) or between two dates; 15-minute points up to 30 days, longer windows bucketed to the maximum per hour, 6 hours or day (`resolution`) |
+| `GET /api/traffic?location=&days=&start=&end=` | PortWatch daily traffic for the same window |
 | `GET /api/alerts?location=&variant=&signal=&limit=` | Alerts with evidence |
 | `GET /api/stream` | Server-sent events: one message per new alert |
 
 **Dashboard** (`static/index.html`):
 - a status bar;
+- a time window: 3, 14, 30 or 120 days, all history, or any From / To dates;
 - the location ranking;
 - three charts on a shared time axis (z, long-run level, PortWatch traffic) with a synchronised crosshair;
 - the alert list with evidence: CAMEO category, actors, contribution, sample links;

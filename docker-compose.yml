@@ -1,6 +1,7 @@
 # Live-path services for local development: Kafka (KRaft, one broker), Redis, MongoDB.
 # The producer and the Spark scorer run on the host (.venv) and reach them on localhost.
 #   docker compose up -d          start
+#   docker compose down           stop (Redis keeps the live state in a volume: ./live/run_live.sh resume)
 #   docker compose down -v        stop and delete data
 services:
   kafka:
@@ -28,7 +29,11 @@ services:
     image: redis:7.4
     ports: ["6379:6379"]
     command: ["redis-server", "--appendonly", "yes"]
+    volumes: ["redis-data:/data"]   # live state survives container restarts
 
   mongo:
     image: mongo:7
     ports: ["27017:27017"]
+
+volumes:
+  redis-data:

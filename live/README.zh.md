@@ -26,11 +26,19 @@ docker compose up -d
 echo "export RISK_MONGO='mongodb+srv://USER:PASSWORD@cluster0.n27g0fr.mongodb.net/'" > .env && chmod 600 .env   # 只需一次；.env 不会提交
 source .env
 ./live/run_live.sh atlas      # 快照 → Redis，然后 scorer（写入 Atlas）+ producer 从 T 开始补跑
-RISK_CONFIG=live/run/config.yaml RISK_TRAFFIC=live/data/portwatch_daily.parquet .venv/bin/python -m uvicorn serving.api:app --port 8000
+RISK_CONFIG=live/run/config.yaml .venv/bin/python -m uvicorn serving.api:app --port 8000   # PortWatch 从 Atlas 读取
 ./live/run_live.sh stop
 ```
 
 `live/load_snapshot.py` 会用快照替换 Redis 前缀下的全部内容，并把集群用的配置写到 `live/run/config.yaml`。之后 scorer 和 producer 用的周期起点（决定 bin 编号）、规则、流和序列都与集群完全一致。
+
+**日常运行不需要集群。** 停止、重启电脑或 `docker compose down` 之后：
+
+```bash
+source .env && docker compose up -d && ./live/run_live.sh resume
+```
+
+`resume` 保留 Redis 里的实时状态（存在 Docker volume 中），从最后一个已评分的批次接着跑。producer 从 GDELT 存档补跑：关机一天约 96 批，几分钟追上。只有要换集群的新快照（补上 GDELT 迟到文件后的历史、新规则或新地点），或者 Redis 状态没了（`docker compose down -v`）时，才需要再用 `atlas`。
 
 ## 接入真实 GDELT（全部在本机）
 

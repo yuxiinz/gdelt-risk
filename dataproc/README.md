@@ -69,6 +69,17 @@ SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_month.sh 2023-11-01 2023-1
 
 **Result on 2026-12-03: passed.** Ingest with 8 × 4 cores: 11,712 files per table, 11.89M events and 32.17M mentions, 9 batches missing upstream, 0 failures, 607 s; 0.67 GB events + 1.2 GB mentions in HDFS. Scores match the pandas reference at every point: 36,391 location matches, 140,544 score points, 136 alerts. (The first comparison found 90 Suez events missing from the *reference*: the case-study download box ended at 32°E. The box was widened and the expected result rebuilt; see [findings](../docs/findings_red_sea.md).)
 
+## Full history (once)
+
+The canonical layer does not depend on locations or rules, so the full range is downloaded once, month by month in the background (months already in HDFS are skipped, so it can be re-run after an interruption):
+
+```bash
+nohup env SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_ingest.sh 2022-01-01 2026-12-03 > ~/ingest.log 2>&1 &
+tail -f ~/ingest.log
+```
+
+About 9 s of cluster time per day: five years is 4 to 5 hours, about 55 GB and 15,000 files. End at yesterday: today's GDELT is not complete yet. Scoring and publishing the full history waits until the locations and rules are final, since both change the scores.
+
 ## Step 4: publish to MongoDB Atlas for the live machine
 
 The live layer runs on a PC, which the cluster cannot reach; the two meet in MongoDB Atlas ([docs/design.md](../docs/design.md), section 6).
@@ -104,6 +115,7 @@ Choose an end date close to today: the PC replays from there to now from the GDE
 | `check_env.sh`, `env_probe.py` | Step 1 |
 | `run_smoke.sh`, `compare_outputs.py` | Step 2; `compare_outputs.py` compares against the pandas reference (`--pandas-out`) or another Spark output (`--spark-ref`) |
 | `run_month.sh`, `expected/` | Step 3 |
+| `run_ingest.sh` | Full history, month by month |
 | `run_publish.sh` | Step 4 |
 | `diagnose_diff.py` | When a comparison fails: which events and score points differ, by location, variant and day |
 | `run_slice.sh` | Optional: upload the local case-study data and compare with the pandas reference |

@@ -67,6 +67,17 @@ SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_month.sh 2023-11-01 2023-1
 
 **2026-12-03 结果：通过。** 用 8 × 4 核下载：每张表 11,712 个文件，事件 1,189 万行、报道 3,217 万行，上游缺 9 批，0 失败，用时 607 秒；HDFS 中事件 0.67 GB、报道 1.2 GB。评分与 pandas 参考结果逐点一致：36,391 条地点关联、140,544 个分数点、136 条 alert。（第一次比较发现的是*参考结果*少了 90 条 Suez 事件：案例研究的下载框止于东经 32°。下载框已放宽、预期结果已重建，见 [findings](../docs/findings_red_sea.zh.md)。）
 
+## 全量历史（只需一次）
+
+canonical 层与地点、规则都无关，所以全量只下载一次，在后台按月分段进行（HDFS 中已有的月份会跳过，中断后可以直接重跑）：
+
+```bash
+nohup env SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_ingest.sh 2022-01-01 2026-12-03 > ~/ingest.log 2>&1 &
+tail -f ~/ingest.log
+```
+
+每天约 9 秒集群时间：5 年约 4–5 小时、55 GB、1.5 万个文件。结束日期用昨天：当天的 GDELT 还不完整。全量的评分和发布要等地点和规则定下来再做，因为二者都会改变分数。
+
 ## 第 4 步：发布到 MongoDB Atlas，供实时层使用
 
 实时层在 PC 上，集群连不到它；两边通过 MongoDB Atlas 交接（见 [docs/design.md](../docs/design.zh.md) 第 6 节）。
@@ -100,6 +111,7 @@ dataproc/run_publish.sh 2026-10-01 2026-12-02             # → dataproc/publish
 | `check_env.sh`、`env_probe.py` | 第 1 步 |
 | `run_smoke.sh`、`compare_outputs.py` | 第 2 步；`compare_outputs.py` 可以与 pandas 参考结果（`--pandas-out`）或另一份 Spark 输出（`--spark-ref`）比较 |
 | `run_month.sh`、`expected/` | 第 3 步 |
+| `run_ingest.sh` | 全量历史，按月分段 |
 | `run_publish.sh` | 第 4 步 |
 | `diagnose_diff.py` | 比较失败时用：按地点、变体、日期列出哪些事件和分数点不一致 |
 | `run_slice.sh` | 可选：把本机的切片数据传上去，与 pandas 参考实现比较 |

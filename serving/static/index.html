@@ -51,7 +51,7 @@ tr.loc.selected td:first-child { box-shadow: inset 3px 0 0 var(--s1); }
 .badge.ok { color: var(--ink-3); border: 1px solid var(--border); font-weight: 500; }
 .filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 12px; }
 .filters label { font-size: 12px; color: var(--ink-2); display: flex; gap: 6px; align-items: center; }
-select, button { font: inherit; font-size: 13px; color: var(--ink); background: var(--surface);
+select, button, input[type=date] { font: inherit; font-size: 13px; color: var(--ink); background: var(--surface);
   border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; }
 .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
 .seg button { border: 0; border-radius: 0; padding: 4px 10px; background: transparent; cursor: pointer; }
@@ -111,8 +111,10 @@ svg text { fill: var(--ink-3); font-size: 10px; }
       <label>Location match <select id="f-var"></select></label>
       <label>Signal <select id="f-sig"></select></label>
       <span class="seg" id="f-range">
-        <button data-d="3">3d</button><button data-d="14">14d</button><button data-d="30" class="on">30d</button><button data-d="120">120d</button>
+        <button data-d="3">3d</button><button data-d="14">14d</button><button data-d="30" class="on">30d</button><button data-d="120">120d</button><button data-d="0">All</button>
       </span>
+      <label>From <input type="date" id="f-from"></label>
+      <label>To <input type="date" id="f-to"></label>
     </div>
     <div class="tiles" id="tiles"></div>
     <div class="chart" id="c-z"></div>
@@ -130,7 +132,13 @@ const CAMEO = {"13": "Threaten", "14": "Protest", "15": "Military posture", "17"
 const VARIANT_LABEL = {"gazetteer": "Gazetteer (radius + named sea areas)", "circle": "Radius only",
                        "region": "Region box", "region+country": "Region box + country"};
 const SIGNAL_LABEL = {"incident": "Incident-weighted", "event": "Event-weighted", "count": "Article count"};
-const state = { loc: null, variant: null, signal: null, days: 30, meta: null, latest: null, hoverT: null };
+const state = { loc: null, variant: null, signal: null, days: 30, from: "", to: "", request: 0, meta: null, latest: null, hoverT: null };
+const SNAP_MS = {"15min": 9e5, "1h": 36e5, "6h": 216e5, "1D": 864e5};
+// Window of the detail charts: one of the day buttons (0 = all history), or From / To dates.
+function rangeQuery() {
+  if (state.from || state.to) return `days=0${state.from ? `&start=${state.from}` : ""}${state.to ? `&end=${state.to}` : ""}`;
+  return `days=${state.days}`;
+}
 const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const $ = id => document.getElementById(id);
 const fmt = (v, d = 1) => v == null || Number.isNaN(v) ? "–" : Number(v).toFixed(d);
@@ -247,7 +255,13 @@ async function init() {
   $("f-sig").onchange = e => { state.signal = e.target.value; renderDetail(); };
   for (const b of $("f-range").querySelectorAll("button")) b.onclick = () => {
     $("f-range").querySelectorAll("button").forEach(x => x.classList.toggle("on", x === b));
-    state.days = +b.dataset.d; renderDetail();
+    state.days = +b.dataset.d; state.from = state.to = ""; $("f-from").value = $("f-to").value = "";
+    renderDetail();
+  };
+  for (const id of ["f-from", "f-to"]) $(id).onchange = () => {
+    state.from = $("f-from").value; state.to = $("f-to").value;
+    $("f-range").querySelectorAll("button").forEach(x => x.classList.remove("on"));
+    renderDetail();
   };
   $("rank-note").textContent = `Ranked by z of the ${SIGNAL_LABEL[state.meta.primary.signal].toLowerCase()} signal, ` +
     `${VARIANT_LABEL[state.meta.primary.loc_variant].toLowerCase()}. Rules ${state.meta.rules_version}.`;
@@ -296,11 +310,14 @@ let cache = {};
 async function renderDetail(redrawOnly) {
   if (!state.loc) return;
   if (!redrawOnly || !cache.series) {
+    const ticket = ++state.request;   // a slower, older request must not overwrite a newer window
     const q = `location=${state.loc}&variant=${encodeURIComponent(state.variant)}&signal=${state.signal}`;
-    const series = await api(`/api/series?${q}&days=${state.days}`);
+    const series = await api(`/api/series?${q}&${rangeQuery()}`);
     const end = series.points.length ? series.points.at(-1).time.slice(0, 10) : "";
-    const [traffic, alerts] = await Promise.all([api(`/api/traffic?location=${state.loc}&days=${state.days}&end=${end}`),
+    const trafficWindow = state.from || state.to ? rangeQuery() : `days=${state.days}&end=${end}`;
+    const [traffic, alerts] = await Promise.all([api(`/api/traffic?location=${state.loc}&${trafficWindow}`),
                                                  api(`/api/alerts?${q}&limit=50`)]);
+    if (ticket !== state.request) return;
     cache = {series, traffic, alerts};
   }
   const {series, traffic, alerts} = cache;
@@ -308,10 +325,10 @@ async function renderDetail(redrawOnly) {
   charts.length = 0;
   if (!pts.length) { for (const id of ["c-z", "c-level", "c-traffic"]) $(id).innerHTML = ""; $("tiles").innerHTML = '<p class="empty">No data for this series yet.</p>'; return; }
   state.xDomain = [pts[0].t, pts.at(-1).t + 9e5];
-  const inWindow = alerts.filter(a => Date.parse(a.time) >= state.xDomain[0]);
+  const inWindow = alerts.filter(a => Date.parse(a.time) >= state.xDomain[0] && Date.parse(a.time) < state.xDomain[1]);
   const last = pts.at(-1);
   $("tiles").innerHTML = [
-    ["Current z", fmt(last.z), `alert at z ≥ ${state.meta.alert_z}`],
+    [state.to ? "z at end of window" : "Current z", fmt(last.z), `alert at z ≥ ${state.meta.alert_z}`],
     ["Long-run level", last.level_pct == null ? "–" : `${fmt(last.level_pct, 0)}%`, "percentile of all history"],
     ["Relevant events", last.n_events ?? "–", "with a mention in the last 24 h"],
     ["Alerts in view", inWindow.length, inWindow.length ? `latest ${fmtTime(inWindow[0].time).slice(0, 10)}` : "none in this window"],
@@ -320,7 +337,7 @@ async function renderDetail(redrawOnly) {
   const markers = inWindow.map(a => ({t: Date.parse(a.time), label: `Alert, z ${fmt(a.z)}`}));
   const zs = pts.map(p => p.z).filter(v => v != null);
   const zMax = Math.max(state.meta.alert_z + 1, Math.min(30, Math.max(...zs, 0) * 1.1));
-  const snap = state.days > 30 ? 36e5 : 9e5;
+  const snap = SNAP_MS[series.resolution] || 9e5;
   lineChart($("c-z"), {
     title: `<b>Risk z</b><span class="key" style="color:${css("--s1")}"><i></i>${SIGNAL_LABEL[state.signal]}</span>
             <span class="key" style="color:var(--critical)">▲ alert</span><span>clipped at 30</span>`,
