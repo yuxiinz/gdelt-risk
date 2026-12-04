@@ -47,7 +47,7 @@ PY
     echo "== 1. ingest"
     t=$(date +%s)
     dataproc/submit.sh batch/ingest_spark.py --start "$START" --end "$END" --out "hdfs://$HDFS_BASE" 2>&1 \
-      | grep -E "files,|Error|Exception" | sort -u || true
+      | grep -E "files,|Error|Exception" | grep -v GoogleCloudStorageImpl | sort -u || true
     echo "ingest seconds: $(( $(date +%s) - t ))"
   fi
   echo "== 2. score"

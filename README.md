@@ -37,7 +37,7 @@ Each store has one job: HDFS keeps the full raw data that Spark recomputes from,
 | Hand-off: cluster → Atlas → PC | ✅ | 2026-12-04: published 2026-10-01 to 12-02 (12,096 files, none missing; 504 score day documents; 0.2 MB snapshot) in about 16 minutes. The PC loaded the snapshot, caught up 103 batches, then ran 1 minute behind GDELT at about 40 ms of scoring per batch |
 | Day-to-day running | ✅ | `run_live.sh resume` continues after a reboot without the cluster. A file GDELT skips holds the feed for 10 minutes instead of 45 |
 | Dashboard | ✅ | Location ranking, z, long-run level, PortWatch traffic, alert evidence; windows of 3 to 120 days, all history, or any dates |
-| Full history in HDFS | 🔄 running | `dataproc/run_ingest.sh 2022-01-01 2026-12-03`: about 4 to 5 hours, 55 GB |
+| Full history in HDFS | 🔄 running | `dataproc/run_ingest.sh 2022-01-01 2026-12-03`: about 400 s per month, so about 6.5 hours; 55 GB |
 
 ### Not done yet, in priority order
 

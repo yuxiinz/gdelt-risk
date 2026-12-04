@@ -78,7 +78,7 @@ nohup env SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_ingest.sh 2022-0
 tail -f ~/ingest.log
 ```
 
-About 9 s of cluster time per day: five years is 4 to 5 hours, about 55 GB and 15,000 files. End at yesterday: today's GDELT is not complete yet. Scoring and publishing the full history waits until the locations and rules are final, since both change the scores.
+Measured on 2022 with 8 × 4 cores: about 400 s per month (0 failures; a few batches missing upstream). Five years is about 6.5 hours, about 55 GB and 15,000 files. End at yesterday: today's GDELT is not complete yet. Scoring and publishing the full history waits until the locations and rules are final, since both change the scores.
 
 ## Step 4: publish to MongoDB Atlas for the live machine
 

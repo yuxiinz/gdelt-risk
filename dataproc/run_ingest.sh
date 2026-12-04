@@ -6,8 +6,8 @@
 #   nohup env SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_ingest.sh 2022-01-01 2026-12-03 > ~/ingest.log 2>&1 &
 #   tail -f ~/ingest.log
 #
-# About 9 s of cluster time per day with 8 x 4 cores (2023-11..12: 61 days in 524-607 s):
-# five years is roughly 4-5 hours, about 55 GB (x3 replicas in HDFS) and 15,000 files.
+# About 400 s per month with 8 x 4 cores (measured on 2022): five years is about 6.5 hours,
+# about 55 GB (x3 replicas in HDFS) and 15,000 files.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 START=$1; END=$2
@@ -33,7 +33,7 @@ for month in "${MONTHS[@]}"; do
   fi
   t=$(date +%s)
   result=$(dataproc/submit.sh batch/ingest_spark.py --start "$FROM" --end "$TO" --out "hdfs://$HDFS_BASE" 2>&1 \
-           | grep -E "files,|Error|Exception" | sort -u | tr '\n' ' ' || true)
+           | grep -E "files,|Error|Exception" | grep -v GoogleCloudStorageImpl | sort -u | tr '\n' ' ' || true)
   echo "$FROM .. $TO: ${result:-no output (check the job)} ($(( $(date +%s) - t )) s)" | tee -a "$OUT"
 done
 hdfs dfs -du -s -h "$HDFS_BASE/canonical/gdelt_events" "$HDFS_BASE/canonical/gdelt_mentions" | tee -a "$OUT"
