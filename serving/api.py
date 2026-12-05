@@ -16,6 +16,7 @@ RISK_MONGO, RISK_MONGO_DB, RISK_TRAFFIC.
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import math
 import os
@@ -33,14 +34,15 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pymongo import MongoClient
+from pymongo.errors import PyMongoError
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from common import score_store  # noqa: E402
 from common.config import load_config  # noqa: E402
 from common.gdelt import EVENT_COLUMNS, STREAMS, config_streams, fetch_table  # noqa: E402
-from common.scoring import haversine_km  # noqa: E402
 from common.score_store import DEFAULT_MONGO_DB, DEFAULT_PRIMARY, DEFAULT_REDIS_PREFIX  # noqa: E402
+from slice_red_sea import score as slice_score  # noqa: E402
 
 CONFIG = load_config(os.environ.get("RISK_CONFIG", ROOT / "slice_red_sea" / "config.yaml"))
 REDIS_URL = os.environ.get("RISK_REDIS", "redis://localhost:6379/0")
@@ -276,6 +278,14 @@ def alerts(location: str | None = None, variant: str | None = None, signal: str 
     return [clean(a) for a in DB.alerts.find(query).sort("time", -1).limit(limit)]
 
 
+# Run directory of the live layer (same default and variable as live/run_live.sh): its archive holds
+# every live batch unfiltered, so alert news can be explained without downloading from GDELT.
+RUN_DIR = Path(os.environ.get("RISK_RUN", "live/run"))
+RUN_DIR = RUN_DIR if RUN_DIR.is_absolute() else ROOT / RUN_DIR
+NEWS_THREADS = int(os.environ.get("RISK_NEWS_THREADS", "8"))
+NEWS_CACHE_SIZE = 256
+_NEWS_CACHE: OrderedDict = OrderedDict()   # (location, variant, signal, time) -> recomputed evidence
+_NEWS_LOCK = threading.Lock()
 _THREAD_LOCAL = threading.local()
 
 
@@ -285,43 +295,47 @@ def _session() -> requests.Session:
     return _THREAD_LOCAL.session
 
 
-def _load_window_events(lo_dt: datetime, hi_dt: datetime, streams: list[str]) -> pd.DataFrame:
-    """Load unfiltered global events from live archive when present, else GDELT export files.
+def _window_stamps(alert_dt: datetime, hours: float) -> list[str]:
+    """The 15-minute batches of the alert's window (t - window, t]: the bins its score used."""
+    end = alert_dt.replace(minute=alert_dt.minute - alert_dt.minute % 15, second=0, microsecond=0)
+    n = int(hours * 4)
+    return [(end - timedelta(minutes=15 * i)).strftime("%Y%m%d%H%M%S") for i in range(n - 1, -1, -1)]
+
+
+def _load_window_events(stamps: list[str], streams: list[str]) -> tuple[pd.DataFrame, bool]:
+    """Raw GDELT events of these batches: from the live archive where it has them, the rest
+    downloaded from GDELT. Returns (events, complete); complete is False if a download failed.
 
     Pre-filtered `candidates/events` directories may omit locations added later, so they are
-    used only as an offline fallback if neither the full archive nor GDELT yields data."""
-    stamps = []
-    cur = lo_dt.replace(minute=(lo_dt.minute // 15) * 15, second=0, microsecond=0)
-    while cur <= hi_dt:
-        stamps.append(cur.strftime("%Y%m%d%H%M%S"))
-        cur += timedelta(minutes=15)
+    used only as an offline fallback if neither the archive nor GDELT yields data."""
     if not stamps:
-        return pd.DataFrame()
+        return pd.DataFrame(), True
     lo_s, hi_s = stamps[0], stamps[-1]
     frames, local_stamps = [], set()
-    canonical_dir = ROOT / "live" / "run" / "archive" / "canonical" / "gdelt_events"
-    if canonical_dir.exists() and any(canonical_dir.glob("stream=*")):
+    archive = RUN_DIR / "archive" / "canonical" / "gdelt_events"
+    if archive.exists() and any(archive.glob("stream=*")):
         try:
-            df = pd.read_parquet(canonical_dir, filters=[("batch", ">=", lo_s), ("batch", "<=", hi_s), ("stream", "in", streams)])
-        except Exception:
+            df = pd.read_parquet(archive, filters=[("batch", ">=", lo_s), ("batch", "<=", hi_s), ("stream", "in", streams)])
+        except (OSError, ValueError):   # e.g. a part file being written by the archiver
             df = pd.DataFrame()
         if len(df):
             frames.append(df)
             local_stamps.update((str(b), str(s)) for b, s in zip(df["batch"], df["stream"]))
     missing_jobs = [(st, stream) for st in stamps for stream in streams if (st, stream) not in local_stamps]
+    complete = True
     if missing_jobs:
         def _dl(job):
             st, stream = job
             try:
                 f = fetch_table(_session(), st, STREAMS[stream], "export", EVENT_COLUMNS)
-                if f is not None and len(f):
-                    return f.assign(batch=st, stream=stream)
-            except Exception:
-                return None
-            return None
-        with ThreadPoolExecutor(24) as pool:
+            except Exception:  # noqa: BLE001 - fetch_table already retried
+                return False
+            return f.assign(batch=st, stream=stream) if f is not None and len(f) else None
+        with ThreadPoolExecutor(max(1, min(NEWS_THREADS, len(missing_jobs)))) as pool:
             for part in pool.map(_dl, missing_jobs):
-                if part is not None:
+                if part is False:
+                    complete = False
+                elif part is not None:
                     frames.append(part)
     if not frames:
         cand_roots = [os.environ.get("RISK_DATA"), ROOT / "live" / "data" / "candidates" / "events",
@@ -332,85 +346,79 @@ def _load_window_events(lo_dt: datetime, hi_dt: datetime, streams: list[str]) ->
                 continue
             try:
                 df = pd.read_parquet(cand, filters=[("batch", ">=", lo_s), ("batch", "<=", hi_s), ("stream", "in", streams)])
-            except Exception:
+            except (OSError, ValueError):
                 continue
             if len(df):
                 frames.append(df)
                 break
     if not frames:
-        return pd.DataFrame()
-    return pd.concat(frames, ignore_index=True)
+        return pd.DataFrame(), complete
+    return pd.concat(frames, ignore_index=True), complete
 
 
 def _extract_evidence_from_events(raw: pd.DataFrame, location: str, variant: str, signal: str) -> list[dict]:
+    """Top units of the window from raw events, with the scorer's own event preparation, location
+    variants and incident keys (slice_red_sea/score.py, checked against Spark by the tests).
+    Approximate: article counts are GDELT NumMentions, not the scorer's new mention URLs."""
     if raw.empty:
         return []
-    loc, rules = LOCATIONS[location], CONFIG["rules"]
-    weights = {str(k): float(v) for k, v in rules["root_weights"].items()}
-    overrides = {str(k): float(v) for k, v in rules["event_code_overrides"].items()}
-    df = raw.copy()
-    df["w"] = df["EventCode"].astype(str).map(overrides).fillna(df["EventRootCode"].astype(str).map(weights))
-    df = df[df["w"].notna()]
-    if df.empty:
+    rules = CONFIG["rules"]
+    events = slice_score.prepare_events(raw.assign(stream=raw["stream"].astype(str)), rules)
+    tied = slice_score.assign_locations(events, {**CONFIG, "locations": [LOCATIONS[location]]})
+    tied = tied[tied["loc_variant"] == variant]
+    if tied.empty:
         return []
-    added = pd.to_datetime(df["DATEADDED"].astype(str).str[:14], format="%Y%m%d%H%M%S", errors="coerce")
-    happened = pd.to_datetime(df["SQLDATE"].astype(str).str[:8], format="%Y%m%d", errors="coerce")
-    age = (added.dt.normalize() - happened).dt.days
-    df = df[age.isna() | (age <= rules["max_event_age_days"])]
-    if df.empty:
-        return []
-    geo = pd.to_numeric(df["ActionGeo_Type"], errors="coerce")
-    lat = pd.to_numeric(df["ActionGeo_Lat"], errors="coerce")
-    lon = pd.to_numeric(df["ActionGeo_Long"], errors="coerce")
-    city = geo.isin(rules["city_geo_types"])
-    box = loc["region_bbox"]
-    if variant == "circle":
-        mask = city & (haversine_km(lat, lon, float(loc["lat"]), float(loc["lon"])) <= float(loc["radius_km"]))
-    elif variant == "gazetteer":
-        in_circle = city & (haversine_km(lat, lon, float(loc["lat"]), float(loc["lon"])) <= float(loc["radius_km"]))
-        mask = in_circle | df["ActionGeo_FeatureID"].astype(str).isin([str(f) for f in loc.get("feature_ids", [])])
-    elif variant == "region":
-        mask = city & lat.between(*box["lat"]) & lon.between(*box["lon"])
-    else:
-        in_box = city & lat.between(*box["lat"]) & lon.between(*box["lon"])
-        mask = in_box | (geo.eq(1) & df["ActionGeo_CountryCode"].astype(str).isin(loc.get("country_fallback", [])))
-    matched = df[mask].drop_duplicates(subset=["GLOBALEVENTID"]).copy()
-    if matched.empty:
-        return []
-    matched["nm"] = pd.to_numeric(matched.get("NumMentions"), errors="coerce").fillna(1).clip(lower=1)
-    matched["SOURCEURL"] = matched["SOURCEURL"].fillna("").astype(str)
-    matched = matched.sort_values(["nm", "DATEADDED"], ascending=[False, False])
+    tied = tied.assign(
+        unit_key=slice_score.incident_key(tied, rules),
+        nm=pd.to_numeric(tied["NumMentions"], errors="coerce").fillna(1).clip(lower=1),
+        SOURCEURL=tied["SOURCEURL"].fillna("").astype(str)).sort_values(["nm", "added"], ascending=False)
     if signal == "count":
-        urls = list(dict.fromkeys(u for u in matched["SOURCEURL"] if u))[:5]
-        return [{"unit": "_", "contribution": round(float(len(urls)), 3),
-                 "new_urls_24h": int(matched["nm"].sum()), "sample_urls": urls[:3]}]
-    if signal == "event":
-        matched["contrib"] = matched["w"] * matched["nm"].map(math.log1p)
-        top = matched.sort_values("contrib", ascending=False).head(5)
-        return [{"unit": str(r["GLOBALEVENTID"]), "contribution": round(float(r["contrib"]), 3),
-                 "new_urls_24h": int(r["nm"]),
-                 "sample_urls": [r["SOURCEURL"]] if r["SOURCEURL"] else []}
-                for _, r in top.iterrows()]
-    a1 = matched["Actor1Code"].fillna("").astype(str)
-    a2 = matched["Actor2Code"].fillna("").astype(str)
-    matched["unit"] = [
-        f"{location}|{variant}|{root}|{min(x, y)}~{max(x, y)}#1"
-        for root, x, y in zip(matched["EventRootCode"].astype(str), a1, a2)
-    ]
+        urls = list(dict.fromkeys(u for u in tied["SOURCEURL"] if u))
+        return [{"unit": "_", "contribution": float(len(urls)), "new_urls_24h": len(urls), "sample_urls": urls[:3]}]
     out = []
-    for unit, g in matched.groupby("unit"):
+    for unit, g in tied.groupby("event_id" if signal == "event" else "unit_key"):
         nm = int(g["nm"].sum())
-        w = float(g["w"].iloc[0])
-        urls = list(dict.fromkeys(u for u in g["SOURCEURL"] if u))[:3]
-        out.append({"unit": unit, "contribution": round(w * math.log1p(nm), 3),
-                    "new_urls_24h": nm, "sample_urls": urls})
+        weight = float(g.sort_values("added")["weight"].iloc[0])   # rules v2: the first event's weight
+        out.append({"unit": str(unit), "contribution": round(weight * math.log1p(nm), 3), "new_urls_24h": nm,
+                    "sample_urls": list(dict.fromkeys(u for u in g["SOURCEURL"] if u))[:3]})
     out.sort(key=lambda d: (-d["contribution"], -d["new_urls_24h"], d["unit"]))
     return out[:5]
 
 
+def _window_evidence(location: str, variant: str, signal: str, alert_dt: datetime) -> list[dict]:
+    """Recomputed evidence for the alert window, cached in memory (also when empty) so a repeated
+    click does not download the window again; not cached when a download failed."""
+    key = (location, variant, signal, alert_dt)
+    with _NEWS_LOCK:
+        if key in _NEWS_CACHE:
+            _NEWS_CACHE.move_to_end(key)
+            return _NEWS_CACHE[key]
+    raw, complete = _load_window_events(_window_stamps(alert_dt, CONFIG["rules"]["window_hours"]),
+                                        config_streams(CONFIG))
+    found = _extract_evidence_from_events(raw, location, variant, signal)
+    if complete:
+        with _NEWS_LOCK:
+            _NEWS_CACHE[key] = found
+            while len(_NEWS_CACHE) > NEWS_CACHE_SIZE:
+                _NEWS_CACHE.popitem(last=False)
+    return found
+
+
+def _with_urls(stored: list[dict], found: list[dict]) -> list[dict]:
+    """The scorer's evidence unchanged, with sample URLs filled in from the recomputed units
+    (incident ids match on the part before '#seq', events on the id, count on '_')."""
+    urls = {}
+    for e in found:
+        urls.setdefault(str(e["unit"]).split("#")[0], e.get("sample_urls") or [])
+    return [e if e.get("sample_urls") else {**e, "sample_urls": urls.get(str(e.get("unit", "")).split("#")[0], [])[:3]}
+            for e in stored]
+
+
 @app.get("/api/alert_news")
 def alert_news(location: str, time: str, variant: str | None = None, signal: str | None = None):
-    """Return news evidence for a historical or live alert, backfilling from local/GDELT archive if missing."""
+    """News links for a historical or live alert. The stored evidence (the scorer's contributions)
+    is never replaced: only its missing sample URLs are filled in from the alert's own window.
+    An alert without stored evidence gets recomputed evidence, marked approximate and not stored."""
     if location not in LOCATIONS:
         raise HTTPException(404, "unknown location")
     var = variant or PRIMARY["loc_variant"]
@@ -423,23 +431,19 @@ def alert_news(location: str, time: str, variant: str | None = None, signal: str
         raise HTTPException(400, f"invalid time: {err}") from err
 
     doc = DB.alerts.find_one({"location_id": location, "loc_variant": var, "signal": sig, "time": alert_dt})
-    if doc and doc.get("evidence") and any(e.get("sample_urls") for e in doc["evidence"]):
-        return {"evidence": clean(doc["evidence"]), "cached": True}
-
-    win_h = int(CONFIG["rules"]["window_hours"])
-    streams = config_streams(CONFIG)
-    raw = _load_window_events(alert_dt - timedelta(hours=win_h), alert_dt, streams)
-    evidence = _extract_evidence_from_events(raw, location, var, sig)
-    if not evidence:
-        raw_wide = _load_window_events(alert_dt - timedelta(days=3), alert_dt - timedelta(hours=win_h, minutes=15), streams)
-        evidence = _extract_evidence_from_events(raw_wide, location, var, sig)
-    if evidence:
-        try:
-            aid = score_store.alert_id({"location_id": location, "loc_variant": var, "signal": sig, "time": alert_dt})
-            DB.alerts.update_one({"_id": aid}, {"$set": {"evidence": evidence}})
-        except Exception:
+    stored = (doc or {}).get("evidence") or []
+    if stored and any(e.get("sample_urls") for e in stored):
+        return {"evidence": clean(stored), "cached": True}
+    found = _window_evidence(location, var, sig, alert_dt)
+    if not stored:
+        return {"evidence": clean(found), "cached": False, "approximate": True}
+    filled = _with_urls(stored, found)
+    if any(e.get("sample_urls") for e in filled):
+        try:   # only if the evidence is still the one read above (a republish may have replaced it)
+            DB.alerts.update_one({"_id": doc["_id"], "evidence": stored}, {"$set": {"evidence": filled}})
+        except PyMongoError:
             pass
-    return {"evidence": clean(evidence), "cached": False}
+    return {"evidence": clean(filled), "cached": False}
 
 
 @app.get("/api/stream")

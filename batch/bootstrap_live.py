@@ -40,6 +40,7 @@ import hashlib
 import json
 import os
 import sys
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -287,37 +288,63 @@ def validate_publish_since(db, config: dict, series: list[tuple[str, str]], exis
 
 def acquire_publish_lock(db, publish_id: str | None, version: str, cfg_fp: str,
                          mongo_db: str, ttl_minutes: int = 30) -> None:
-    """Reject overlapping snapshot publishes and take a timed lease when replacing a rules version."""
+    """Reject overlapping snapshot publishes and take a timed lease. Atomic: the lock document is
+    inserted (fails if one exists) or taken over only if its lease expired, in one conditional write."""
+    if publish_id is None:
+        return
+    from pymongo.errors import DuplicateKeyError
     now = datetime.now(timezone.utc).replace(tzinfo=None)
-    lock = db.snapshot_meta.find_one({"_id": "publish_lock"})
-    if lock and lock.get("expires_at") and lock["expires_at"] > now:
-        sys.exit(f"MongoDB database '{mongo_db}' has an active publish lock "
-                 f"(owner={lock.get('owner')}, expires_at={lock['expires_at'].isoformat()}Z).")
-    if publish_id is not None:
-        db.snapshot_meta.replace_one(
-            {"_id": "publish_lock"},
-            {"_id": "publish_lock", "owner": publish_id, "rules_version": version,
-             "config_fingerprint": cfg_fp, "acquired_at": now,
-             "expires_at": now + timedelta(minutes=ttl_minutes)},
-            upsert=True,
-        )
+    doc = {"_id": "publish_lock", "owner": publish_id, "rules_version": version, "config_fingerprint": cfg_fp,
+           "acquired_at": now, "expires_at": now + timedelta(minutes=ttl_minutes)}
+    try:
+        db.snapshot_meta.insert_one(doc)
+        return
+    except DuplicateKeyError:
+        pass
+    expired = {"_id": "publish_lock", "$or": [{"expires_at": {"$lte": now}}, {"expires_at": {"$exists": False}}]}
+    if db.snapshot_meta.replace_one(expired, doc).matched_count == 1:
+        return
+    lock = db.snapshot_meta.find_one({"_id": "publish_lock"}) or {}
+    expires = lock.get("expires_at")
+    sys.exit(f"MongoDB database '{mongo_db}' has an active publish lock "
+             f"(owner={lock.get('owner')}, expires_at={expires.isoformat() + 'Z' if expires else None}).")
+
+
+def renew_publish_lock(db, lock_owner: str, minutes: int = 30) -> bool:
+    """Extend the lease if this publish still owns the lock (one conditional write); False if lost."""
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    res = db.snapshot_meta.update_one({"_id": "publish_lock", "owner": lock_owner},
+                                      {"$set": {"expires_at": now + timedelta(minutes=minutes)}})
+    return res.matched_count == 1
+
+
+def start_lock_heartbeat(db, lock_owner: str, every_seconds: int = 300, minutes: int = 30) -> threading.Event:
+    """Renew the lease every few minutes while long Spark steps run (evidence, scores, snapshot), so a
+    publish longer than the lease is not taken over by another one. Set the returned event to stop."""
+    stop = threading.Event()
+
+    def beat() -> None:
+        while not stop.wait(every_seconds):
+            try:
+                if not renew_publish_lock(db, lock_owner, minutes):
+                    print(f"WARNING: publish lock {lock_owner} lost; the next ownership check aborts",
+                          file=sys.stderr, flush=True)
+                    return
+            except Exception as err:  # noqa: BLE001 - transient Atlas error: try again next beat
+                print(f"WARNING: could not renew publish lock: {err}", file=sys.stderr, flush=True)
+    threading.Thread(target=beat, name="publish-lock-heartbeat", daemon=True).start()
+    return stop
 
 
 def verify_publish_ownership(db, lock_owner: str, publish_id: str | None = None,
                              require_current: bool = False, renew_minutes: int | None = 30) -> None:
     """Verify this snapshot publish still holds publish_lock (renewing its lease) and optionally current."""
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
     lock = db.snapshot_meta.find_one({"_id": "publish_lock"})
-    if lock is None or lock.get("owner") != lock_owner:
+    if lock is None or lock.get("owner") != lock_owner or (
+            renew_minutes is not None and not renew_publish_lock(db, lock_owner, renew_minutes)):
         raise RuntimeError(
             f"publish lock lost (expected owner={lock_owner}, got={lock.get('owner') if lock else None}); "
             "aborting publish"
-        )
-    if renew_minutes is not None:
-        db.snapshot_meta.replace_one(
-            {"_id": "publish_lock"},
-            {**lock, "expires_at": now + timedelta(minutes=renew_minutes)},
-            upsert=True,
         )
     if require_current:
         cur = snapshot.load_meta(db)
@@ -425,8 +452,10 @@ def main() -> None:
         replace_needed = True
     publish_id = uuid.uuid4().hex if replace_needed else None
     lock_owner = (publish_id or f"pub:{uuid.uuid4().hex}") if args.target == "snapshot" else None
+    heartbeat = None
     if lock_owner is not None:
         acquire_publish_lock(db, lock_owner, version, cfg_fp, args.mongo_db)
+        heartbeat = start_lock_heartbeat(db, lock_owner)
     spark = build_session("gdelt-risk-bootstrap", 8)
     out = args.batch_out.rstrip("/")
     if args.target == "redis":
@@ -442,7 +471,8 @@ def main() -> None:
     # 1. registry: events that future mentions may still reference
     entry = F.struct(F.col("location_id").alias("loc"), F.col("loc_variant").alias("var"),
                      F.col("incident").alias("incident"), F.col("incident_weight").alias("iw"),
-                     F.col("weight").alias("w"), F.col("added_epoch").alias("added"))
+                     F.col("weight").alias("w"), F.col("added_epoch").alias("added"),
+                     F.coalesce("SOURCEURL", F.lit("")).alias("url"))   # the event's own article (alert evidence)
     registry = (tied.where(F.col("added_epoch") >= epoch(end) - registry_s)
                 .groupBy("event_id").agg(F.to_json(F.collect_list(entry)).alias("value"))
                 .select(F.concat(F.lit("ev:"), F.col("event_id").cast("string")).alias("key"), "value"))
@@ -606,6 +636,8 @@ def main() -> None:
         if publish_id is not None:
             finalize_replace_cleanup(db, publish_id)
     finally:
+        if heartbeat is not None:
+            heartbeat.set()
         if lock_owner is not None:
             release_publish_lock(db, lock_owner)
     print(f"bootstrapped live state up to {until} into {where}: {len(series)} series per location, "

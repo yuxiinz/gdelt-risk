@@ -291,7 +291,8 @@ class LiveState:
             incident = f"{row['_key']}#{st['seq']}"
             registry[row["event_id"]].append({"loc": row["location_id"], "var": row["loc_variant"],
                                               "incident": incident, "iw": float(st["weight"]),
-                                              "w": float(row["weight"]), "added": added})
+                                              "w": float(row["weight"]), "added": added,
+                                              "url": row["SOURCEURL"] or ""})
             pipe.lpush(self.k("incurl", incident), row["SOURCEURL"] or "")
             pipe.ltrim(self.k("incurl", incident), 0, 4)
             pipe.expire(self.k("incurl", incident), GC_SECONDS)
@@ -513,8 +514,11 @@ class LiveState:
                     elif sig == "event":
                         ev_raw = self.r.get(self.k("ev", u))
                         for entry in json.loads(ev_raw) if ev_raw else ():
-                            if entry.get("loc") == loc and entry.get("var") == var and entry.get("incident"):
-                                urls = [x for x in self.r.lrange(self.k("incurl", entry["incident"]), 0, 2) if x]
+                            if entry.get("loc") == loc and entry.get("var") == var:
+                                # the event's own article; entries from a snapshot have none, then its incident's
+                                urls = ([entry["url"]] if entry.get("url") else
+                                        [x for x in self.r.lrange(self.k("incurl", entry["incident"]), 0, 2) if x]
+                                        if entry.get("incident") else [])
                                 break
                     evidence.append({"unit": u, "contribution": round(c, 3),
                                      "new_urls_24h": counts[u], "sample_urls": urls})
@@ -534,8 +538,9 @@ class LiveState:
                                     break
                             if len(count_urls) >= 3:
                                 break
-                    evidence = [{"unit": "_", "contribution": round(s, 3),
-                                 "new_urls_24h": int(s), "sample_urls": count_urls}]
+                    # as in the batch evidence: the window's new article URLs (s_raw), not the normalised S
+                    evidence = [{"unit": "_", "contribution": round(s_raw, 3),
+                                 "new_urls_24h": int(s_raw), "sample_urls": count_urls}]
                 alerts.append({"location_id": loc, "loc_variant": var, "signal": sig, "time": t,
                                "z": round(z, 2), "S": round(s, 2), "n_events": ne, "level_pct": round(level, 1),
                                "rules_version": self.rules["version"], "evidence": evidence})

@@ -48,6 +48,8 @@ class _FakeCollection:
                         return False
                     if "$lt" in v and not (val is not None and val < v["$lt"]):
                         return False
+                    if "$lte" in v and not (val is not None and val <= v["$lte"]):
+                        return False
                     if "$in" in v and val not in v["$in"]:
                         return False
                     if "$nin" in v and val in v["$nin"]:
@@ -104,19 +106,34 @@ class _FakeCollection:
         if first is not None:
             self.docs = [d for d in self.docs if id(d) != id(first)]
 
-    def replace_one(self, filt, doc, upsert=False):
+    def insert_one(self, doc):
+        from pymongo.errors import DuplicateKeyError
         if self.fail_write:
             raise RuntimeError("transient Atlas error")
+        if any(d.get("_id") == doc.get("_id") for d in self.docs):
+            raise DuplicateKeyError("E11000 duplicate key")
+        self.docs.append(dict(doc))
+
+    def replace_one(self, filt, doc, upsert=False):
+        import types
+        if self.fail_write:
+            raise RuntimeError("transient Atlas error")
+        matched = next(iter(self.find(filt)), None)
+        if matched is None and not upsert:
+            return types.SimpleNamespace(matched_count=0)
         self.docs = [d for d in self.docs if d.get("_id") != filt.get("_id")]
         self.docs.append({"_id": filt.get("_id"), **doc})
+        return types.SimpleNamespace(matched_count=int(matched is not None))
 
     def update_one(self, query=None, update=None, *args, **kwargs):
+        import types
         if self.fail_write:
             raise RuntimeError("transient Atlas error")
         first = next(iter(self.find(query)), None)
         if first is not None and isinstance(update, dict):
             for k, v in update.get("$set", {}).items():
                 first[k] = v
+        return types.SimpleNamespace(matched_count=int(first is not None))
 
     def update_many(self, query, update):
         if self.fail_write:
@@ -866,7 +883,6 @@ def test_livestate_gap_guard_and_utc_z_pubsub_and_config_replace_rollback(tmp_pa
 
 def test_bootstrap_live_legacy_fingerprint_and_empty_db_incremental_check(tmp_path, monkeypatch):
     import yaml
-    from pymongo import MongoClient
     from batch import bootstrap_live
 
     cfg = load_config(ROOT / "slice_red_sea" / "config.yaml")
@@ -887,7 +903,9 @@ def test_bootstrap_live_legacy_fingerprint_and_empty_db_incremental_check(tmp_pa
         def __getitem__(self, _name):
             return fake_db
 
-    monkeypatch.setattr(MongoClient, "__new__", classmethod(lambda cls, *a, **kw: _FakeClient()))
+    # patch the name the code imports (pymongo.MongoClient), not MongoClient.__new__: undoing a __new__
+    # patch leaves object.__new__ on the class and breaks every later MongoClient(url) in this process
+    monkeypatch.setattr("pymongo.MongoClient", _FakeClient)
 
     # Empty DB refuses --publish-since.
     monkeypatch.setattr(sys, "argv", [
@@ -897,337 +915,6 @@ def test_bootstrap_live_legacy_fingerprint_and_empty_db_incremental_check(tmp_pa
     ])
     with pytest.raises(SystemExit):
         bootstrap_live.main()
-
-
-def test_handler_rejects_gap_before_mutating_redis():
-    from stream.scorer import Handler
-
-    def _run(out_of_order_first: bool) -> float:
-        cfg = load_config(ROOT / "slice_red_sea" / "config.yaml")
-        cfg["location_ids"] = ["bab_el_mandeb"]
-        cfg["locations"] = [loc for loc in cfg["locations"] if loc["id"] == "bab_el_mandeb"]
-        cfg["series"] = [["gazetteer", "incident"]]
-        cfg["rules"] = {**cfg["rules"], "baseline_days": 1, "baseline_exclude_hours": 0,
-                        "alert_z": 1.0, "sigma_floor": 0.1}
-
-        r = _FakeRedis()
-        r.set("g:bootstrap_until", "20230801234500")
-        db = _FakeDB(scores=[
-            {"location_id": "bab_el_mandeb", "loc_variant": "gazetteer", "signal": "incident",
-             "day": datetime(2023, 8, 1), "mu": 0.0, "sigma": 0.1, "S_norm": [0.0] * 96,
-             "level_pct": [0.0] * 96, "n_events": [0] * 96},
-        ])
-        for b in range(96):
-            r.hset("g:global_rolling", str(b), "10.0")
-
-        handler = Handler.__new__(Handler)
-        handler.config = cfg
-        handler.state = LiveState(cfg, r, db, prefix="g:")
-        handler.rules = cfg["rules"]
-        handler.streams = ["english"]
-        handler.scored = 0
-
-        tied_00 = [{"event_id": 10, "location_id": "bab_el_mandeb", "loc_variant": "gazetteer",
-                    "weight": 1.0, "EventRootCode": "14", "Actor1Code": "", "Actor2Code": "",
-                    "SOURCEURL": "https://a.example/0", "added_epoch": 1690934400}]
-        mn_00 = [(10, "https://a.example/0")]
-        ev_meta_00 = {("events", "english"): ({0}, 1)}
-        mn_meta_00 = {("mentions", "english"): ({0}, 1)}
-
-        tied_15 = [{"event_id": 11, "location_id": "bab_el_mandeb", "loc_variant": "gazetteer",
-                    "weight": 5.0, "EventRootCode": "14", "Actor1Code": "", "Actor2Code": "",
-                    "SOURCEURL": "https://a.example/1", "added_epoch": 1690935300}]
-        mn_15 = [(11, "https://a.example/1")]
-        ev_meta_15 = {("events", "english"): ({0}, 1)}
-        mn_meta_15 = {("mentions", "english"): ({0}, 1)}
-
-        if out_of_order_first:
-            with pytest.raises(RuntimeError, match="missing batch 20230802000000"):
-                handler.apply_microbatch(
-                    1,
-                    {"20230802001500": tied_15},
-                    {"20230802001500": mn_15},
-                    {"20230802001500": 10},
-                    {"20230802001500": ["events|20230802001500|english|0"]},
-                    {"20230802001500": ["mentions|20230802001500|english|0"]},
-                    {"20230802001500": ev_meta_15},
-                    {"20230802001500": mn_meta_15},
-                )
-            assert not r.hgetall("g:ev:11")
-            assert not r.hgetall("g:w:bab_el_mandeb|gazetteer|incident")
-            assert not r.smembers("g:applied")
-
-        handler.apply_microbatch(
-            2,
-            {"20230802000000": tied_00},
-            {"20230802000000": mn_00},
-            {"20230802000000": 10},
-            {"20230802000000": ["events|20230802000000|english|0"]},
-            {"20230802000000": ["mentions|20230802000000|english|0"]},
-            {"20230802000000": ev_meta_00},
-            {"20230802000000": mn_meta_00},
-        )
-        return db[score_store.COLLECTION].find_one(
-            {"location_id": "bab_el_mandeb", "day": datetime(2023, 8, 2)}
-        )["S_norm"][0]
-
-    assert _run(out_of_order_first=True) == pytest.approx(_run(out_of_order_first=False), rel=0, abs=1e-12)
-
-
-def test_bootstrap_live_unfinished_day_partial_since_and_publish_lock(tmp_path, monkeypatch):
-    from datetime import timedelta, timezone
-    import yaml
-    from pymongo import MongoClient
-    from batch import bootstrap_live
-    from stream.snapshot import SnapshotSink
-
-    cfg = load_config(ROOT / "slice_red_sea" / "config.yaml")
-    cfg["location_ids"] = ["bab_el_mandeb", "suez"]
-    cfg["locations"] = [loc for loc in cfg["locations"] if loc["id"] in ("bab_el_mandeb", "suez")]
-    cfg["series"] = [["gazetteer", "incident"]]
-    today_str = datetime.now(timezone.utc).date().isoformat()
-    cfg["period"] = {"start": "2026-11-01", "end": today_str}
-    cfg_path = tmp_path / "cfg_today.yaml"
-    cfg_path.write_text(yaml.safe_dump(cfg))
-
-    fake_db = _FakeDB()
-
-    class _FakeClient:
-        def __init__(self, *_a, **_kw):
-            pass
-
-        def __getitem__(self, _name):
-            return fake_db
-
-    monkeypatch.setattr(MongoClient, "__new__", classmethod(lambda cls, *a, **kw: _FakeClient()))
-    monkeypatch.setattr(sys, "argv", [
-        "bootstrap_live.py", "--target", "snapshot", "--config", str(cfg_path),
-        "--batch-out", str(tmp_path), "--mentions", str(tmp_path), "--counts", str(tmp_path),
-    ])
-    with pytest.raises(SystemExit, match="unfinished UTC day"):
-        bootstrap_live.main()
-
-    # Partial prev_day (missing 2nd location or all-None S_norm) and gap between until and since must exit cleanly.
-    cfg["period"] = {"start": "2026-11-01", "end": "2026-11-30"}
-    cfg_path.write_text(yaml.safe_dump(cfg))
-    streams = ["english"]
-    series = [("gazetteer", "incident")]
-    fp = bootstrap_live.scoring_fingerprint(cfg, streams, series)
-    fake_db.snapshot_meta.docs = [{
-        "_id": "current", "sid": "ok1", "until": "20261110234500",
-        "rules_version": cfg["rules"]["version"], "config_fingerprint": fp,
-    }]
-    monkeypatch.setattr(sys, "argv", [
-        "bootstrap_live.py", "--target", "snapshot", "--config", str(cfg_path),
-        "--batch-out", str(tmp_path), "--mentions", str(tmp_path), "--counts", str(tmp_path),
-        "--publish-since", "2026-11-15",
-    ])
-    with pytest.raises(SystemExit, match="gap before --publish-since"):
-        bootstrap_live.main()
-
-    fake_db.snapshot_meta.docs[0]["until"] = "20261114120000"
-    with pytest.raises(SystemExit, match="gap before --publish-since"):
-        bootstrap_live.main()
-
-    fake_db.snapshot_meta.docs[0]["until"] = "20261130234500"
-    fake_db[score_store.COLLECTION].docs = [
-        {"location_id": "bab_el_mandeb", "loc_variant": "gazetteer", "signal": "incident",
-         "day": datetime(2026, 11, 1), "S_norm": [0.1] + [None] * 95},
-        {"location_id": "suez", "loc_variant": "gazetteer", "signal": "incident",
-         "day": datetime(2026, 11, 1), "S_norm": [0.1] + [None] * 95},
-        {"location_id": "bab_el_mandeb", "loc_variant": "gazetteer", "signal": "incident",
-         "day": datetime(2026, 11, 14), "S_norm": [0.2] + [None] * 95},
-        {"location_id": "suez", "loc_variant": "gazetteer", "signal": "incident",
-         "day": datetime(2026, 11, 14), "S_norm": [None] * 96},
-    ]
-    with pytest.raises(SystemExit, match="missing complete history on 2026-11-14"):
-        bootstrap_live.main()
-
-    # Replace-version lease lock + superseded cleanup safety.
-    lock_db = _FakeDB()
-    bootstrap_live.acquire_publish_lock(lock_db, "taskA", cfg["rules"]["version"], fp, "db", ttl_minutes=30)
-    with pytest.raises(SystemExit, match="active publish lock"):
-        bootstrap_live.acquire_publish_lock(lock_db, "taskB", cfg["rules"]["version"], fp, "db", ttl_minutes=30)
-
-    # Simulate A's lock expiring and B taking over and finishing.
-    lock_db.snapshot_meta.find_one({"_id": "publish_lock"})["expires_at"] = (
-        datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=1)
-    )
-    bootstrap_live.acquire_publish_lock(lock_db, "taskB", cfg["rules"]["version"], fp, "db", ttl_minutes=30)
-    lock_db[score_store.COLLECTION].docs = [{"_id": "b_score", "publish_id": "taskB"}]
-    lock_db.alerts.docs = [{"_id": "b_alert", "publish_id": "taskB"}]
-    lock_db.snapshot_meta.replace_one({"_id": "current"}, {"sid": "b", "publish_id": "taskB"}, upsert=True)
-    with pytest.raises(RuntimeError, match="publish lock lost"):
-        bootstrap_live.finalize_replace_cleanup(lock_db, "taskA")
-    assert len(lock_db[score_store.COLLECTION].docs) == 1 and len(lock_db.alerts.docs) == 1
-    bootstrap_live.finalize_replace_cleanup(lock_db, "taskB")
-    assert lock_db.snapshot_meta.find_one({"_id": "publish_lock"}) is None
-
-    # Non-replace snapshot lock renewal + release safety.
-    normal_db = _FakeDB()
-    bootstrap_live.acquire_publish_lock(normal_db, "pub:normal1", cfg["rules"]["version"], fp, "db", ttl_minutes=30)
-    normal_db.snapshot_meta.find_one({"_id": "publish_lock"})["expires_at"] = (
-        datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=1)
-    )
-    bootstrap_live.verify_publish_ownership(normal_db, "pub:normal1", renew_minutes=30)
-    assert normal_db.snapshot_meta.find_one({"_id": "publish_lock"})["expires_at"] > (
-        datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=20)
-    )
-    bootstrap_live.release_publish_lock(normal_db, "pub:normal1")
-    assert normal_db.snapshot_meta.find_one({"_id": "publish_lock"}) is None
-
-    # Old (>1 day) retired snapshot chunks still keep their grace_seconds window.
-    chunk_db = _FakeDB()
-    s1 = SnapshotSink()
-    s1.add("set", "bootstrap_until", "20261101234500")
-    m1 = s1.save(chunk_db, "20261101234500", "old: true\n")
-    chunk_db.snapshot_chunks.docs[0]["created_at"] = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=3)
-    s2 = SnapshotSink()
-    s2.add("set", "bootstrap_until", "20261102234500")
-    s2.save(chunk_db, "20261102234500", "new: true\n", grace_seconds=600)
-    assert any(d["sid"] == m1["sid"] for d in chunk_db.snapshot_chunks.docs)
-    s3 = SnapshotSink()
-    s3.add("set", "bootstrap_until", "20261103234500")
-    s3.save(chunk_db, "20261103234500", "newest: true\n", grace_seconds=0)
-    assert not any(d["sid"] == m1["sid"] for d in chunk_db.snapshot_chunks.docs)
-
-
-def test_ingest_spark_rejects_unfinished_day_and_sets_dynamic_mode(tmp_path, monkeypatch):
-    from datetime import timezone
-    from batch import ingest_spark
-
-    today_str = datetime.now(timezone.utc).date().isoformat()
-    monkeypatch.setattr(sys, "argv", [
-        "ingest_spark.py", "--start", "2026-11-01", "--end", today_str, "--out", str(tmp_path),
-    ])
-    with pytest.raises(SystemExit, match="unfinished UTC date"):
-        ingest_spark.main()
-
-    events_seen = []
-
-    class _FakeConf:
-        def set(self, k, v):
-            events_seen.append(("conf", k, v))
-
-    class _FakeSC:
-        defaultParallelism = 4
-
-        def parallelize(self, jobs, tasks):
-            raise RuntimeError(f"parallelized:{len(jobs)}:{tasks}")
-
-    class _FakeSpark:
-        conf = _FakeConf()
-        sparkContext = _FakeSC()
-
-    monkeypatch.setattr(ingest_spark, "build_session", lambda *_a: _FakeSpark())
-    monkeypatch.setattr(sys, "argv", [
-        "ingest_spark.py", "--start", "2026-11-01", "--end", "2026-11-01", "--out", str(tmp_path),
-    ])
-    with pytest.raises(RuntimeError, match="parallelized:"):
-        ingest_spark.main()
-    assert ("conf", "spark.sql.sources.partitionOverwriteMode", "dynamic") in events_seen
-
-    # Also verify main() does not shadow `keep_partitions` with column names `TABLES[table][1]` (would TypeError on `|=`).
-    promoted_keeps = []
-
-    class _FakeDF:
-        def withColumn(self, *_a):
-            return self
-
-        def repartition(self, *_a):
-            return self
-
-        def write(self):
-            return self
-
-        def agg(self, *_a):
-            return self
-
-        def first(self):
-            return type("_Sum", (), {"files": 1, "rows": 0, "missing": 0, "failed": 0})()
-
-    class _FakeWriteDF:
-        def withColumn(self, *_a):
-            return self
-
-        def repartition(self, *_a):
-            return self
-
-        @property
-        def write(self):
-            return self
-
-        def mode(self, *_a):
-            return self
-
-        def partitionBy(self, *_a):
-            return self
-
-        def parquet(self, *_a):
-            return None
-
-        def agg(self, *_a):
-            return _FakeDF()
-
-    class _FakeRDD:
-        def mapPartitions(self, *_a):
-            return self
-
-        def persist(self, *_a):
-            return self
-
-        def filter(self, *_a):
-            return self
-
-        def map(self, *_a):
-            return []
-
-        def unpersist(self):
-            return None
-
-    class _PassSC:
-        defaultParallelism = 4
-
-        def parallelize(self, jobs, tasks):
-            return _FakeRDD()
-
-    class _PassSpark:
-        conf = _FakeConf()
-        sparkContext = _PassSC()
-
-        def createDataFrame(self, *_a, **_kw):
-            return _FakeWriteDF()
-
-        def stop(self):
-            pass
-
-    class _FakeCol:
-        def __gt__(self, *_a):
-            return self
-
-        def __lt__(self, *_a):
-            return self
-
-        def cast(self, *_a):
-            return self
-
-        def alias(self, *_a):
-            return self
-
-    monkeypatch.setattr(ingest_spark, "build_session", lambda *_a: _PassSpark())
-    monkeypatch.setattr(ingest_spark, "_newly_missing", lambda *_a: {("events", "stream=english/dt=2026-11-01")})
-    monkeypatch.setattr(ingest_spark, "_promote_staged", lambda *_a: promoted_keeps.append(_a[-1]))
-    monkeypatch.setattr(ingest_spark, "_delete_hadoop_path", lambda *_a: None)
-    monkeypatch.setattr(ingest_spark, "F", type("_FakeF", (), {
-        "to_timestamp": lambda *_a: _FakeCol(), "date_format": lambda *_a: _FakeCol(),
-        "count": lambda *_a: _FakeCol(), "sum": lambda *_a: _FakeCol(),
-        "when": lambda *_a: _FakeCol(), "col": lambda *_a: _FakeCol(),
-    })())
-    monkeypatch.setattr(sys, "argv", [
-        "ingest_spark.py", "--start", "2026-11-01", "--end", "2026-11-01", "--out", str(tmp_path), "--tables", "events",
-    ])
-    ingest_spark.main()
-    assert promoted_keeps == [{("events", "stream=english/dt=2026-11-01")}]
 
     # Legacy snapshot without `config_fingerprint` still derives fingerprint from `config_yaml`.
     fake_db.snapshot_meta.docs = [{
@@ -1321,7 +1008,6 @@ def test_handler_rejects_gap_before_mutating_redis():
 def test_bootstrap_live_unfinished_day_partial_since_and_publish_lock(tmp_path, monkeypatch):
     from datetime import timedelta, timezone
     import yaml
-    from pymongo import MongoClient
     from batch import bootstrap_live
     from stream.snapshot import SnapshotSink
 
@@ -1343,7 +1029,9 @@ def test_bootstrap_live_unfinished_day_partial_since_and_publish_lock(tmp_path, 
         def __getitem__(self, _name):
             return fake_db
 
-    monkeypatch.setattr(MongoClient, "__new__", classmethod(lambda cls, *a, **kw: _FakeClient()))
+    # patch the name the code imports (pymongo.MongoClient), not MongoClient.__new__: undoing a __new__
+    # patch leaves object.__new__ on the class and breaks every later MongoClient(url) in this process
+    monkeypatch.setattr("pymongo.MongoClient", _FakeClient)
     monkeypatch.setattr(sys, "argv", [
         "bootstrap_live.py", "--target", "snapshot", "--config", str(cfg_path),
         "--batch-out", str(tmp_path), "--mentions", str(tmp_path), "--counts", str(tmp_path),
@@ -1700,9 +1388,25 @@ def test_historical_batch_and_live_alerts_include_news_urls(monkeypatch):
     by_sig = {a["signal"]: a for a in live_db.alerts.docs}
     assert by_sig["event"]["evidence"][0]["sample_urls"] == ["https://news.example/live-event"]
     assert by_sig["count"]["evidence"][0]["sample_urls"] == ["https://news.example/live-event"]
+    # count evidence reports the window's new article URLs (4), like the batch evidence, not the normalised S
+    assert by_sig["count"]["evidence"][0]["new_urls_24h"] == 4
+    assert by_sig["count"]["evidence"][0]["contribution"] == 4.0
+
+    # an entry written by the live scorer carries the event's own article, preferred over its incident's
+    r.set("e:ev:101", _json.dumps([{"loc": "bab_el_mandeb", "var": "gazetteer",
+                                     "incident": "bab_el_mandeb|gazetteer|19|#1", "iw": 1.0, "w": 1.0,
+                                     "added": 1690934400, "url": "https://news.example/own-article"}]))
+    r.hset("e:win:bab_el_mandeb|gazetteer|event:97", "101", "4")
+    r.hset("e:win:bab_el_mandeb|gazetteer|count:97", "_", "4")
+    live_db.alerts.docs.clear()
+    r.hset("e:armed", mapping={"bab_el_mandeb|gazetteer|event": "1", "bab_el_mandeb|gazetteer|count": "1"})
+    st.score("20230802001500", 10)
+    by_sig = {a["signal"]: a for a in live_db.alerts.docs}
+    assert by_sig["event"]["evidence"][0]["sample_urls"] == ["https://news.example/own-article"]
 
 
-def test_serving_alert_news_backfills_legacy_batch_alert_and_caches(monkeypatch):
+def _alert_news_setup(monkeypatch, evidence=None):
+    from collections import OrderedDict
     import pandas as pd
     import serving.api as api
 
@@ -1710,43 +1414,75 @@ def test_serving_alert_news_backfills_legacy_batch_alert_and_caches(monkeypatch)
     aid = score_store.alert_id({
         "location_id": "bab_el_mandeb", "loc_variant": "gazetteer", "signal": "incident", "time": alert_dt,
     })
-    db = _FakeDB(alerts=[{
-        "_id": aid, "location_id": "bab_el_mandeb", "loc_variant": "gazetteer", "signal": "incident",
-        "time": alert_dt, "z": 4.0, "S": 1.2, "n_events": 2, "level_pct": 95.0, "source": "batch",
-    }])
+    doc = {"_id": aid, "location_id": "bab_el_mandeb", "loc_variant": "gazetteer", "signal": "incident",
+           "time": alert_dt, "z": 4.0, "S": 1.2, "n_events": 2, "level_pct": 95.0, "source": "batch"}
+    if evidence is not None:
+        doc["evidence"] = evidence
+    db = _FakeDB(alerts=[doc])
     fake_raw = pd.DataFrame([{
-        "GLOBALEVENTID": "777",
-        "SQLDATE": "20261120",
-        "DATEADDED": "20261120053000",
-        "EventRootCode": "19",
-        "EventCode": "190",
-        "Actor1Code": "HOU",
-        "Actor2Code": "SHIP",
-        "ActionGeo_Type": "3",
-        "ActionGeo_Lat": "12.6",
-        "ActionGeo_Long": "43.35",
-        "ActionGeo_CountryCode": "YM",
-        "ActionGeo_FeatureID": "-2037160",
-        "NumMentions": "6",
-        "SOURCEURL": "https://news.example/historical-legacy",
+        "GLOBALEVENTID": "777", "SQLDATE": "20261120", "DATEADDED": "20261120053000",
+        "EventRootCode": "19", "EventCode": "190", "Actor1Code": "HOU", "Actor2Code": "SHIP",
+        "ActionGeo_Type": "3", "ActionGeo_Lat": "12.6", "ActionGeo_Long": "43.35",
+        "ActionGeo_CountryCode": "YM", "ActionGeo_FeatureID": "-2037160", "NumMentions": "6",
+        "SOURCEURL": "https://news.example/historical-legacy", "batch": "20261120053000", "stream": "english",
     }])
-    calls = {"n": 0}
+    calls = {"n": 0, "stamps": None}
 
-    def _fake_load(lo, hi, streams):
+    def _fake_load(stamps, streams):
         calls["n"] += 1
-        return fake_raw
+        calls["stamps"] = stamps
+        return fake_raw, True
 
     monkeypatch.setattr(api, "DB", db)
+    monkeypatch.setattr(api, "_NEWS_CACHE", OrderedDict())
     monkeypatch.setattr(api, "_load_window_events", _fake_load)
+    return api, db, calls
+
+
+def test_serving_alert_news_without_stored_evidence_is_approximate_and_not_stored(monkeypatch):
+    api, db, calls = _alert_news_setup(monkeypatch)
     first = api.alert_news(location="bab_el_mandeb", time="2026-11-20T06:00:00Z",
                            variant="gazetteer", signal="incident")
-    assert first["cached"] is False
+    assert first["cached"] is False and first["approximate"] is True
     assert first["evidence"][0]["sample_urls"] == ["https://news.example/historical-legacy"]
-    assert calls["n"] == 1
+    assert first["evidence"][0]["unit"] == "bab_el_mandeb|gazetteer|19|HOU~SHIP"
+    # only the alert's own window (t - 24 h, t]
+    assert calls["stamps"][0] == "20261119061500" and calls["stamps"][-1] == "20261120060000"
+    assert "evidence" not in db.alerts.docs[0]            # approximations are never stored
 
-    # Second click reads directly from MongoDB cache without re-fetching GDELT.
     second = api.alert_news(location="bab_el_mandeb", time="2026-11-20T06:00:00Z",
                             variant="gazetteer", signal="incident")
-    assert second["cached"] is True
-    assert second["evidence"][0]["sample_urls"] == ["https://news.example/historical-legacy"]
-    assert calls["n"] == 1
+    assert second["evidence"] == first["evidence"]
+    assert calls["n"] == 1                                # served from the in-memory cache
+
+
+def test_serving_alert_news_fills_urls_without_changing_scored_evidence(monkeypatch):
+    scored = [{"unit": "bab_el_mandeb|gazetteer|19|HOU~SHIP#1700000000:2", "contribution": 3.21,
+               "new_urls_24h": 24, "sample_urls": []}]
+    api, db, calls = _alert_news_setup(monkeypatch, evidence=scored)
+    res = api.alert_news(location="bab_el_mandeb", time="2026-11-20T06:00:00Z",
+                         variant="gazetteer", signal="incident")
+    ev = res["evidence"][0]
+    assert (ev["unit"], ev["contribution"], ev["new_urls_24h"]) == (scored[0]["unit"], 3.21, 24)
+    assert ev["sample_urls"] == ["https://news.example/historical-legacy"]
+    stored = db.alerts.docs[0]["evidence"][0]
+    assert stored["contribution"] == 3.21 and stored["sample_urls"] == ["https://news.example/historical-legacy"]
+
+    again = api.alert_news(location="bab_el_mandeb", time="2026-11-20T06:00:00Z",
+                           variant="gazetteer", signal="incident")
+    assert again["cached"] is True and calls["n"] == 1
+
+
+def test_publish_lock_is_conditional_and_renewal_detects_takeover():
+    from batch import bootstrap_live
+    db = _FakeDB()
+    bootstrap_live.acquire_publish_lock(db, "A", "v2", "fp", "db", ttl_minutes=30)
+    with pytest.raises(SystemExit, match="active publish lock"):
+        bootstrap_live.acquire_publish_lock(db, "B", "v2", "fp", "db", ttl_minutes=30)
+    assert bootstrap_live.renew_publish_lock(db, "A")
+    db.snapshot_meta.find_one({"_id": "publish_lock"})["expires_at"] = datetime(2000, 1, 1)
+    bootstrap_live.acquire_publish_lock(db, "B", "v2", "fp", "db", ttl_minutes=30)   # lease expired: taken over
+    assert db.snapshot_meta.find_one({"_id": "publish_lock"})["owner"] == "B"
+    assert not bootstrap_live.renew_publish_lock(db, "A")
+    with pytest.raises(RuntimeError, match="publish lock lost"):
+        bootstrap_live.verify_publish_ownership(db, "A")

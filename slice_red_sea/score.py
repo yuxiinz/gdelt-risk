@@ -59,6 +59,13 @@ def period_filter(period: dict, streams: list[str]) -> list[tuple]:
 
 def load_events(rules: dict, period: dict, streams: list[str]) -> pd.DataFrame:
     events = pd.read_parquet(DATA / "candidates" / "events", filters=period_filter(period, streams))
+    return prepare_events(events, rules)
+
+
+def prepare_events(events: pd.DataFrame, rules: dict) -> pd.DataFrame:
+    """Raw GDELT event rows -> typed columns, CAMEO weight, old-event filter, one row per event
+    (also used by serving/api.py to explain alerts from downloaded GDELT files)."""
+    events = events.copy()
     events["stream"] = events["stream"].astype(str)
     events["event_id"] = pd.to_numeric(events["GLOBALEVENTID"], errors="coerce").astype("int64")
     events["lat"] = pd.to_numeric(events["ActionGeo_Lat"], errors="coerce")
@@ -108,6 +115,16 @@ def assign_locations(events: pd.DataFrame, config: dict) -> pd.DataFrame:
     return pd.concat(parts, ignore_index=True)
 
 
+def incident_key(tied: pd.DataFrame, rules: dict) -> pd.Series:
+    """location|variant|CAMEO root[|ACTOR1~ACTOR2]: the part of an incident id before '#seq'
+    (same string as batch/score_spark.assign_incidents and stream/state.py)."""
+    key = tied["location_id"].astype(str) + "|" + tied["loc_variant"].astype(str) + "|" + tied["EventRootCode"].astype(str)
+    if "actors" in rules["incident_key"]:
+        pair = tied[["Actor1Code", "Actor2Code"]].fillna("").apply(lambda r: "~".join(sorted(r)), axis=1)
+        key = key + "|" + pair
+    return key
+
+
 def assign_incidents(tied: pd.DataFrame, rules: dict) -> pd.DataFrame:
     """Chain events sharing the incident key (location, variant, CAMEO root, optionally
     the actor pair) when consecutive events are <= incident_gap_hours apart.
@@ -116,11 +133,7 @@ def assign_incidents(tied: pd.DataFrame, rules: dict) -> pd.DataFrame:
     (rules v2: a later event must not change the weight of earlier windows)."""
     if tied.empty:
         return tied.assign(incident=pd.Series(dtype="int64"), incident_weight=pd.Series(dtype="float64"))
-    key = tied["location_id"].astype(str) + "|" + tied["loc_variant"].astype(str) + "|" + tied["EventRootCode"].astype(str)
-    if "actors" in rules["incident_key"]:
-        pair = tied[["Actor1Code", "Actor2Code"]].fillna("").apply(lambda r: "~".join(sorted(r)), axis=1)
-        key = key + "|" + pair
-    tied = tied.assign(_key=key).sort_values(["_key", "added", "event_id"])
+    tied = tied.assign(_key=incident_key(tied, rules)).sort_values(["_key", "added", "event_id"])
     key = tied["_key"]
     new_key = key.ne(key.shift())
     gap = tied["added"].diff() > pd.Timedelta(hours=rules["incident_gap_hours"])

@@ -700,7 +700,7 @@ function selectAlert(key, centerIfOffscreen = false) {
   renderDetail(true);
 }
 function hasEvidenceUrls(a) {
-  return (a?.evidence || []).some(e => (e.sample_urls || []).some(Boolean));
+  return (a?.evidence || []).some(e => (e.sample_urls || []).some(safeUrl));
 }
 async function loadAlertNews(a) {
   a._loadingNews = true;
@@ -711,6 +711,7 @@ async function loadAlertNews(a) {
     const res = await api(`/api/alert_news?${q}`);
     if (res && Array.isArray(res.evidence) && res.evidence.length) {
       a.evidence = res.evidence;
+      a._newsApprox = !!res.approximate;
     }
     a._newsChecked = true;
   } catch (e) {
@@ -878,6 +879,11 @@ function describeUnit(unit) {
   return `${CAMEO[root] || "CAMEO " + root}${actors ? " — " + actors : ""}`;
 }
 
+// Evidence URLs come from GDELT (third-party data): only http(s) becomes a link, never javascript:/data:
+function safeUrl(u) {
+  return typeof u === "string" && /^https?:\/\//i.test(u.trim());
+}
+
 function alertEvidenceHtml(a) {
   if (a._loadingNews) {
     return '<div class="meta" style="margin-top:4px">Fetching related GDELT news articles for this alert…</div>';
@@ -886,9 +892,10 @@ function alertEvidenceHtml(a) {
     return `<div class="meta" style="margin-top:4px">Could not load news links (${esc(a._newsError)}). Restart <code>serving.api</code> if it was already running before the update.</div>`;
   }
   if ((a.evidence || []).length) {
-    return `<ul class="ev">${a.evidence.map(e => `<li><b>${esc(describeUnit(e.unit))}</b>
+    const note = a._newsApprox ? '<div class="meta" style="margin-top:4px">Recomputed from the GDELT files of this 24 h window (approximate: this alert has no stored breakdown).</div>' : "";
+    return note + `<ul class="ev">${a.evidence.map(e => `<li><b>${esc(describeUnit(e.unit))}</b>
       — contribution ${fmt(e.contribution, 2)}, ${e.new_urls_24h} new articles in 24 h
-      ${(e.sample_urls || []).filter(Boolean).map(u => `<br><a href="${esc(u)}" target="_blank" rel="noopener">${esc(u)}</a>`).join("")}</li>`).join("")}</ul>`;
+      ${(e.sample_urls || []).filter(safeUrl).map(u => `<br><a href="${esc(u)}" target="_blank" rel="noopener">${esc(u)}</a>`).join("")}</li>`).join("")}</ul>`;
   }
   if (!a._newsChecked) {
     return '<div class="meta" style="margin-top:4px">Click this alert (or ▲ on the chart) to load related GDELT news links.</div>';
