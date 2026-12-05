@@ -12,14 +12,9 @@ The platform turns the GDELT global news stream into an **early-warning risk sco
 
 **The minimal end-to-end system runs on real data.** The NYU Dataproc cluster downloads and scores GDELT, then publishes the score history and a snapshot of the live state to MongoDB Atlas. A PC loads that snapshot and continues on the live 15-minute GDELT feed, about one minute behind GDELT. The run so far covered two locations, the Bab el-Mandeb Strait and the Suez Canal; the platform's 10 locations are now configured, with the gazetteer for the 8 new ones still to build. Every layer is covered by point-by-point consistency tests.
 
-```
- NYU Dataproc: batch layer             MongoDB Atlas: hand-off and serving      PC: speed layer
- GDELT archive ─▶ HDFS canonical ─▶    score history (day documents) ◀─────┐   GDELT 15-min feed ─▶ producer ─▶ Kafka
-   Spark scoring, backtests ─publish─▶ alerts, PortWatch traffic           │                                   │
- PortWatch ─▶ traffic, labels          snapshot of the live state ─load─▶ Redis ◀─▶ scorer (Spark Streaming) ◀─┘
-                                                     ▲                            │ appends new points
-                                                     └──── API + dashboard ◀──────┘ (ranking, alert push from Redis)
-```
+![System Architecture & Three-Tier Lambda Deployment](docs/diagrams/architecture.svg)
+
+*UML diagrams (Class, Sequence, Scoring Activity, State Machines) and PlantUML sources: [docs/diagrams/](docs/diagrams/README.md) · [docs/design.md](docs/design.md).*
 
 Each store has one job: HDFS keeps the full raw data that Spark recomputes from, Redis keeps the scorer's millisecond-level working state, and Atlas keeps the results that the dashboard and the hand-off need. Details are in [docs/design.md](docs/design.md).
 

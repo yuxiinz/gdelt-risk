@@ -1,0 +1,109 @@
+@startuml architecture
+!include _theme.puml
+skinparam nodesep 28
+skinparam ranksep 36
+
+title System Architecture & Three-Tier Lambda Deployment (v2)
+
+skinparam node {
+  BackgroundColor #FFFFFF
+  BorderColor #64748B
+}
+skinparam component {
+  BackgroundColor #F8FAFC
+  BorderColor #334155
+}
+skinparam database {
+  BackgroundColor #F0FDFA
+  BorderColor #0F766E
+}
+skinparam queue {
+  BackgroundColor #FFFBEB
+  BorderColor #B45309
+}
+skinparam cloud {
+  BackgroundColor #F8FAFC
+  BorderColor #64748B
+}
+
+cloud "External Data Sources" as ext {
+  [GDELT 2.0\n15-min export & mentions\n(lastupdate + archive)] as gdelt
+  [IMF PortWatch\nDaily port & chokepoint traffic] as portwatch
+  [GDACS API\nNatural hazard alerts] as gdacs
+}
+
+together {
+  node "NYU Dataproc Cluster (HDFS + YARN)\nBatch Layer" as cluster #EFF6FF {
+    [batch/ingest_spark.py\n1 partition = 1 Parquet] as ingest
+    database "HDFS\ncanonical events & mentions\ncounts · score_15min · alerts" as hdfs
+    [batch/score_spark.py\n4 loc variants x 3 signals] as bscore
+    [batch/evaluate_spark.py\ntune (22-24) vs test (25+)] as beval
+    [common/portwatch.py\nDisruption labels] as pwjob
+    [batch/bootstrap_live.py\nDriver-only Atlas publisher\n+ distributed publish_lock] as boot
+
+    ingest -down-> hdfs
+    hdfs -down-> bscore
+    bscore -right-> hdfs
+    hdfs -down-> beval
+    pwjob -down-> beval : "disruptions.csv"
+    hdfs -right-> boot : "scores + evidence"
+    pwjob -right-> boot : "traffic_daily"
+  }
+
+  node "MongoDB Atlas (M0)\nHand-off & Serving Store" as atlas #F0FDFA {
+    database "scores_day (96 slots/day)\nalerts (with evidence)\ntraffic_daily · batch_log" as mdata
+    database "snapshot_chunks (zlib)\nsnapshot_meta\npublish_locks" as msnap
+  }
+
+  node "PC / VM (Docker + Local)\nSpeed & Serving Layer" as pc #FFFBEB {
+    [live/producer.py\nStrict-order 15-min poller\n(10m / 45m missing grace)] as prod
+    queue "Kafka (1 topic, 1 partition)\ngdelt.batches\n[events, mentions, marker]" as kafka
+    [live/load_snapshot.py\nReplay ops + write\nlive/run/config.yaml] as loader
+    [stream/scorer.py (Handler)\nSpark Structured Streaming\n+ stream/state.py LiveState] as sscorer
+    database "Redis (Hot State)\nev:, inc:, seen:, win:,\narmed, rank:z/level, pub/sub" as redis
+    [live/archiver.py (BatchArchiver)\nIndependent consumer group] as arch
+    database "Local Archive\nlive/run/archive/canonical\n+ --history-cache" as larch
+
+    package "Dashboard & API (serving/)" as serv #F5F3FF {
+      [serving/api.py (FastAPI)\n/ranking, /series, /alerts,\n/alert_news, /stream (SSE)] as api
+      [serving/static/index.html\nScrollable Timeline & Evidence] as ui
+      api <-right-> ui : "JSON + SSE"
+    }
+
+    prod -down-> kafka : "chunked JSON"
+    kafka -down-> sscorer : "group 1"
+    kafka -down-> arch : "group 2 (gdelt-archive)"
+    arch -down-> larch : "atomic Parquet"
+    loader -right-> redis : "apply() warm state"
+    sscorer <-right-> redis : "ms state + pub/sub"
+    redis -down-> api : "ranking + SSE\n(fallback: latest_point)"
+    larch -down-> api : "local archive"
+  }
+}
+
+package "Shared Core (common/)" as common #F8FAFC {
+  [config.py + rules.yaml + locations.yaml (10 sites)] as cfg
+  [scoring.py (v2 causal rules)] as scoring
+  [score_store.py (scores_day & alerts codec)] as store
+  [gdelt.py & evaluation.py] as evalmod
+}
+
+' External -> Layers
+gdelt -down-> ingest : "distributed fetch"
+gdelt -down-> prod : "15-min English feed"
+portwatch -down-> pwjob
+gdacs -down-> beval
+gdelt .down.> api : "on-demand /api/alert_news backfill"
+
+' Cross-tier Hand-off & Serving
+boot -right-> mdata : "ReplaceOne /\nupsert + evidence"
+boot -right-> msnap : "SnapshotSink (zlib)"
+
+msnap -right-> loader : "iter_ops()"
+sscorer <-left-> mdata : "point_updates(live), alerts /\nread_history() cache miss"
+mdata -right-> api : "series, alerts,\ntraffic_daily"
+
+' Shared Core Dependencies
+cluster ..> common : "imports"
+pc ..> common : "imports"
+@enduml

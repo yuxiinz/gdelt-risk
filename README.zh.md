@@ -12,14 +12,9 @@
 
 **最小端到端系统已在真实数据上跑通。** NYU Dataproc 集群下载 GDELT 并评分，再把分数历史和实时状态快照发布到 MongoDB Atlas；PC 加载这份快照后接上 GDELT 每 15 分钟的实时流，落后 GDELT 约 1 分钟。目前跑过的是两个地点：Bab el-Mandeb 海峡和苏伊士运河；平台的 10 个地点已经配置好，其中 8 个新地点的 gazetteer 还要建立。每一层都有逐点一致性测试。
 
-```
- NYU Dataproc：批处理层                 MongoDB Atlas：交接与展示              PC：实时层
- GDELT 存档 ─▶ HDFS canonical ─▶       分数历史（按天存储的文档）◀────┐    GDELT 15 分钟流 ─▶ producer ─▶ Kafka
-   Spark 评分、回测 ──发布──▶          alert、PortWatch 流量          │                               │
- PortWatch ─▶ 流量、中断标签           实时状态快照 ──加载──▶ Redis ◀─▶ scorer（Spark Streaming）◀────┘
-                                              ▲                            │ 追加新的分数点
-                                              └──── API + dashboard ◀──────┘（排名和 alert 推送读 Redis）
-```
+![系统架构与三端 Lambda 部署图](docs/diagrams/architecture.svg)
+
+*完整 UML 图集（类图、时序图、评分活动图、状态机）与 PlantUML 源码见 [docs/diagrams/](docs/diagrams/README.md) · [docs/design.zh.md](docs/design.zh.md)。*
 
 每种存储各有分工：HDFS 存全量原始数据，供 Spark 重新计算；Redis 存 scorer 毫秒级读写的中间状态；Atlas 存 dashboard 和交接需要的结果。详见 [docs/design.md](docs/design.zh.md)。
 

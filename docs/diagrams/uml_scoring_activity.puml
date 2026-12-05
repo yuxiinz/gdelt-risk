@@ -1,0 +1,46 @@
+@startuml uml_scoring_activity
+!include _theme.puml
+
+title Causal Scoring Pipeline (Rules v2) & Backtest Evaluation Activity
+
+|1. Event Ingestion & Filtering|
+start
+:Read 15-min GDELT **export** & **mentions**;
+:Keep CAMEO roots {13,14,15,17,18,19,20}\napply ""root_weights"" & ""event_code_overrides"" (143, 191);
+:Drop events dated > 7 days\nbefore SQLDATE/DATEADDED (""max_event_age_days"");
+:Keep city-level geocodes ""[3, 4]""\n(plus region bounds if configured);
+
+|2. Location & Incident Aggregation|
+:Match each event to 10 locations across 4 variants:\n**circle** (50 km) · **gazetteer** (circle + FeatureID, primary)\n**region** (box) · **region+country**;
+:Sort by ""(location_id, loc_variant, EventRootCode, actors, added)"";
+:Chain consecutive events within ""6 h"" (""incident_gap_hours"")\ninto one **incident**; lock severity weight ""s_i"" to **first event**;
+
+|3. 24 h Signal & Causal Normalisation|
+:Match mentions to registered events\n(""added"" within ""30 days"" — ""event_registry_days"");
+:URL de-duplication per ""(unit, URL)""\nwith finite ""30-day"" horizon (""url_dedupe_days"");
+:Trailing ""24 h"" count ""n_i(t)"" -> raw signal\n""S(t) = round( sum(s_i * ln(1 + n_i(t))), 9 )"";
+:Scale factor = ""rolling_24h_global / median_prev_28d""\n(floor ""0.25"") -> ""S_norm = round(S / factor, 9)"";
+
+|4. Daily Baseline & Live Alerting|
+if (t < first + 28 days?) then (warm-up)
+  :mu = NaN, sigma = NaN (no alerts fired);
+else (active)
+  :At ""00:00 UTC"": compute ""mu = median"",\n""sigma = max(1.4826 * MAD, ln(2))""\nfrom ""[d-28d, d-24h)"" ""S_norm"";
+  :Compute ""z = (S_norm - mu) / sigma""\nand empirical percentile ""level_pct"" over ""[0, d-24h)"";
+  if (""alert_step(armed, z, n_events, rules, level)"" fires?) then (yes)
+    :Emit **Alert** + top-5 contributing\nunits & ""sample_urls""; set ""armed = false"";
+  else (no)
+    :Update ""armed"" flag (re-arms when ""z < 2.0"");
+  endif
+endif
+
+|5. Backtest & Evaluation (batch/evaluate_spark.py)|
+fork
+  :Load **PortWatch** traffic\n8-week weekday baseline\n-> disruptions (""<=75%"", "">=3d"");
+fork again
+  :Load **GDACS** hazards\n& ""counts"" outage windows\n("">=50%"" missing + ""28d"");
+end fork
+:Re-evaluate candidate rules (""z3"", ""z3_level90"")\nacross ""tune (2022-24)"" and ""test (2025+)"" splits;
+:Classify alerts (**lead** > **during** > **hazard** > **false**)\nCompare recall, precisions, false/30d & lead times\nagainst random-alert (200 trials) & count baselines;
+stop
+@enduml

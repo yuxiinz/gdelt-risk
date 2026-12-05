@@ -1,0 +1,71 @@
+' Shared PlantUML theme for Global Supply Chain Risk Early-Warning Platform
+!pragma layout smetana
+
+skinparam backgroundColor #FFFFFF
+skinparam shadowing false
+skinparam roundcorner 8
+skinparam dpi 150
+skinparam defaultFontName "Helvetica Neue, Arial, sans-serif"
+skinparam defaultFontSize 12
+skinparam defaultFontColor #0F172A
+
+skinparam titleFontSize 16
+skinparam titleFontStyle bold
+skinparam titleFontColor #0F172A
+
+skinparam noteBackgroundColor #FEFCE8
+skinparam noteBorderColor #CA8A04
+skinparam noteFontColor #713F12
+skinparam noteFontSize 11
+
+skinparam packageStyle rectangle
+skinparam ArrowColor #475569
+skinparam ArrowThickness 1.3
+skinparam ArrowFontSize 11
+skinparam ArrowFontColor #334155
+
+skinparam class {
+  BackgroundColor #FFFFFF
+  BorderColor #334155
+  HeaderBackgroundColor #F1F5F9
+  AttributeFontSize 11
+  AttributeFontColor #1E293B
+  StereotypeFontColor #475569
+}
+
+skinparam sequence {
+  LifeLineBorderColor #64748B
+  LifeLineBackgroundColor #F8FAFC
+  ParticipantBorderColor #334155
+  ParticipantBackgroundColor #F8FAFC
+  DatabaseBorderColor #0F766E
+  DatabaseBackgroundColor #F0FDFA
+  QueueBorderColor #B45309
+  QueueBackgroundColor #FFFBEB
+  ActorBorderColor #6D28D9
+  ActorBackgroundColor #F5F3FF
+  BoxBorderColor #CBD5E1
+  BoxBackgroundColor #F8FAFC
+  DividerBackgroundColor #E2E8F0
+  DividerBorderColor #94A3B8
+  GroupBackgroundColor #F8FAFC
+  GroupBorderColor #94A3B8
+  GroupHeaderFontColor #0F172A
+}
+
+skinparam activity {
+  BackgroundColor #F8FAFC
+  BorderColor #334155
+  StartColor #0F172A
+  EndColor #0F172A
+  DiamondBackgroundColor #FFFBEB
+  DiamondBorderColor #B45309
+  BarColor #1E293B
+}
+
+skinparam state {
+  BackgroundColor #F8FAFC
+  BorderColor #334155
+  StartColor #0F172A
+  EndColor #0F172A
+}

@@ -1,0 +1,69 @@
+@startuml uml_sequence_live
+!include _theme.puml
+
+title Runtime Sequence: Cluster Hand-off, 15-min Streaming Loop & Alert Evidence Lookup
+
+actor "Operator / Browser" as user
+participant "Dataproc Driver\nbootstrap_live.py" as boot
+database "MongoDB Atlas\n(scores_day, alerts,\nsnapshot_*)" as atlas
+participant "PC Loader\nload_snapshot.py" as loader
+database "Redis\n(Hot State & Pub/Sub)" as redis
+participant "Producer\nlive/producer.py" as prod
+queue "Kafka\ngdelt.batches (1p)" as kafka
+participant "Scorer\nHandler + LiveState" as scorer
+participant "Archiver\nBatchArchiver" as arch
+participant "Serving API\nserving/api.py" as api
+
+== Phase 1: Batch Publish & Hand-off (Cluster -> Atlas -> PC) ==
+boot -> atlas : acquire_publish_lock(version, fingerprint)
+boot -> atlas : replace_days(scores_day) & upsert alerts (with evidence)
+boot -> atlas : SnapshotSink.save(zlib chunks + snapshot_meta)
+boot -> atlas : release_publish_lock()
+
+loader -> atlas : load_meta() + iter_ops()
+loader -> redis : apply() pipelines + set bootstrap_until & config
+loader -> api : write live/run/config.yaml
+
+== Phase 2: Real-Time 15-min Speed Layer Loop ==
+loop Every new 15-min GDELT stamp
+  prod -> prod : wait all streams (10m fast-skip / 45m grace)
+  prod -> kafka : produce ordered envelopes:\nevents[] -> mentions[] -> marker(stamp, streams, global_events)
+
+  par Consumer Group 1: Real-time Scoring
+    kafka -> scorer : Spark micro-batch (foreachBatch)
+    scorer -> scorer : prepare_events() + assign_locations()
+    scorer -> redis : check_continuity(stamp) & applied(chunk)
+    alt marker arrived & chunks complete
+      scorer -> redis : apply_events() + apply_mentions() (30d URL dedup)
+      scorer -> atlas : read_history() if day/cache missing
+      scorer -> scorer : scoring.normalise() + day_baseline() + level_pct() + alert_step()
+      scorer -> atlas : point_updates(source="live") + upsert alerts
+      scorer -> redis : update rank:z/level + publish alerts channel
+      scorer -> redis : mark_applied(chunks) & done
+    else marker not yet arrived in micro-batch
+      scorer -> redis : stage_batch() & mark_applied(chunks)
+    end
+  else Consumer Group 2: Canonical Archival
+    kafka -> arch : poll(gdelt-archive)
+    arch -> arch : buffer chunks until marker -> flush_stamp()\nwrite_parquet_atomic() -> commit Kafka offset
+  end
+end
+
+== Phase 3: Interactive Dashboard & Legacy Alert News Lookup ==
+user -> api : GET /api/series, /api/alerts, GET /api/stream (SSE)
+api -> atlas : read_points() & alerts
+api -> redis : read ranking & pub/sub stream
+
+user -> api : Click historical alert -> GET /api/alert_news?alert_id=...
+api -> atlas : find_one(alerts, {_id})
+alt evidence already cached in MongoDB
+  api --> user : 200 OK (units + sample_urls)
+else legacy alert without evidence
+  api -> api : _load_window_events(24h):\n1) check live/run/archive/canonical\n2) parallel fetch missing GDELT export zips\n3) offline candidates fallback only if empty
+  api -> api : _extract_evidence_from_events()\napply rules + top-5 units & URLs
+  opt non-empty evidence extracted
+    api -> atlas : update_one(alerts, {$set: {evidence}})
+  end
+  api --> user : 200 OK (units + sample_urls)
+end
+@enduml

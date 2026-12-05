@@ -8,21 +8,9 @@ This document describes **the system as built** and the reasoning behind each de
 
 The system runs in three places. Each holds only what it needs.
 
-```
- NYU Dataproc (HDFS + YARN): batch layer
-   GDELT archive ─▶ ingest_spark.py ─▶ HDFS canonical layer ─▶ score_spark.py ─▶ scores, alerts, backtest
-   PortWatch ─▶ common/portwatch.py ─▶ daily traffic, disruption labels              │
-                                         bootstrap_live.py --target snapshot (driver only, --publish-since)
-                                                                                     ▼
- MongoDB Atlas (free M0): hand-off and serving
-   scores_day (one document per series per day) · alerts · traffic · snapshot of the live state · batch log
-                 │ load_snapshot.py                         ▲ appends new points        ▲ reads
-                 ▼                                          │                           │
- PC (or a small VM): speed layer                            │                           │
-   GDELT every 15 min ─▶ producer.py ─▶ Kafka ─┬─▶ scorer.py (Spark Streaming) ◀─▶ Redis │
-   in-order catch-up,    one topic,            │   same rules + local history cache      └─▶ api.py + dashboard
-   short wait if skipped one partition         └─▶ archiver.py (independent consumer group) ─▶ canonical Parquet
-```
+![System Architecture & Three-Tier Lambda Deployment](diagrams/architecture.svg)
+
+*UML source: [architecture.puml](diagrams/architecture.puml) · Full diagram suite: [docs/diagrams/](diagrams/README.md).*
 
 | Pipeline in the original design | Implementation |
 | --- | --- |
@@ -31,6 +19,18 @@ The system runs in three places. Each holds only what it needs.
 | P3 backtesting and evaluation | `batch/score_spark.py` computes all historical scores in one batch run, then matches them with PortWatch disruptions. As long as every rule uses only data available at time t, this is equivalent to replaying events one by one, and orders of magnitude faster |
 
 All three paths (the pandas reference implementation, the Spark batch job and the live scorer) share one copy of the rules, `common/scoring.py`. The tests in `tests/` check that they agree point by point (section 5).
+
+### Core Classes & Module Dependencies
+
+![Core Class & Module Architecture](diagrams/uml_classes.svg)
+
+*UML source: [uml_classes.puml](diagrams/uml_classes.puml)*
+
+### End-to-End Runtime Sequence
+
+![Runtime Sequence: Hand-off, Live Loop & Alert Evidence Lookup](diagrams/uml_sequence_live.svg)
+
+*UML source: [uml_sequence_live.puml](diagrams/uml_sequence_live.puml)*
 
 ## 2. Scoring rules (v2)
 
@@ -61,6 +61,16 @@ Rules live in `common/rules.yaml` and locations in `common/locations.yaml`. Each
     The case-study summary (`summary.csv`: lead times for the first disruption, alerts in the run's `quiet_until` period) is kept for continuity.
 
 How the rules evolved from v0 through v2, and why, is in [findings_red_sea.md](findings_red_sea.md#rule-versions). The point of v2 is that **every definition uses only data available at time t**. v1 had three places that used later data: the full-period median, the incident's maximum weight, and URL de-duplication over all history. No live system can reproduce results that depend on the future.
+
+### Scoring Pipeline & Operational State Machines (UML)
+
+![Causal Scoring Pipeline & Backtest Evaluation Activity](diagrams/uml_scoring_activity.svg)
+
+*UML source: [uml_scoring_activity.puml](diagrams/uml_scoring_activity.puml)*
+
+![Operational State Machines: Hysteresis, Producer Wait & Idempotency](diagrams/uml_state_machines.svg)
+
+*UML source: [uml_state_machines.puml](diagrams/uml_state_machines.puml)*
 
 ## 3. Storage: each store has a specific reader
 

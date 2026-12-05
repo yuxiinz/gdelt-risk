@@ -1,0 +1,42 @@
+@startuml uml_state_machines
+!include _theme.puml
+skinparam nodesep 45
+skinparam ranksep 45
+
+title Key Operational State Machines (Alert Hysteresis, Producer Wait & Idempotency)
+
+state "1. Alert Hysteresis (common/scoring.py::alert_step)" as AlertSM {
+  [*] --> Armed : initial state\n(armed = true)
+
+  Armed -up-> Armed : tick [z < 3.0 OR n_events < 2\nOR level_pct < min_level]
+  Armed -down-> Cooldown : tick [z >= 3.0 AND n_events >= 2\nAND level ok]\n/ emit Alert + evidence\n/ armed = false
+
+  Cooldown -down-> Cooldown : tick [z >= 2.0]\n/ suppress duplicate spike
+  Cooldown -up-> Armed : tick [z < 2.0]\n/ re-arm (armed = true)
+}
+
+state "2. Live Producer Wait (live/producer.py::try_batch)" as ProdSM {
+  [*] --> WaitingForFiles : poll next stamp
+
+  WaitingForFiles -right-> WaitingForFiles : retry next poll
+  WaitingForFiles -down-> ReadyComplete : all configured files\n(export + mentions) OK
+  WaitingForFiles -down-> FastSkipGrace : 404 AND newer batch\nhas same file kind\n[elapsed >= 10 min]
+  WaitingForFiles -down-> FullGrace : 404 (lag / outage)\n[elapsed >= 45 min]
+
+  ReadyComplete -down-> Published : emit full streams\n+ marker(missing=[])
+  FastSkipGrace -down-> Published : emit partial\n+ marker(skipped)
+  FullGrace -down-> Published : emit partial\n+ marker(timed_out)
+
+  Published --> [*] : advance cursor
+}
+
+state "3. Chunk & Warm-Start Idempotency (stream/state.py::LiveState)" as IdempSM {
+  [*] --> Unseen
+  Unseen --> CoveredBySnapshot : stamp <= bootstrap_until\nOR stamp <= done_floor
+  Unseen --> RejectedGap : stamp > expected_next\n/ raise RuntimeError
+  Unseen --> Staged : chunks without marker\n/ stage_batch()\n+ mark_applied(chunks)
+  Staged --> Scored : marker arrived\n/ verify_complete() + score\n+ mark_applied + done
+  Unseen --> Scored : full batch in one\nmicro-batch
+  Scored --> FoldedToFloor : age > DONE_KEEP_DAYS (3d)\n/ _prune() -> done_floor
+}
+@enduml

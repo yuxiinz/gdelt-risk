@@ -8,21 +8,9 @@
 
 系统分布在三个地方，各自只存自己需要的东西。
 
-```
- NYU Dataproc（HDFS + YARN）：批处理层
-   GDELT 存档 ─▶ ingest_spark.py ─▶ HDFS canonical 层 ─▶ score_spark.py ─▶ 分数、alert、回测
-   PortWatch ─▶ common/portwatch.py ─▶ 日度流量、中断标签                        │
-                                      bootstrap_live.py --target snapshot（driver 单点写，支持 --publish-since）
-                                                                                  ▼
- MongoDB Atlas（免费 M0）：交接与展示
-   scores_day（每个序列每天一个文档）· alerts · traffic · 实时状态快照 · 批次日志
-                 │ load_snapshot.py                          ▲ 追加新的分数点        ▲ 读取
-                 ▼                                           │                       │
- PC（或小型虚拟机）：实时层                                    │                       │
-   GDELT 每 15 分钟 ─▶ producer.py ─▶ Kafka ─┬─▶ scorer.py（Spark Streaming）◀─▶ Redis │
-   按顺序补齐，          一个 topic、        │   复用批处理规则 + 本地历史缓存   热状态 └─▶ api.py + dashboard
-   文件被跳过时少等      一个分区            └─▶ archiver.py（独立消费者组）─▶ canonical Parquet 存档
-```
+![系统架构与三端 Lambda 部署图](diagrams/architecture.svg)
+
+*PlantUML 源码：[architecture.puml](diagrams/architecture.puml) · 完整 UML 图集：[docs/diagrams/](diagrams/README.md)。*
 
 | 原设计中的 pipeline | 实现 |
 | --- | --- |
@@ -31,6 +19,18 @@
 | P3 回测与评估 | `batch/score_spark.py` 一次批处理算出全部历史分数，再与 PortWatch disruption 匹配。只要规则只用 t 时刻之前的数据，这与逐条回放等价，而且快几个数量级 |
 
 三条路径（pandas 参考实现、Spark 批处理、实时 scorer）共用同一份规则代码 `common/scoring.py`，由 `tests/` 保证逐点一致（见第 5 节）。
+
+### 核心类与模块依赖关系（UML 类图）
+
+![核心类与模块依赖图](diagrams/uml_classes.svg)
+
+*PlantUML 源码：[uml_classes.puml](diagrams/uml_classes.puml)*
+
+### 运行时序（集群交接、15 分钟实时循环与历史新闻追溯）
+
+![运行时序图](diagrams/uml_sequence_live.svg)
+
+*PlantUML 源码：[uml_sequence_live.puml](diagrams/uml_sequence_live.puml)*
 
 ## 2. 评分规则（v2）
 
@@ -61,6 +61,16 @@
     案例研究的 summary（`summary.csv`：第一次中断的提前量、运行配置 `quiet_until` 之前的 alert 数）保留，便于和之前对照。
 
 v0 → v1 → v2 的演变和原因见 [findings_red_sea.md](findings_red_sea.zh.md#规则演变)。v2 的要点是：**每个定义都只能用 t 时刻之前的数据**。v1 中有三处会用到之后的数据：全期间中位数、incident 最大权重、无限期的 URL 去重。实时系统不可能复现这样的结果。
+
+### v2 因果评分流水线与状态机（UML 活动图 & 状态图）
+
+![因果评分流水线与回测评估活动图](diagrams/uml_scoring_activity.svg)
+
+*PlantUML 源码：[uml_scoring_activity.puml](diagrams/uml_scoring_activity.puml)*
+
+![关键运行状态机：报警滞回、Producer 等待与幂等控制](diagrams/uml_state_machines.svg)
+
+*PlantUML 源码：[uml_state_machines.puml](diagrams/uml_state_machines.puml)*
 
 ## 3. 存储：每一种都对应具体的读取方
 

@@ -1,0 +1,183 @@
+@startuml uml_classes
+!include _theme.puml
+left to right direction
+
+title Core Class & Module Architecture (Speed Layer, Snapshots, Scoring & Serving)
+
+package "stream/" #FFFBEB {
+  class Handler <<stream/scorer.py>> {
+    + spark : SparkSession
+    + config : dict
+    + state : LiveState
+    + rules : dict
+    + streams : list<str>
+    + locations : DataFrame
+    + scored : int
+    __
+    + chunks(frame, topic, fields)
+    + __call__(batch, batch_id) : None
+    + apply_microbatch(batch_id, ...) : None
+  }
+
+  class LiveState <<stream/state.py>> {
+    + rules : dict
+    + config : dict
+    + r : Redis
+    + db : MongoDB
+    + p : str
+    + history_cache : Path
+    + window_bins : int
+    + horizon : int
+    + until : str
+    + done_floor : str
+    + last_contiguous : str
+    __
+    + check_continuity(stamp) : None
+    + applied(name) : bool
+    + mark_applied(names) : None
+    + registered(ids) : set<int>
+    + verify_complete(stamp, streams, meta)
+    + stage_batch(stamp, tied, mentions, meta)
+    + apply_events(rows) : None
+    + apply_mentions(stamp, mentions) : None
+    + score(stamp, global_events) : None
+    - _prune(stamp) : None
+  }
+
+  interface Sink <<protocol>> {
+    + add(op, key, payload, ttl) : None
+    + flush() : None
+  }
+
+  class RedisSink <<stream/snapshot.py>> {
+    + r : Redis
+    + prefix : str
+    + buffer : list
+    + count : int
+    __
+    + add(op, key, payload, ttl) : None
+    + flush() : None
+  }
+
+  class SnapshotSink <<stream/snapshot.py>> {
+    + chunks : list<bytes>
+    + count : int
+    + raw_bytes : int
+    __
+    + add(op, key, payload, ttl) : None
+    + flush() : None
+    + save(db, until, config_yaml, ...) : dict
+    - _seal() : None
+  }
+}
+
+package "live/" #EFF6FF {
+  class BatchArchiver <<live/archiver.py>> {
+    + out : Path
+    + events : dict
+    + mentions : dict
+    + expected : dict
+    + seen_streams : dict
+    + archived : int
+    __
+    + handle(message) : bool
+    + flush_stamp(stamp, marker) : None
+    - _frame(chunks, columns, stamp) : DataFrame
+  }
+
+  class ProducerModule <<live/producer.py>> {
+    {static} + ensure_topics(bootstrap, prefix)
+    {static} + publish_batch(producer, topic, stamp, ...)
+    {static} + try_batch(producer, topic, stamp, ...)
+    {static} + run_live(args)
+    {static} + run_replay(args)
+  }
+
+  class SnapshotLoader <<live/load_snapshot.py>> {
+    {static} + load_snapshot(mongo_db, redis_client, ...) : dict
+  }
+}
+
+package "batch/" #EFF6FF {
+  class SparkBatch <<batch/score_spark.py>> {
+    {static} + prepare_events(events, rules) : DataFrame
+    {static} + assign_locations(events, locs, rules) : DataFrame
+    {static} + assign_incidents(tied, rules) : DataFrame
+    {static} + score_series(df, factor, rules) : DataFrame
+    {static} + alert_series(scored, rules) : DataFrame
+  }
+
+  class BootstrapLive <<batch/bootstrap_live.py>> {
+    {static} + scoring_fingerprint(cfg) : str
+    {static} + build_alert_evidence(alerts, rel, rules) : dict
+    {static} + publish_scores(db, scored, ...) : int
+    {static} + publish_alerts(db, alerts, ..., evidence_map) : int
+    {static} + acquire_publish_lock(db, ...) : dict
+  }
+}
+
+package "common/" #F8FAFC {
+  class Scoring <<common/scoring.py>> {
+    {static} + normalise(s_raw, factor)
+    {static} + global_reference(prior_rolling) : float
+    {static} + day_baseline(values, times, day, first, rules) : dict
+    {static} + level_pct(history, values) : ndarray
+    {static} + alert_step(armed, z, n_events, rules, level) : tuple
+    {static} + evaluate(scored, rules) : DataFrame
+  }
+
+  class ScoreStore <<common/score_store.py>> {
+    {static} + config_series(cfg) : list
+    {static} + doc_id(loc, var, sig, day) : str
+    {static} + day_documents(frame, source) : Iterator<dict>
+    {static} + replace_days(db, docs) : int
+    {static} + point_updates(loc, var, sig, t, vals, mu, sigma) : list
+    {static} + read_points(db, query, start, end) : DataFrame
+    {static} + read_history(db, loc, var, sig, since, until) : tuple
+    {static} + latest_point(db, loc, var, sig) : dict
+  }
+
+  class Evaluation <<common/evaluation.py>> {
+    {static} + hazards_near(...)
+    {static} + classify(...)
+    {static} + warnings(...)
+    {static} + ratios(...)
+    {static} + excluded_periods(...)
+    {static} + evaluate_all(...)
+  }
+}
+
+package "serving/" #F5F3FF {
+  class ServingAPI <<serving/api.py>> {
+    + app : FastAPI
+    __
+    + meta() / status() / ranking()
+    + series(loc, loc_variant, signal, days, start, end)
+    + traffic(loc, days, start, end)
+    + alerts(loc, loc_variant, signal, days, start, end)
+    + alert_news(alert_id)
+    + stream() : EventSource
+    - _load_window_events(end_utc, hours)
+    - _extract_evidence_from_events(events, ...)
+  }
+}
+
+' Relationships
+Handler *-- "1" LiveState : drives >
+Handler ..> SparkBatch : reuses prepare_events &\nassign_locations
+LiveState ..> Scoring : causal step functions >
+LiveState ..> ScoreStore : incremental reads/writes >
+
+Sink <|.. RedisSink
+Sink <|.. SnapshotSink
+BootstrapLive ..> Sink : emits Redis ops >
+BootstrapLive ..> ScoreStore : batch day replace >
+SnapshotLoader ..> SnapshotSink : reads metadata & chunks >
+
+SparkBatch ..> Scoring : series evaluation >
+Evaluation ..> Scoring : shared alert rules >
+ServingAPI ..> ScoreStore : queries scores_day & latest_point >
+ServingAPI ..> SparkBatch : reuses assign_locations\nfor alert_news backfill >
+ProducerModule ..> Kafka : produces envelopes >
+BatchArchiver ..> Kafka : consumes group=gdelt-archive >
+@enduml
