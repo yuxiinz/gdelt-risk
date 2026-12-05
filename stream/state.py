@@ -49,6 +49,7 @@ from common.score_store import BIN_SECONDS, DEFAULT_PRIMARY, GC_SECONDS, SIGNALS
 from common.scoring import alert_step, day_baseline, global_reference, level_pct, normalise, scale_factor  # noqa: E402
 
 BATCH_LOG_DAYS = 30   # wall-clock expiry for garbage collection only; logic uses bins
+DONE_KEEP_DAYS = 3   # `done` / `applied` keep the last few days; older contiguous stamps fold into `done_floor`
 
 
 class LiveState:
@@ -74,9 +75,11 @@ class LiveState:
         self.until = self.r.get(self.k("bootstrap_until")) or ""
         self.snapshot_id = self.r.get(self.k("bootstrap_id")) or ""
         self.until_epoch = (self.epoch(datetime.strptime(self.until, "%Y%m%d%H%M%S")) if self.until else -1)
+        # Every stamp <= done_floor was scored contiguously; `done` only holds the stamps after it.
+        self.done_floor = self.r.get(self.k("done_floor")) or ""
         done = self.r.smembers(self.k("done"))
-        if self.until:
-            cursor = self.until
+        if self.until or self.done_floor:
+            cursor = max(self.until, self.done_floor)
             while stamp_after(cursor) in done:
                 cursor = stamp_after(cursor)
             self.last_contiguous = cursor
@@ -109,9 +112,45 @@ class LiveState:
     def epoch(t: datetime) -> int:
         return int((t - datetime(1970, 1, 1)).total_seconds())
 
+    def check_continuity(self, stamp: str) -> None:
+        """Refuse to process a batch if there is an unscored 15-minute gap before it."""
+        if self._finished(stamp):
+            return
+        if self.last_contiguous:
+            expected_next = stamp_after(self.last_contiguous)
+            if stamp > expected_next:
+                raise RuntimeError(f"missing batch {expected_next} before {stamp}; refusing to skip gap")
+
+    def _finished(self, stamp: str) -> bool:
+        """Covered by the snapshot, already folded into done_floor, or scored."""
+        return (stamp <= self.until or (bool(self.done_floor) and stamp <= self.done_floor)
+                or bool(self.r.sismember(self.k("done"), stamp)))
+
     def applied(self, name: str) -> bool:
-        """Whether a Kafka chunk was already applied (re-delivery after a restart)."""
+        """Whether a Kafka chunk ("table|stamp|stream|chunk") was already applied (re-delivery after a restart)."""
+        parts = name.split("|")
+        if self.done_floor and len(parts) > 1 and parts[1] <= self.done_floor:
+            return True
         return bool(self.r.sismember(self.k("applied"), name))
+
+    def _prune(self, stamp: str) -> None:
+        """Once a day: fold contiguously scored stamps older than DONE_KEEP_DAYS into done_floor and drop
+        them (and their chunk names) from `done` / `applied`, so neither set grows with the run."""
+        cutoff = stamp_after(stamp, -96 * DONE_KEEP_DAYS)
+        floor = min(self.last_contiguous, cutoff) if self.last_contiguous else ""
+        if not floor or (self.done_floor and floor <= self.done_floor):
+            return
+        old_done = [m for m in self.r.smembers(self.k("done")) if m <= floor]
+        old_applied = [m for m in self.r.smembers(self.k("applied"))
+                       if len(m.split("|")) > 1 and m.split("|")[1] <= floor]
+        pipe = self.r.pipeline()
+        pipe.set(self.k("done_floor"), floor)
+        for i in range(0, len(old_done), 5000):
+            pipe.srem(self.k("done"), *old_done[i:i + 5000])
+        for i in range(0, len(old_applied), 5000):
+            pipe.srem(self.k("applied"), *old_applied[i:i + 5000])
+        pipe.execute()
+        self.done_floor = floor
 
     def mark_applied(self, names: list[str]) -> None:
         if names:
@@ -132,7 +171,7 @@ class LiveState:
     def stage_batch(self, stamp: str, tied_rows: list[dict], mention_rows: list[tuple[int, str]],
                     chunk_meta: dict[tuple[str, str], tuple[set[int], int | None]] | None = None) -> None:
         """Buffer events/mentions and chunk completeness metadata when marker has not arrived yet."""
-        if not stamp or stamp <= self.until:
+        if not stamp or self._finished(stamp):
             return
         if not tied_rows and not mention_rows and not chunk_meta:
             return
@@ -162,7 +201,7 @@ class LiveState:
     def verify_complete(self, stamp: str, expected_streams: list[str],
                         local_meta: dict[tuple[str, str], tuple[set[int], int | None]]) -> None:
         """Verify all expected chunks (0..n_chunks-1) arrived for both tables and every stream."""
-        if stamp <= self.until or self.r.sismember(self.k("done"), stamp):
+        if self._finished(stamp):
             return
         staged_raw = self.r.hgetall(self.k("stage_chunks", stamp))
         for table in ("events", "mentions"):
@@ -396,12 +435,9 @@ class LiveState:
     def score(self, stamp: str, global_events: int) -> dict:
         """Score every series at this batch. Returns a summary of what was written."""
         began = time.time()
-        if stamp <= self.until or self.r.sismember(self.k("done"), stamp):
+        if self._finished(stamp):
             return {"stamp": stamp, "skipped": True}
-        if self.last_contiguous:
-            expected_next = stamp_after(self.last_contiguous)
-            if stamp > expected_next:
-                raise RuntimeError(f"missing batch {expected_next} before {stamp}; refusing to skip gap")
+        self.check_continuity(stamp)
         b = self.bin_of(stamp)
         t = self.time_of(b)
         day = t.replace(hour=0, minute=0)
@@ -508,4 +544,6 @@ class LiveState:
         pipe.execute()
         if not self.last_contiguous or stamp == stamp_after(self.last_contiguous):
             self.last_contiguous = stamp
+        if stamp.endswith("000000"):   # first batch of a UTC day
+            self._prune(stamp)
         return batch_doc

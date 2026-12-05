@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import argparse
 import sys
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -78,7 +78,7 @@ def screen(portid: str, name: str, start: date, end: date, rules: dict) -> tuple
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--start", default="2022-01-01")
-    parser.add_argument("--end", default=str(date.today()))
+    parser.add_argument("--end", default=str(datetime.now(timezone.utc).date()))
     parser.add_argument("--out", type=Path, default=ROOT / "docs" / "location_screening")
     args = parser.parse_args()
     start, end = date.fromisoformat(args.start), date.fromisoformat(args.end)

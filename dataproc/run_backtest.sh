@@ -25,12 +25,12 @@ mkdir -p $OUT/inputs
   echo "== 0. PortWatch labels and GDACS hazards"
   "$PY" - "$BASE_CONFIG" "$START" "$END" "$OUT/inputs/config.yaml" <<'PY'
 import sys
-from datetime import date
+from datetime import datetime, timezone
 sys.path.insert(0, "."); from common.config import load_config, dump_config
 from common.portwatch import effective_portwatch_start
 c = load_config(sys.argv[1])
 c["period"] = {"start": sys.argv[2], "end": sys.argv[3],
-               "portwatch_start": sys.argv[2], "portwatch_end": str(date.today())}
+               "portwatch_start": sys.argv[2], "portwatch_end": str(datetime.now(timezone.utc).date())}
 c["period"]["portwatch_start"] = effective_portwatch_start(c)
 dump_config(c, sys.argv[4])
 PY
@@ -71,7 +71,8 @@ c = load_config('$OUT/inputs/config.yaml'); c['streams'] = '$STREAMS'.split(',')
     echo "score seconds: $(( $(date +%s) - t ))"
     echo "== 2. evaluate, streams $STREAMS"
     dataproc/submit.sh batch/evaluate_spark.py --config "$CONFIG" --batch-out "hdfs://$FEATURES" \
-      --disruptions $OUT/inputs/disruptions.csv --gdacs $OUT/inputs/gdacs.csv --out $OUT/$NAME 2>&1 \
+      --disruptions $OUT/inputs/disruptions.csv --gdacs $OUT/inputs/gdacs.csv \
+      --counts "hdfs://$HDFS_BASE/counts/gdelt_events" --out $OUT/$NAME 2>&1 \
       | grep -vE "WARN|INFO|^\s*$|setLogLevel|log4j" | tail -20
   done
   echo "== done $(date -u)"

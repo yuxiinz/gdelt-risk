@@ -148,7 +148,9 @@ def ranking():
             row.update({"z": _num(cur.get("z")), "level_pct": _num(cur.get("level_pct")),
                         "n_events": int(_num(cur.get("n_events")) or 0), "time": cur.get("time")})
             if cur.get("time"):
-                loc_since = datetime.fromisoformat(cur["time"])
+                loc_since = datetime.fromisoformat(str(cur["time"]).replace("Z", "+00:00"))
+                if loc_since.tzinfo is not None:
+                    loc_since = loc_since.astimezone(timezone.utc).replace(tzinfo=None)
         last = DB.alerts.find_one({"location_id": loc_id, **_primary()}, sort=[("time", -1)])
         row["last_alert"] = clean(last["time"]) if last else None
         row["alert_24h"] = bool(last and loc_since and last["time"] > loc_since - timedelta(hours=24))

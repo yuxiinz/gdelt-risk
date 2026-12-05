@@ -43,7 +43,7 @@ import requests
 import yaml
 from kafka import KafkaProducer
 from kafka.admin import KafkaAdminClient, NewTopic
-from kafka.errors import TopicAlreadyExistsError
+from kafka.errors import KafkaError, TopicAlreadyExistsError
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -81,12 +81,27 @@ def topic_name(prefix: str) -> str:
 
 
 def ensure_topics(bootstrap: str, prefix: str) -> None:
+    topic = topic_name(prefix)
     admin = KafkaAdminClient(bootstrap_servers=bootstrap)
     try:
-        admin.create_topics([NewTopic(topic_name(prefix), num_partitions=1, replication_factor=1)])
-    except TopicAlreadyExistsError:
-        pass
-    admin.close()
+        for attempt in range(10):
+            if topic in admin.list_topics():
+                return
+            try:
+                admin.create_topics([NewTopic(topic, num_partitions=1, replication_factor=1)])
+                return
+            except TopicAlreadyExistsError:
+                # May mean topic already exists, or is still terminating after delete_topics().
+                if topic in admin.list_topics():
+                    return
+                if attempt == 9:
+                    raise
+            except KafkaError:
+                if attempt == 9:
+                    raise
+            time.sleep(0.5)
+    finally:
+        admin.close()
 
 
 def build_producer(bootstrap: str) -> KafkaProducer:
@@ -236,10 +251,25 @@ def run_replay(args, producer, topic, streams: list[str]) -> None:
     events = pd.read_parquet(data / "candidates" / "events", filters=window)
     mentions = pd.read_parquet(data / "candidates" / "mentions", filters=window)
     counts = pd.read_parquet(data / "counts" / "events", filters=window)
-    for frame in (events, mentions, counts):
+    counts["stream"] = counts["stream"].astype(str)
+    mn_counts_dir = data / "counts" / "mentions"
+    mn_counts = pd.read_parquet(mn_counts_dir, filters=window) if mn_counts_dir.exists() else None
+    if mn_counts is not None:
+        mn_counts["stream"] = mn_counts["stream"].astype(str)
+    for frame in (events, mentions):
         frame["stream"] = frame["stream"].astype(str)
     global_by_stamp = counts[counts["rows"] > 0].groupby("batch")["rows"].sum()
-    missing_by_stamp = counts[counts["rows"] <= 0].groupby("batch")["stream"].apply(list)
+    missing_by_stamp: dict[str, list[str]] = {}
+    for frame, suffix in ((counts, "export"), (mn_counts, "mentions")):
+        if frame is None or frame.empty:
+            continue
+        if "missing" in frame.columns:
+            miss = frame["missing"]
+            is_missing = miss.fillna(False).astype(bool) | (miss.isna() & (frame["rows"] <= 0)) | (frame["rows"] < 0)
+        else:
+            is_missing = frame["rows"] <= 0
+        for stamp, stream in frame.loc[is_missing, ["batch", "stream"]].itertuples(index=False):
+            missing_by_stamp.setdefault(str(stamp), []).append(f"{stream}.{suffix}")
     ev_groups = {k: g for k, g in events.groupby(["batch", "stream"])}
     mn_groups = {k: g for k, g in mentions.groupby(["batch", "stream"])}
     empty_e, empty_m = pd.DataFrame(columns=EVENT_KEEP), pd.DataFrame(columns=MENTION_KEEP)

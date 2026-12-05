@@ -19,9 +19,13 @@ PHASES=${PHASES:-"subtask scoring"}
 SCALING_EXECUTORS=${SCALING_EXECUTORS:-"2 4 8 16"}
 LOCAL_SIZES=${LOCAL_SIZES:-"1 10"}            # one-machine runs: 100% would take hours on one node
 HDFS_BASE=${HDFS_BASE:-/user/$USER/gdelt-risk}
-DISRUPTIONS=${DISRUPTIONS:-slice_red_sea/data/disruptions.csv}
+DISRUPTIONS=${DISRUPTIONS:-}   # labels for the benchmark period, if any; without them no summary (timing only)
 BENCH=$HDFS_BASE/bench
-PY=${PY:-python3}
+if [[ -z "${PY:-}" && -f dataproc/env.tar.gz && -x dataproc/venv/bin/python ]]; then
+  PY=dataproc/venv/bin/python
+else
+  PY=${PY:-python3}
+fi
 OUT=dataproc/benchmark
 WORK=${WORK:-/tmp/$USER-bench}
 EVENTS=hdfs://$HDFS_BASE/canonical/gdelt_events
@@ -83,7 +87,8 @@ for SIZE in $SIZES; do
       echo "-- subtask: Dask, one machine (16 processes), after copying the events to local disk"
       rm -rf $WORK/events_$SIZE && mkdir -p $WORK/events_$SIZE
       t=$(date +%s)
-      for STREAM in english translated; do
+      BENCH_STREAMS=$($PY -c "import sys; sys.path.insert(0,'.'); from common.config import load_config; from common.gdelt import config_streams; print(*config_streams(load_config('$WORK/config.yaml')))")
+      for STREAM in $BENCH_STREAMS; do
         mkdir -p $WORK/events_$SIZE/stream=$STREAM
         paths=$($PY -c "
 import pandas as pd
@@ -155,7 +160,7 @@ c = load_config('$WORK/config.yaml'); c['period'].update(start='$START', end='$E
         SPARK_EXECUTORS=$2 SPARK_EXECUTOR_CORES=$3 SPARK_SHUFFLE_PARTITIONS=$(( $2 * $3 * 2 )) \
         dataproc/submit.sh batch/score_spark.py --config $WORK/score_$SIZE.yaml --events $EVENTS \
         --mentions hdfs://$HDFS_BASE/canonical/gdelt_mentions --counts hdfs://$HDFS_BASE/counts/gdelt_events \
-        --disruptions "$DISRUPTIONS" --out hdfs://$BENCH/score_${1}_${2}x${3}_$SIZE > "$log" 2>&1; then
+        ${DISRUPTIONS:+--disruptions "$DISRUPTIONS"} --out hdfs://$BENCH/score_${1}_${2}x${3}_$SIZE > "$log" 2>&1; then
         record scoring spark $1 $SIZE $2 $3 $(( $(date +%s) - t )) "" ""
       else
         echo "   (failed, see $log)" >&2

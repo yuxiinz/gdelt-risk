@@ -100,12 +100,30 @@ def _expected_partitions(start: date, end: date, streams: list[str]) -> list[str
     return [f"stream={s}/dt={d}" for s in streams for d in days]
 
 
+def _newly_missing(spark, staged_counts, out: str, table: str, start: date, end: date) -> set[tuple[str, str]]:
+    """(table, "stream=S/dt=D") partitions where this run saw more upstream-missing files than the
+    existing counts record: a transient GDELT 404, so the previously downloaded day is kept."""
+    path = f"{out}/counts/gdelt_{table}"
+    fs, HPath = _hadoop_fs(spark, path)
+    if not fs.exists(HPath(path)):
+        return set()
+    old = (spark.read.parquet(path).withColumn("dt", F.col("dt").cast("string"))
+           .where(F.col("dt").between(str(start), str(end))))
+
+    def per_day(df, name):
+        return df.groupBy("stream", "dt").agg(F.sum(F.col("missing").cast("int")).alias(name))
+    worse = (per_day(staged_counts, "new_missing").join(per_day(old, "old_missing"), ["stream", "dt"])
+             .where(F.col("new_missing") > F.col("old_missing")).select("stream", "dt").collect())
+    return {(table, f"stream={r.stream}/dt={r.dt}") for r in worse}
+
+
 def _promote_staged(spark, stage: str, out: str, tables: list[str], streams: list[str],
-                    start: date, end: date) -> None:
+                    start: date, end: date, keep: set[tuple[str, str]] = frozenset()) -> None:
     """Atomically promote staged partitions into canonical/ and counts/ with full backup & rollback.
 
     Uses the full expected (stream, dt) grid so a re-run day with 0 rows deletes any stale
     non-empty canonical partition rather than leaving old events paired with new zero counts.
+    Partitions in `keep` (table, rel) are left as they are, in both layers.
     """
     fs, HPath = _hadoop_fs(spark, out)
     backup = f"{out}/_backup_{datetime.now(timezone.utc):%Y%m%d%H%M%S}_{os.getpid()}"
@@ -116,6 +134,8 @@ def _promote_staged(spark, stage: str, out: str, tables: list[str], streams: lis
         for table in tables:
             for layer in (f"canonical/gdelt_{table}", f"counts/gdelt_{table}"):
                 for rel in rels:
+                    if (table, rel) in keep:
+                        continue
                     dst = HPath(f"{out}/{layer}/{rel}")
                     if fs.exists(dst):
                         bak = HPath(f"{backup}/{layer}/{rel}")
@@ -158,23 +178,28 @@ def main() -> None:
     parser.add_argument("--tasks", type=int, default=0, help="download tasks (default: 4 x default parallelism)")
     args = parser.parse_args()
 
+    start_date, end_date = date.fromisoformat(args.start), date.fromisoformat(args.end)
+    today_utc = datetime.now(timezone.utc).date()
+    if end_date >= today_utc:
+        sys.exit(f"refusing to ingest unfinished UTC date {end_date} (must be < today {today_utc}); "
+                 f"let the live feed cover {today_utc} onward")
     spark = build_session("gdelt-risk-ingest", None)
     spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
     sc = spark.sparkContext
-    start_date, end_date = date.fromisoformat(args.start), date.fromisoformat(args.end)
     streams = args.streams.split(",")
     jobs = [(s, stream) for s in stamps(start_date, end_date) for stream in streams]
     tasks = args.tasks or min(len(jobs), 4 * sc.defaultParallelism)
     out = args.out.rstrip("/")
     tables = args.tables.split(",")
     stage = f"{out}/_staging_{datetime.now(timezone.utc):%Y%m%d%H%M%S}_{os.getpid()}"
+    keep_partitions: set[tuple[str, str]] = set()   # partitions whose existing data beats this run (new 404s)
 
     for table in tables:
-        keep = TABLES[table][1]
+        cols = TABLES[table][1]
         # MEMORY_AND_DISK: rows are used twice (data + counts); evicting them must spill to disk,
         # not trigger a second download.
         records = sc.parallelize(jobs, tasks).mapPartitions(fetch_partition(table)).persist(StorageLevel.MEMORY_AND_DISK)
-        row_schema = T.StructType([T.StructField(c, T.StringType()) for c in keep])
+        row_schema = T.StructType([T.StructField(c, T.StringType()) for c in cols])
         rows = records.filter(lambda r: r[0] == "row").map(lambda r: (*r[5], r[1], r[2]))
         frame = spark.createDataFrame(rows, T.StructType([*row_schema.fields, T.StructField("batch", T.StringType()),
                                                           T.StructField("stream", T.StringType())]))
@@ -185,20 +210,26 @@ def main() -> None:
          .write.mode("overwrite").partitionBy("stream", "dt").parquet(f"{stage}/canonical/gdelt_{table}"))
         counts = spark.createDataFrame(
             records.filter(lambda r: r[0] == "count").map(lambda r: Row(batch=r[1], stream=r[2], rows=r[3], missing=r[4])))
-        (counts.withColumn("dt", F.date_format(F.to_timestamp("batch", "yyyyMMddHHmmss"), "yyyy-MM-dd"))
-         .repartition("stream", "dt").write.mode("overwrite").partitionBy("stream", "dt")
+        counts = counts.withColumn("dt", F.date_format(F.to_timestamp("batch", "yyyyMMddHHmmss"), "yyyy-MM-dd"))
+        (counts.repartition("stream", "dt").write.mode("overwrite").partitionBy("stream", "dt")
          .parquet(f"{stage}/counts/gdelt_{table}"))
         summary = counts.agg(F.count("*").alias("files"), F.sum(F.when(F.col("rows") > 0, F.col("rows"))).alias("rows"),
                              F.sum(F.col("missing").cast("int")).alias("missing"),
                              F.sum((F.col("rows") < 0).cast("int")).alias("failed")).first()
         print(f"{table}: {summary.files} files, {summary.rows} rows, {summary.missing} missing, "
               f"{summary.failed} failed (re-run the range to retry)", flush=True)
+        newly_missing = _newly_missing(spark, counts, out, table, start_date, end_date)
+        if newly_missing:
+            print(f"WARNING: {table}: GDELT returned 404 for files already downloaded before; keeping the "
+                  f"existing data for {', '.join(sorted(rel for _, rel in newly_missing))} (re-run later)",
+                  file=sys.stderr, flush=True)
+        keep_partitions |= newly_missing
         records.unpersist()
         if summary.failed:
             _delete_hadoop_path(spark, stage)
             spark.stop()
             sys.exit(f"ingest failed for {summary.failed} {table} file(s); staged output discarded so canonical/counts are untouched")
-    _promote_staged(spark, stage, out, tables, streams, start_date, end_date)
+    _promote_staged(spark, stage, out, tables, streams, start_date, end_date, keep_partitions)
     _delete_hadoop_path(spark, stage)
     spark.stop()
 

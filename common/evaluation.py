@@ -130,6 +130,23 @@ def excluded_periods(cfg: dict) -> list[tuple[int, int]]:
             for p in cfg.get("exclude_periods", [])]
 
 
+def outage_periods(missing_share: pd.Series, cfg: dict, recovery_days: int) -> list[dict]:
+    """Exclude periods derived from the counts table: runs of consecutive days whose share of GDELT
+    files missing upstream is >= evaluation.outage_min_missing_share (default 0.5), each extended by
+    recovery_days (the baseline window) while the baseline recovers. missing_share: indexed by day."""
+    share = missing_share.sort_index()
+    days = pd.to_datetime(share.index[share.to_numpy() >= cfg.get("outage_min_missing_share", 0.5)])
+    runs: list[list[pd.Timestamp]] = []
+    for day in days:
+        if runs and day - runs[-1][1] <= pd.Timedelta(days=1):
+            runs[-1][1] = day
+        else:
+            runs.append([day, day])
+    return [{"start": f"{a:%Y-%m-%d}", "end": f"{b + pd.Timedelta(days=recovery_days):%Y-%m-%d}",
+             "reason": f"GDELT files missing upstream {a:%Y-%m-%d}..{b:%Y-%m-%d} (counts table), "
+                       f"plus {recovery_days} days of baseline recovery"} for a, b in runs]
+
+
 def random_expectation(n_alerts: int, region, starts, ends, h_starts, h_ends,
                        window_days: float, cfg: dict, rng: np.random.Generator,
                        ongoing_starts=None, ongoing_ends=None) -> dict:
@@ -178,6 +195,7 @@ def evaluate_all(alerts: pd.DataFrame, disruptions: pd.DataFrame, hazards: pd.Da
     rows, classified, warned_rows = [], [], []
     by_location = {loc["id"]: loc for loc in locations}
     combos = [(variant, signal, rule) for variant, signal in series for rule in rules]
+    all_lo, all_hi = regions.get("all", (None, None))
     for loc_id, loc in by_location.items():
         dis = disruptions[disruptions["location_id"] == loc_id]
         d_start, d_end = _ns(dis["start"]), _ns(dis["end"])
@@ -196,20 +214,31 @@ def evaluate_all(alerts: pd.DataFrame, disruptions: pd.DataFrame, hazards: pd.Da
                 o_starts, o_ends = d_start[ongoing], d_end[ongoing]
                 region_days = sum(b - a for a, b in pieces) / DAY_NS
                 for window in cfg["windows_days"]:
-                    # A disruption whose warning window overlaps an excluded period could not have been
-                    # warned (no news then), so exclude it only for windows wide enough to hit that gap.
-                    blind = [(ex_lo, ex_hi + int(window * DAY_NS)) for ex_lo, ex_hi in excluded]
-                    in_split = (d_start >= lo) & (d_start < hi) & ~in_segments(d_start, blind)
+                    w_ns = int(window * DAY_NS)
+                    # A disruption whose warning window overlaps an excluded period or an earlier split
+                    # could not have been fully warned inside this split alone.
+                    blind = [(ex_lo, ex_hi + w_ns) for ex_lo, ex_hi in excluded]
+                    split_lo_onset = lo + w_ns if (all_lo is not None and lo > all_lo) else lo
+                    in_split = (d_start >= split_lo_onset) & (d_start < hi) & ~in_segments(d_start, blind)
                     starts, ends = d_start[in_split], d_end[in_split]
-                    classes = classify(times, starts, ends, h_start, h_end, window, cfg,
+                    # Forward boundary: if another split follows (`hi < all_hi`), an alert in `[hi - window, hi)`
+                    # can look past `hi`, so trim the alert evaluation window to `hi - window`.
+                    if all_hi is not None and hi < all_hi:
+                        eval_hi = max(lo, hi - w_ns)
+                        eval_pieces = segments(lo, eval_hi, excluded)
+                        eval_times = times[in_segments(times, eval_pieces)]
+                        eval_days = sum(b - a for a, b in eval_pieces) / DAY_NS
+                    else:
+                        eval_pieces, eval_times, eval_days = pieces, times, region_days
+                    classes = classify(eval_times, starts, ends, h_start, h_end, window, cfg,
                                        ongoing_starts=o_starts, ongoing_ends=o_ends)
                     warn = warnings(times, starts, window, cfg)
                     c = counts(classes, warn["warned"].to_numpy())
-                    rand = random_expectation(len(times), pieces, starts, ends, h_start, h_end, window, cfg, rng,
+                    rand = random_expectation(len(eval_times), eval_pieces, starts, ends, h_start, h_end, window, cfg, rng,
                                               ongoing_starts=o_starts, ongoing_ends=o_ends)
                     key = {"location_id": loc_id, "loc_variant": variant, "signal": signal, "rule": rule,
                            "split": split, "window_days": window}
-                    rows.append({**key, **c, "region_days": round(region_days, 1),
+                    rows.append({**key, **c, "region_days": round(eval_days, 1),
                                  **{f"random_{k}": round(v, 3) for k, v in rand.items() if k not in ("alerts", "disruptions")},
                                  "_leads": warn.dropna()["lead_earliest_days"].tolist(),
                                  "_closest": warn.dropna()["lead_closest_days"].tolist()})

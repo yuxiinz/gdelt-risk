@@ -11,8 +11,17 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 START=$1; END=$2
+TODAY_UTC=$(date -u +%Y-%m-%d)
+if [[ ! "$END" < "$TODAY_UTC" ]]; then
+  echo "refusing to ingest unfinished UTC date $END (must be < $TODAY_UTC UTC)" >&2
+  exit 1
+fi
 HDFS_BASE=${HDFS_BASE:-/user/$USER/gdelt-risk}
-PY=${PY:-python3}
+if [[ -z "${PY:-}" && -f dataproc/env.tar.gz && -x dataproc/venv/bin/python ]]; then
+  PY=dataproc/venv/bin/python
+else
+  PY=${PY:-python3}
+fi
 OUT=dataproc/ingest_report.txt
 # Work list: every day never downloaded, as ranges of consecutive days within one month. A day
 # counts as downloaded when the per-file counts table has it for events and mentions, both streams:

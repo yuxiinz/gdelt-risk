@@ -17,7 +17,9 @@ so the script can be stopped and re-run: finished days are skipped.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import math
+import os
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -32,7 +34,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from common.config import load_config as resolve_config  # noqa: E402
 from common.gdelt import (EVENT_COLUMNS, EVENT_KEEP, MENTION_COLUMNS, MENTION_KEEP,  # noqa: E402
-                          STREAMS, fetch_table)
+                          STREAMS, config_streams, fetch_table)
 
 ROOT = Path(__file__).resolve().parent
 # RISK_DATA / RISK_CONFIG let the same script fill another data set (e.g. the live run).
@@ -168,8 +170,11 @@ def run_day(kind: str, stream: str, day_text: str) -> tuple[str, int, int, list[
     return day_text, len(result), sum(1 for c in counts if c.get("missing")), errors
 
 
-def load_candidate_ids() -> frozenset[int]:
+def load_candidate_ids(streams: list[str] | None = None) -> frozenset[int]:
     paths = sorted((DATA / "candidates" / "events").glob("stream=*/dt=*.parquet"))
+    if streams is not None:
+        wanted = {f"stream={s}" for s in streams}
+        paths = [p for p in paths if p.parent.name in wanted]
     if not paths:
         sys.exit("Run the events pass first.")
     ids = pd.concat(pd.read_parquet(p, columns=["GLOBALEVENTID"]) for p in paths)["GLOBALEVENTID"]
@@ -186,16 +191,30 @@ def main() -> None:
 
     config = load_config()
     check_candidate_box(config)
+    streams = config_streams(config)
     start = date.fromisoformat(args.start or config["period"]["start"])
     end = date.fromisoformat(args.end or config["period"]["end"])
-    candidate_ids = load_candidate_ids() if args.kind == "mentions" else frozenset()
+    candidate_ids = load_candidate_ids(streams) if args.kind == "mentions" else frozenset()
+    mn_hash_file = DATA / "candidates" / "mentions" / "_candidate_ids.sha256"
+    cand_hash = ""
     if args.kind == "mentions":
         print(f"{len(candidate_ids):,} candidate event ids", flush=True)
+        cand_hash = hashlib.sha256((",".join(streams) + "|" + ",".join(map(str, sorted(candidate_ids)))).encode()).hexdigest()
+        saved_hash = mn_hash_file.read_text().strip() if mn_hash_file.exists() else ""
+        if saved_hash != cand_hash:
+            # Candidate event set changed since the previous mentions pass; rebuild mentions in range.
+            cur = start
+            while cur <= end:
+                for stream in streams:
+                    stale = DATA / "candidates" / "mentions" / f"stream={stream}" / f"dt={cur.isoformat()}.parquet"
+                    if stale.exists():
+                        stale.unlink()
+                cur += timedelta(days=1)
 
     jobs = []
     day = start
     while day <= end:
-        for stream in STREAMS:
+        for stream in streams:
             out = DATA / "candidates" / args.kind / f"stream={stream}" / f"dt={day.isoformat()}.parquet"
             if not out.exists():
                 jobs.append((args.kind, stream, day.isoformat()))
@@ -204,19 +223,32 @@ def main() -> None:
 
     failed = 0
     began = time.time()
-    with ProcessPoolExecutor(args.workers, initializer=init_worker, initargs=(config, candidate_ids)) as pool:
-        futures = {pool.submit(run_day, *job): job for job in jobs}
-        for done, future in enumerate(as_completed(futures), start=1):
-            kind, stream, day_text = futures[future]
-            _, rows, missing, errors = future.result()
-            if errors:
-                failed += 1
-                print(f"[{done}/{len(jobs)}] {stream} {day_text}: {len(errors)} errors, will retry on re-run: {errors[0]}", flush=True)
-            elif done % 20 == 0 or missing:
-                rate = done / (time.time() - began)
-                print(f"[{done}/{len(jobs)}] {stream} {day_text}: kept {rows:,}, missing {missing} "
-                      f"({rate * 60:.1f} stream-days/min)", flush=True)
+    if jobs:
+        with ProcessPoolExecutor(args.workers, initializer=init_worker, initargs=(config, candidate_ids)) as pool:
+            futures = {pool.submit(run_day, *job): job for job in jobs}
+            for done, future in enumerate(as_completed(futures), start=1):
+                kind, stream, day_text = futures[future]
+                _, rows, missing, errors = future.result()
+                if errors:
+                    failed += 1
+                    print(f"[{done}/{len(jobs)}] {stream} {day_text}: {len(errors)} errors, will retry on re-run: {errors[0]}", flush=True)
+                elif done % 20 == 0 or missing:
+                    rate = done / (time.time() - began)
+                    print(f"[{done}/{len(jobs)}] {stream} {day_text}: kept {rows:,}, missing {missing} "
+                          f"({rate * 60:.1f} stream-days/min)", flush=True)
     print(f"finished; {failed} stream-days failed" if failed else "finished; all stream-days done", flush=True)
+    if failed:
+        sys.exit(1)
+    if args.kind == "mentions":
+        wanted_dirs = {f"stream={s}" for s in streams}
+        outside = any(
+            p.parent.name in wanted_dirs
+            and not (start.isoformat() <= p.stem.removeprefix("dt=") <= end.isoformat())
+            for p in (DATA / "candidates" / "mentions").glob("stream=*/dt=*.parquet")
+        )
+        if not outside:
+            mn_hash_file.parent.mkdir(parents=True, exist_ok=True)
+            mn_hash_file.write_text(cand_hash)
 
 
 if __name__ == "__main__":

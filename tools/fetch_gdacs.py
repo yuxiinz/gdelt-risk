@@ -14,7 +14,7 @@ from __future__ import annotations
 import argparse
 import sys
 import time
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -64,7 +64,7 @@ def fetch_year(session: requests.Session, event_type: str, year: int, end: date)
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--start", default="2022-01-01")
-    parser.add_argument("--end", default=str(date.today()))
+    parser.add_argument("--end", default=str(datetime.now(timezone.utc).date()))
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     start, end = date.fromisoformat(args.start), date.fromisoformat(args.end)
@@ -75,6 +75,12 @@ def main() -> None:
             found = fetch_year(session, event_type, year, end)
             rows.extend(found)
             print(f"{event_type} {year}: {len(found)} events", file=sys.stderr)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    cols = ["event_type", "event_id", "name", "alert_level", "start", "end", "lat", "lon", "countries"]
+    if not rows:
+        pd.DataFrame(columns=cols).to_csv(args.out, index=False)
+        print(f"wrote 0 events to {args.out}", file=sys.stderr)
+        return
     frame = pd.DataFrame(rows)
     frame = frame[(pd.to_datetime(frame["end"]) >= pd.Timestamp(start))]
     # one row per event: the highest alert level and the widest time span over its episodes
@@ -82,7 +88,6 @@ def main() -> None:
     frame = (frame.sort_values("_level").groupby(["event_type", "event_id"], as_index=False)
              .agg(name=("name", "last"), alert_level=("alert_level", "last"), start=("start", "min"),
                   end=("end", "max"), lat=("lat", "last"), lon=("lon", "last"), countries=("countries", "last")))
-    args.out.parent.mkdir(parents=True, exist_ok=True)
     frame.sort_values("start").to_csv(args.out, index=False)
     print(f"wrote {len(frame)} events to {args.out}", file=sys.stderr)
 

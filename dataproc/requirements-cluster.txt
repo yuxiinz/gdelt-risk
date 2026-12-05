@@ -1,6 +1,8 @@
 # Python packages the jobs need on the driver and executors. pyspark itself comes from the
 # cluster, so it is NOT listed here (its version must match the cluster's Spark).
-pandas==2.2.3
+# pandas matches the Dataproc image (2.1.4): jobs use the image's Python unless env.tar.gz is
+# shipped, so code must work on 2.1.4; pinning it here keeps env.tar.gz runs on the same version.
+pandas==2.1.4
 numpy==1.26.4
 pyarrow==16.1.0
 pyyaml==6.0.2

@@ -46,6 +46,9 @@ case "$CMD" in
 esac
 
 if [[ "$CMD" == "stop" ]]; then
+  # the watchdog first, or it would see the scorer exit and restart everything
+  [[ -f $RUN/watchdog.wpid ]] && kill "$(cat $RUN/watchdog.wpid)" 2>/dev/null || true
+  rm -f $RUN/watchdog.wpid
   for f in $RUN/*.pid; do [[ -f $f ]] && kill "$(cat "$f")" 2>/dev/null || true; done
   rm -f $RUN/*.pid; echo "stopped"; exit 0
 fi
@@ -53,11 +56,14 @@ mkdir -p $RUN
 
 reset_kafka() {   # the topic only carries batches in flight; the producer re-publishes from its state file
   $PY - "$KAFKA_BOOTSTRAP" "$TOPIC" <<'PY'
-import sys
+import sys, time
 from kafka.admin import KafkaAdminClient
 admin = KafkaAdminClient(bootstrap_servers=sys.argv[1])
 if sys.argv[2] in admin.list_topics():
     admin.delete_topics([sys.argv[2]])
+    deadline = time.time() + 15
+    while time.time() < deadline and sys.argv[2] in admin.list_topics():
+        time.sleep(0.5)
 admin.close()
 PY
   rm -rf $RUN/checkpoint
@@ -68,15 +74,35 @@ start_live() {   # $1 = last batch stamp already in the live state; scorer + arc
   echo "live scorer, writing to MongoDB (log: $RUN/scorer.log)"
   nohup $PY stream/scorer.py --config $CONFIG --bootstrap "$KAFKA_BOOTSTRAP" --topic-prefix "$TOPIC_PREFIX" \
     --redis "$REDIS_URL" --redis-prefix "$REDIS_PREFIX" --mongo-db "$MONGO_DB" \
-    --history-cache "$RUN/history_cache" --checkpoint $RUN/checkpoint --trigger-seconds 30 \
+    --history-cache "$RUN/history_cache" --checkpoint $RUN/checkpoint --trigger-seconds "${RISK_TRIGGER_SECONDS:-30}" \
     > $RUN/scorer.log 2>&1 & echo $! > $RUN/scorer.pid
   echo "live archiver, writing canonical Parquet from Kafka (log: $RUN/archiver.log)"
   nohup $PY live/archiver.py --bootstrap "$KAFKA_BOOTSTRAP" --topic-prefix "$TOPIC_PREFIX" \
     --group "${TOPIC_PREFIX}-archive" --out "$RUN/archive" > $RUN/archiver.log 2>&1 & echo $! > $RUN/archiver.pid
   echo "producer, live GDELT feed after $1 (log: $RUN/producer.log)"
   nohup $PY live/producer.py live --config $CONFIG --bootstrap "$KAFKA_BOOTSTRAP" --topic-prefix "$TOPIC_PREFIX" \
-    --state $RUN/last_stamp.txt --poll-seconds 60 > $RUN/producer.log 2>&1 & echo $! > $RUN/producer.pid
+    --state $RUN/last_stamp.txt --poll-seconds "${RISK_POLL_SECONDS:-60}" > $RUN/producer.log 2>&1 & echo $! > $RUN/producer.pid
+  start_watchdog
   echo "dashboard: source .env && RISK_CONFIG=$CONFIG $PY -m uvicorn serving.api:app --port 8000"
+}
+
+start_watchdog() {   # if the scorer stops (e.g. its gap guard after a lost batch), recover without a person:
+  # stop the rest, drop the Kafka topic and resume from the last contiguously scored batch, so the
+  # producer re-publishes the missing one. At most WATCHDOG_MAX rapid restarts, then it gives up and logs.
+  local restarts=${RISK_WATCHDOG_RESTARTS:-0}
+  local max_restarts=${RISK_WATCHDOG_MAX:-${WATCHDOG_MAX:-5}}
+  local reset_after=${RISK_WATCHDOG_RESET_SECONDS:-3600}
+  nohup bash -c "
+    started=\$(date +%s)
+    while kill -0 \$(cat $RUN/scorer.pid 2>/dev/null) 2>/dev/null; do sleep 60; done
+    restarts=$restarts
+    if (( \$(date +%s) - started >= $reset_after )); then restarts=0; fi
+    echo \"\$(date -u) scorer stopped (see $RUN/scorer.log); restart \$((restarts + 1)) of $max_restarts\"
+    if (( restarts >= $max_restarts )); then echo 'giving up: restart by hand'; exit 1; fi
+    for f in $RUN/producer.pid $RUN/archiver.pid; do [[ -f \$f ]] && kill \$(cat \$f) 2>/dev/null; done
+    rm -f $RUN/*.pid $RUN/watchdog.wpid
+    RISK_WATCHDOG_RESTARTS=\$((restarts + 1)) RISK_FORCE_REPLAY=1 exec ./live/run_live.sh resume
+  " >> $RUN/watchdog.log 2>&1 & echo $! > $RUN/watchdog.wpid
 }
 
 if [[ "$CMD" == "atlas" || "$CMD" == "resume" ]]; then
@@ -84,13 +110,13 @@ if [[ "$CMD" == "atlas" || "$CMD" == "resume" ]]; then
   for f in $RUN/scorer.pid $RUN/archiver.pid $RUN/producer.pid; do
     if [[ -f $f ]] && kill -0 "$(cat "$f")" 2>/dev/null; then echo "already running; ./live/run_live.sh stop first"; exit 1; fi
   done
+  [[ -f $RUN/watchdog.wpid ]] && kill "$(cat "$RUN/watchdog.wpid")" 2>/dev/null || true
+  rm -f $RUN/watchdog.wpid
 fi
 
 if [[ "$CMD" == "atlas" ]]; then
   echo "loading the cluster's latest snapshot from Atlas into Redis (keeping local state intact on failure)"
-  TMP_CFG="$RUN/config.yaml.tmp"
-  UNTIL=$($PY live/load_snapshot.py --redis "$REDIS_URL" --redis-prefix "$REDIS_PREFIX" --mongo-db "$MONGO_DB" --config-out "$TMP_CFG")
-  mv -f "$TMP_CFG" "$RUN/config.yaml"
+  UNTIL=$($PY live/load_snapshot.py --redis "$REDIS_URL" --redis-prefix "$REDIS_PREFIX" --mongo-db "$MONGO_DB" --config-out "$RUN/config.yaml")
   echo "resetting the Kafka topic, checkpoint and local archive (Atlas keeps the cluster's history)"
   reset_kafka
   rm -rf $RUN/archive
@@ -113,6 +139,11 @@ print("1" if sys.argv[2] in admin.list_topics() else "0")
 admin.close()
 PY
 )
+  if [[ "${RISK_FORCE_REPLAY:-0}" == "1" && "$TOPIC_EXISTS" == "1" ]]; then
+    echo "replaying from the last contiguously scored batch (watchdog restart)"
+    reset_kafka
+    TOPIC_EXISTS=0
+  fi
   if [[ "$TOPIC_EXISTS" != "1" ]]; then
     echo "Kafka topic $TOPIC is absent; clearing stale Spark checkpoint and catching up from Redis done"
     rm -rf $RUN/checkpoint
@@ -127,6 +158,7 @@ p = sys.argv[4]
 until = r.get(f"{p}bootstrap_until")
 if not until:
     sys.exit(0)
+until = max(until, r.get(f"{p}done_floor") or "")   # older scored stamps are folded into done_floor
 done = r.smembers(f"{p}done")
 # Walk contiguously from `until` so any unscored gap inside `done` stops recovery cleanly.
 last_contiguous = until

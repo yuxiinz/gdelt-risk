@@ -16,6 +16,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 START=$1; END=$2
+TODAY_UTC=$(date -u +%Y-%m-%d)
+if [[ ! "$END" < "$TODAY_UTC" ]]; then
+  echo "refusing to publish unfinished UTC date $END (must be < $TODAY_UTC UTC)" >&2
+  exit 1
+fi
 BASE_CONFIG=${BASE_CONFIG:-live/config_live.yaml}
 HDFS_BASE=${HDFS_BASE:-/user/$USER/gdelt-risk}
 MONGO_DB=${RISK_MONGO_DB:-gdelt_risk}
@@ -36,12 +41,12 @@ PW=dataproc/publish_data          # PortWatch traffic and labels for this period
 }
 "$DRIVER_PY" - "$BASE_CONFIG" "$START" "$END" "$CONFIG" <<'PY'
 import sys, yaml
-from datetime import date
+from datetime import datetime, timezone
 sys.path.insert(0, '.'); from common.config import load_config; from common.portwatch import effective_portwatch_start
 c = load_config(sys.argv[1])
 c["period"]["start"], c["period"]["end"] = sys.argv[2], sys.argv[3]
 c["period"]["portwatch_start"] = effective_portwatch_start({**c, "period": {**c["period"], "portwatch_start": sys.argv[2]}})
-c["period"]["portwatch_end"] = str(date.today())
+c["period"]["portwatch_end"] = str(datetime.now(timezone.utc).date())
 yaml.safe_dump(c, open(sys.argv[4], "w"), sort_keys=False)
 PY
 {

@@ -332,3 +332,138 @@ def test_random_baseline_never_samples_excluded_time():
     expected = ev.random_expectation(20, pieces, starts, ends, np.zeros(0, "int64"), np.zeros(0, "int64"), 1,
                                      {**CFG, "random_trials": 100}, np.random.default_rng(3))
     assert expected["during"] == 0
+
+
+def test_split_boundaries_exclude_cross_boundary_disruptions_and_alerts():
+    """Alerts within [hi - window, hi) of tune and disruptions within [lo, lo + window) of test
+    are excluded from split-local precision/recall denominators while remaining scored in `all`."""
+    period = {"start": "2024-01-01", "end": "2025-03-01"}
+    cfg = {**CFG, "windows_days": [14], "random_trials": 20}
+    alerts = pd.DataFrame({
+        "location_id": "x", "loc_variant": "circle", "signal": "incident", "rule": "z3",
+        "time": pd.to_datetime(["2024-12-28"]),
+    })
+    disruptions = pd.DataFrame({
+        "location_id": "x",
+        "start": pd.to_datetime(["2025-01-02"]),
+        "end": pd.to_datetime(["2025-01-04"]),
+    })
+    m, _, _ = ev.evaluate_all(alerts, disruptions, None, [LOC], [("circle", "incident")], ["z3"], period, cfg)
+    sub = m[m["location_id"] == "x"].set_index("split")
+    assert (sub.loc["all", "lead"], sub.loc["all", "warned"], sub.loc["all", "false"]) == (1, 1, 0)
+    assert (sub.loc["tune", "alerts"], sub.loc["tune", "false"]) == (0, 0)
+    assert sub.loc["tune", "region_days"] == pytest.approx(sub.loc["all", "region_days"] - 60 - 14)
+    assert (sub.loc["test", "disruptions"], sub.loc["test", "warned"]) == (0, 0)
+
+
+def test_fetch_filter_exits_nonzero_on_failure_and_rebuilds_mentions(tmp_path, monkeypatch):
+    from concurrent.futures import Future
+    from slice_red_sea import fetch_filter
+
+    cfg = {
+        "period": {"start": "2024-01-01", "end": "2024-01-01"},
+        "streams": ["english"],
+        "filters": {"country_codes": ["YE"], "event_root_codes": ["14"],
+                    "lat_min": 10.0, "lat_max": 20.0, "lon_min": 35.0, "lon_max": 50.0,
+                    "include_translated": False},
+    }
+    out_dir = tmp_path / "data"
+    stale_dir = out_dir / "candidates" / "mentions" / "stream=english"
+    stale_dir.mkdir(parents=True)
+    stale_file = stale_dir / "dt=2024-01-01.parquet"
+    stale_file.write_bytes(b"stale")
+    hash_file = out_dir / "candidates" / "mentions" / "_candidate_ids.sha256"
+    hash_file.write_text("oldhash")
+    cand_ev = out_dir / "candidates" / "events" / "stream=english"
+    cand_ev.mkdir(parents=True)
+    pd.DataFrame({"GLOBALEVENTID": ["100"]}).to_parquet(cand_ev / "dt=2024-01-01.parquet", index=False)
+
+    class _SyncPool:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def submit(self, fn, *args):
+            f = Future()
+            f.set_result(fn(*args))
+            return f
+
+    monkeypatch.setattr(fetch_filter, "DATA", out_dir)
+    monkeypatch.setattr(fetch_filter, "STREAMS", {"english": ""})
+    monkeypatch.setattr(fetch_filter, "load_config", lambda: cfg)
+    monkeypatch.setattr(fetch_filter, "check_candidate_box", lambda *_a: None)
+    monkeypatch.setattr(fetch_filter, "ProcessPoolExecutor", _SyncPool)
+    monkeypatch.setattr(fetch_filter, "run_day", lambda k, s, d: (d, 0, 0, ["network timeout"]))
+    monkeypatch.setattr(sys, "argv", ["fetch_filter.py", "mentions"])
+    with pytest.raises(SystemExit) as exc:
+        fetch_filter.main()
+    assert exc.value.code == 1
+    assert not stale_file.exists()
+    assert hash_file.read_text().strip() == "oldhash"
+
+    # Succeeding on a partial date subset while stale files exist outside --start..--end must NOT overwrite the hash.
+    outside_file = stale_dir / "dt=2024-01-02.parquet"
+    outside_file.write_bytes(b"stale-day2")
+    monkeypatch.setattr(fetch_filter, "run_day", lambda k, s, d: (d, 0, 0, []))
+    monkeypatch.setattr(sys, "argv", ["fetch_filter.py", "mentions", "--start", "2024-01-01", "--end", "2024-01-01"])
+    fetch_filter.main()
+    assert hash_file.read_text().strip() == "oldhash"
+
+    # Succeeding when the entire existing range is covered updates the candidate hash,
+    # and respects config_streams (ignores unused translated stream + skips pool when jobs empty).
+    outside_file.unlink()
+    calls = []
+    monkeypatch.setattr(fetch_filter, "run_day", lambda k, s, d: calls.append((k, s, d)) or (d, 0, 0, []))
+    fetch_filter.main()
+    assert hash_file.read_text().strip() != "oldhash"
+    assert calls == [("mentions", "english", "2024-01-01")]
+
+
+def test_outage_periods_from_counts_merge_runs_and_add_recovery():
+    days = pd.date_range("2024-01-01", "2024-01-10").strftime("%Y-%m-%d")
+    share = pd.Series(0.0, index=days)
+    share[["2024-01-03", "2024-01-04", "2024-01-05"]] = 1.0
+    share["2024-01-08"] = 0.6
+    share["2024-01-09"] = 0.3          # below the 0.5 threshold
+    periods = ev.outage_periods(share, {}, 28)
+    assert [(p["start"], p["end"]) for p in periods] == [("2024-01-03", "2024-02-02"), ("2024-01-08", "2024-02-05")]
+    assert ev.outage_periods(share, {"outage_min_missing_share": 0.95}, 28)[0]["start"] == "2024-01-03"
+    assert len(ev.outage_periods(share, {"outage_min_missing_share": 0.95}, 28)) == 1
+
+
+def test_fetch_gdacs_empty_results_writes_header_csv(tmp_path, monkeypatch):
+    from tools import fetch_gdacs
+
+    out_csv = tmp_path / "gdacs.csv"
+    monkeypatch.setattr(fetch_gdacs, "fetch_year", lambda *_a: [])
+    monkeypatch.setattr(sys, "argv", [
+        "fetch_gdacs.py", "--start", "2024-01-01", "--end", "2024-01-05", "--out", str(out_csv),
+    ])
+    fetch_gdacs.main()
+    loaded = pd.read_csv(out_csv)
+    assert loaded.empty
+    assert list(loaded.columns) == [
+        "event_type", "event_id", "name", "alert_level", "start", "end", "lat", "lon", "countries"
+    ]
+
+
+def test_spotcheck_cameo_lookup_raises_on_http_error(tmp_path, monkeypatch):
+    from requests import HTTPError
+    from slice_red_sea import spotcheck
+
+    class _ErrResp:
+        text = "<html>error</html>"
+
+        def raise_for_status(self):
+            raise HTTPError("503 Server Error")
+
+    monkeypatch.setattr(spotcheck, "ROOT", tmp_path)
+    monkeypatch.setattr(spotcheck.requests, "get", lambda *_a, **_kw: _ErrResp())
+    with pytest.raises(HTTPError, match="503"):
+        spotcheck.cameo_lookup()
+    assert not (tmp_path / "data" / "CAMEO.eventcodes.txt").exists()

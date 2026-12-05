@@ -147,9 +147,17 @@ class Handler:
             markers[r.stamp] = r.global_events
         frame.unpersist()
 
+        self.apply_microbatch(batch_id, tied_by_stamp, mentions_by_stamp, markers,
+                              ev_chunks, mn_chunks, ev_meta, mn_meta, began=began)
+
+    def apply_microbatch(self, batch_id: int, tied_by_stamp: dict, mentions_by_stamp: dict,
+                         markers: dict, ev_chunks: dict, mn_chunks: dict,
+                         ev_meta: dict, mn_meta: dict, began: float | None = None) -> None:
+        began = time.time() if began is None else began
         all_stamps = (set(tied_by_stamp) | set(mentions_by_stamp) | set(markers)
                       | set(ev_chunks) | set(mn_chunks) | set(ev_meta) | set(mn_meta))
         for stamp in sorted(all_stamps):
+            self.state.check_continuity(stamp)
             local_meta = {**ev_meta.get(stamp, {}), **mn_meta.get(stamp, {})}
             if stamp in markers:
                 self.state.verify_complete(stamp, self.streams, local_meta)

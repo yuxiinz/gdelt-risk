@@ -14,8 +14,12 @@ ARGS=(--master "${SPARK_MASTER:-yarn}" --deploy-mode client --conf spark.sql.ses
       --executor-memory "${SPARK_EXECUTOR_MEMORY:-4g}" --driver-memory "${SPARK_DRIVER_MEMORY:-4g}"
       --conf spark.sql.shuffle.partitions="${SPARK_SHUFFLE_PARTITIONS:-32}")
 if [[ -f dataproc/env.tar.gz ]]; then
-  ARGS+=(--archives dataproc/env.tar.gz#env --conf spark.pyspark.python=./env/bin/python
-         --conf spark.pyspark.driver.python=dataproc/venv/bin/python)
+  ARGS+=(--archives dataproc/env.tar.gz#env --conf spark.pyspark.python=./env/bin/python)
+  if [[ -x dataproc/venv/bin/python ]]; then
+    ARGS+=(--conf spark.pyspark.driver.python=dataproc/venv/bin/python)
+  elif [[ -n "${PY:-}" ]]; then
+    ARGS+=(--conf "spark.pyspark.driver.python=$PY")
+  fi
 elif [[ -n "${PY:-}" ]]; then
   ARGS+=(--conf "spark.pyspark.driver.python=$PY")
 fi

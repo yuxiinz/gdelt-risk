@@ -7,7 +7,7 @@ common/evaluation.py matches it with PortWatch disruptions and GDACS hazards, co
 three precisions, lead times, the random-alert baseline, and splits the period (tune / test).
 
     .venv/bin/python batch/evaluate_spark.py --config C --batch-out <score_spark --out> \\
-        --disruptions disruptions.csv [--gdacs gdacs.csv] --out <local dir>
+        --disruptions disruptions.csv [--gdacs gdacs.csv] [--counts <ingest counts/gdelt_events>] --out <local dir>
 
 Outputs in --out (small, local): metrics.csv (one row per location, plus "ALL" pooled, x variant x
 signal x rule x split x window), alerts.csv (each alert and its class), disruptions.csv (each
@@ -28,7 +28,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from batch.score_spark import ALERT_SCHEMA, alert_series, build_session  # noqa: E402
 from common.config import load_config  # noqa: E402
-from common.evaluation import evaluate_all  # noqa: E402
+from common.evaluation import evaluate_all, outage_periods  # noqa: E402
+from common.gdelt import config_streams  # noqa: E402
 
 KEYS = ["location_id", "loc_variant", "signal"]
 
@@ -39,6 +40,8 @@ def main() -> None:
     parser.add_argument("--batch-out", required=True, help="--out of batch/score_spark.py")
     parser.add_argument("--disruptions", required=True, help="PortWatch disruption episodes (portwatch_labels.py)")
     parser.add_argument("--gdacs", help="GDACS events (tools/fetch_gdacs.py); without it no alert is 'hazard'")
+    parser.add_argument("--counts", help="ingest counts table: days mostly missing upstream (GDELT outages) and "
+                        "the baseline recovery after them are added to evaluation.exclude_periods")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
 
@@ -47,6 +50,14 @@ def main() -> None:
     spark = build_session("gdelt-risk-evaluate", None)
     scores = spark.read.parquet(f"{args.batch_out.rstrip('/')}/score_15min/rules_version={rules['version']}")
     series = sorted(map(tuple, scores.select("loc_variant", "signal").distinct().toPandas().to_numpy()))
+    if args.counts:
+        share = (spark.read.parquet(args.counts).where(F.col("stream").isin(config_streams(config)))
+                 .groupBy(F.col("dt").cast("string").alias("dt"))
+                 .agg(F.avg(F.col("missing").cast("double")).alias("share")).toPandas().set_index("dt")["share"])
+        derived = outage_periods(share, cfg, rules["baseline_days"])
+        cfg = {**cfg, "exclude_periods": [*cfg.get("exclude_periods", []), *derived]}
+        for p in derived:
+            print(f"excluded: {p['start']} .. {p['end']} ({p['reason']})")
 
     frames = []
     for name, overrides in cfg["rule_variants"].items():

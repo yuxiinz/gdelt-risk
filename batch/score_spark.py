@@ -277,7 +277,7 @@ def main() -> None:
     parser.add_argument("--events", required=True)
     parser.add_argument("--mentions", required=True)
     parser.add_argument("--counts", required=True)
-    parser.add_argument("--disruptions", required=True, help="CSV of PortWatch disruption episodes")
+    parser.add_argument("--disruptions", help="CSV of PortWatch disruption episodes covering the period; without it the summary (lead times) is skipped")
     parser.add_argument("--out", required=True)
     parser.add_argument("--shuffle-partitions", type=int, default=None)
     args = parser.parse_args()
@@ -327,22 +327,25 @@ def main() -> None:
     alerts = scores.groupBy(*keys).applyInPandas(alert_series(rules), ALERT_SCHEMA)
     alerts.coalesce(1).write.mode("overwrite").parquet(f"{out}/alerts/rules_version={version}")
 
-    # Evaluation is tiny (alerts x disruptions): do it on the driver with the shared code.
-    alert_pdf = spark.read.parquet(f"{out}/alerts/rules_version={version}").toPandas()
-    disruptions = pd.read_csv(args.disruptions, parse_dates=["start", "end"])
-    series_keys = scores.select(*keys).distinct().toPandas().sort_values(keys)
-    summary = []
-    for row in series_keys.itertuples(index=False):
-        mine = alert_pdf[(alert_pdf["location_id"] == row.location_id) & (alert_pdf["loc_variant"] == row.loc_variant)
-                         & (alert_pdf["signal"] == row.signal)].sort_values("time")
-        dis = disruptions[disruptions["location_id"] == row.location_id].sort_values("start")
-        summary.append({"location_id": row.location_id, "loc_variant": row.loc_variant, "signal": row.signal,
-                        **evaluate(mine, dis, config["disruption"], config.get("quiet_until"))})
-    summary = pd.DataFrame(summary)
-    spark.createDataFrame(summary.astype(str)).coalesce(1).write.mode("overwrite").option("header", True) \
-        .csv(f"{out}/summary/rules_version={version}")
-    with pd.option_context("display.width", 220, "display.max_columns", 20):
-        print(summary)
+    if not args.disruptions:
+        print("no --disruptions for this period: summary (lead times) skipped")
+    else:
+        # Evaluation is tiny (alerts x disruptions): do it on the driver with the shared code.
+        alert_pdf = spark.read.parquet(f"{out}/alerts/rules_version={version}").toPandas()
+        disruptions = pd.read_csv(args.disruptions, parse_dates=["start", "end"])
+        series_keys = scores.select(*keys).distinct().toPandas().sort_values(keys)
+        summary = []
+        for row in series_keys.itertuples(index=False):
+            mine = alert_pdf[(alert_pdf["location_id"] == row.location_id) & (alert_pdf["loc_variant"] == row.loc_variant)
+                             & (alert_pdf["signal"] == row.signal)].sort_values("time")
+            dis = disruptions[disruptions["location_id"] == row.location_id].sort_values("start")
+            summary.append({"location_id": row.location_id, "loc_variant": row.loc_variant, "signal": row.signal,
+                            **evaluate(mine, dis, config["disruption"], config.get("quiet_until"))})
+        summary = pd.DataFrame(summary)
+        spark.createDataFrame(summary.astype(str)).coalesce(1).write.mode("overwrite").option("header", True) \
+            .csv(f"{out}/summary/rules_version={version}")
+        with pd.option_context("display.width", 220, "display.max_columns", 20):
+            print(summary)
     spark.stop()
 
 

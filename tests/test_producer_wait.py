@@ -133,3 +133,70 @@ def test_chunk_rows_splits_oversized_messages_by_byte_budget():
     assert len(chunks) > 1
     assert sum(len(c) for c in chunks) == 60
     assert all(len(json.dumps(c).encode("utf-8")) <= 50_200 for c in chunks)
+
+
+def test_run_replay_emits_export_and_mentions_missing_flags(tmp_path):
+    import json
+    import types
+    import pandas as pd
+
+    ev_dir = tmp_path / "candidates" / "events" / "stream=english" / "dt=2024-01-01"
+    mn_dir = tmp_path / "candidates" / "mentions" / "stream=english" / "dt=2024-01-01"
+    cnt_ev = tmp_path / "counts" / "events" / "stream=english" / "dt=2024-01-01"
+    cnt_mn = tmp_path / "counts" / "mentions" / "stream=english" / "dt=2024-01-01"
+    for d in (ev_dir, mn_dir, cnt_ev, cnt_mn):
+        d.mkdir(parents=True)
+
+    pd.DataFrame(columns=[c for c in producer.EVENT_KEEP] + ["batch"]).to_parquet(ev_dir / "data.parquet", index=False)
+    pd.DataFrame(columns=[c for c in producer.MENTION_KEEP] + ["batch"]).to_parquet(mn_dir / "data.parquet", index=False)
+    pd.DataFrame([{"batch": "20240101000000", "rows": 0, "missing": True}]).to_parquet(cnt_ev / "data.parquet", index=False)
+    pd.DataFrame([{"batch": "20240101000000", "rows": 0, "missing": True}]).to_parquet(cnt_mn / "data.parquet", index=False)
+
+    markers = []
+
+    class _AckFuture:
+        def get(self, timeout=None):
+            return "ok"
+
+    class _CaptureProducer:
+        def send(self, topic, key=None, value=None):
+            payload = json.loads(value.decode())
+            if payload["kind"] == "marker":
+                markers.append(payload)
+            return _AckFuture()
+
+        def flush(self):
+            pass
+
+    args = types.SimpleNamespace(data=str(tmp_path), start="2024-01-01", end="2024-01-01", pace=0)
+    producer.run_replay(args, _CaptureProducer(), "gdelt.batches", ["english"])
+    first = next(m for m in markers if m["stamp"] == "20240101000000")
+    assert sorted(first["missing"]) == ["english.export", "english.mentions"]
+
+
+def test_ensure_topics_retries_when_deleted_topic_still_terminating(monkeypatch):
+    from kafka.errors import TopicAlreadyExistsError
+
+    calls = {"list": 0, "create": 0}
+
+    class _FakeAdmin:
+        def __init__(self, **_kw):
+            pass
+
+        def list_topics(self):
+            calls["list"] += 1
+            return []
+
+        def create_topics(self, _topics):
+            calls["create"] += 1
+            if calls["create"] == 1:
+                raise TopicAlreadyExistsError("marked for deletion")
+            return None
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(producer, "KafkaAdminClient", _FakeAdmin)
+    monkeypatch.setattr(producer.time, "sleep", lambda _s: None)
+    producer.ensure_topics("localhost:9092", "gdelt")
+    assert calls["create"] == 2

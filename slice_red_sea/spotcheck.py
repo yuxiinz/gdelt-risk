@@ -20,7 +20,10 @@ CAMEO_URL = "https://www.gdeltproject.org/data/lookups/CAMEO.eventcodes.txt"
 def cameo_lookup() -> dict[str, str]:
     path = ROOT / "data" / "CAMEO.eventcodes.txt"
     if not path.exists():
-        path.write_text(requests.get(CAMEO_URL, timeout=60).text, encoding="utf-8")
+        resp = requests.get(CAMEO_URL, timeout=60)
+        resp.raise_for_status()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(resp.text, encoding="utf-8")
     table = pd.read_csv(path, sep="\t", dtype=str)
     return dict(zip(table.iloc[:, 0], table.iloc[:, 1]))
 

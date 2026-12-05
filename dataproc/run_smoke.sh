@@ -19,9 +19,13 @@ c = load_config("slice_red_sea/config.yaml")
 c["period"]["start"], c["period"]["end"] = sys.argv[1], sys.argv[2]
 yaml.safe_dump(c, open(sys.argv[3], "w"))
 PY
+# The case-study labels cover PortWatch 2023-01-01..2024-06-30 (Bab el-Mandeb, Suez): outside it the
+# summary's lead times would be wrong, so score_spark.py skips the summary.
+LABEL_ARGS=()
+if [[ ! "$START" < 2023-01-01 && ! "$END" > 2024-06-30 ]]; then LABEL_ARGS=(--disruptions slice_red_sea/data/disruptions.csv); fi
 SCORE_ARGS=(--config "$CONFIG" --events "hdfs://$HDFS_BASE/smoke/canonical/gdelt_events"
             --mentions "hdfs://$HDFS_BASE/smoke/canonical/gdelt_mentions"
-            --counts "hdfs://$HDFS_BASE/smoke/counts/gdelt_events" --disruptions slice_red_sea/data/disruptions.csv)
+            --counts "hdfs://$HDFS_BASE/smoke/counts/gdelt_events" ${LABEL_ARGS[@]+"${LABEL_ARGS[@]}"})
 {
   echo "== $(date -u)  user $USER  range $START .. $END"
   echo "== 1. ingest on YARN (first job may wait 3-5 min for autoscaling)"

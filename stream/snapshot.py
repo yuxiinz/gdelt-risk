@@ -109,7 +109,8 @@ class SnapshotSink:
         pass
 
     def save(self, db, until: str, config_yaml: str, rules_version: str | None = None,
-             config_fingerprint: str | None = None, grace_seconds: int = 600) -> dict:
+             config_fingerprint: str | None = None, grace_seconds: int = 600,
+             publish_id: str | None = None) -> dict:
         self._seal()
         sid = uuid.uuid4().hex[:12]
         now = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -124,6 +125,8 @@ class SnapshotSink:
             meta["rules_version"] = rules_version
         if config_fingerprint is not None:
             meta["config_fingerprint"] = config_fingerprint
+        if publish_id is not None:
+            meta["publish_id"] = publish_id
         db.snapshot_meta.replace_one({"_id": "current"}, meta, upsert=True)
         if prev and prev.get("sid") and prev["sid"] != sid:
             db.snapshot_chunks.update_many(
@@ -135,7 +138,9 @@ class SnapshotSink:
         else:
             cutoff = now - timedelta(seconds=grace_seconds)
             db.snapshot_chunks.delete_many({"sid": {"$ne": sid}, "retired_at": {"$lt": cutoff}})
-        db.snapshot_chunks.delete_many({"sid": {"$ne": sid}, "created_at": {"$lt": now - timedelta(days=1)}})
+        db.snapshot_chunks.delete_many(
+            {"sid": {"$ne": sid}, "retired_at": {"$exists": False}, "created_at": {"$lt": now - timedelta(days=1)}}
+        )
         return meta
 
 

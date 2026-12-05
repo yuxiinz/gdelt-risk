@@ -164,6 +164,104 @@ def scoring_fingerprint(config: dict, streams: list[str], series: list[tuple[str
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
+def validate_publish_period(period: dict) -> None:
+    """Refuse to bootstrap an unfinished UTC day (missing intraday 404s must not be frozen as bootstrap_until)."""
+    period_end = datetime.fromisoformat(period["end"]).date()
+    today_utc = datetime.now(timezone.utc).date()
+    if period_end >= today_utc:
+        sys.exit(f"refusing to bootstrap unfinished UTC day {period['end']} (today is {today_utc:%Y-%m-%d} UTC)")
+
+
+def validate_publish_since(db, config: dict, series: list[tuple[str, str]], existing_meta: dict | None,
+                           pending: dict | None, since_dt: datetime, origin: datetime,
+                           publish_since: str, mongo_db: str) -> None:
+    """Ensure --publish-since has a contiguous, complete history in MongoDB before accepting partial upserts."""
+    if existing_meta is None or not existing_meta.get("until"):
+        sys.exit(f"MongoDB database '{mongo_db}' has no existing full snapshot; run without --publish-since first.")
+    if pending is not None:
+        sys.exit(f"MongoDB database '{mongo_db}' has an interrupted replacement publish; run full --replace-version first.")
+    try:
+        until_dt = datetime.strptime(existing_meta["until"], "%Y%m%d%H%M%S")
+    except ValueError:
+        sys.exit(f"MongoDB database '{mongo_db}' has invalid snapshot until={existing_meta.get('until')!r}.")
+    if since_dt > until_dt + timedelta(minutes=15):
+        sys.exit(f"MongoDB database '{mongo_db}' only covers up to {existing_meta['until']} UTC, leaving a gap before "
+                 f"--publish-since {publish_since}; run a full publish first.")
+    if since_dt > origin:
+        prev_day = since_dt - timedelta(days=1)
+        check_days = [origin] if prev_day == origin else [origin, prev_day]
+        for day in check_days:
+            for loc in config["locations"]:
+                for var, sig in series:
+                    doc = db[score_store.COLLECTION].find_one(
+                        {"location_id": loc["id"], "loc_variant": var, "signal": sig, "day": day},
+                        {"_id": 1, "S_norm": 1},
+                    )
+                    if doc is None or not any(v is not None for v in (doc.get("S_norm") or ())):
+                        sys.exit(f"MongoDB database '{mongo_db}' is missing complete history on {day:%Y-%m-%d} "
+                                 f"({loc['id']}/{var}/{sig}) before --publish-since {publish_since}; run a full publish first.")
+
+
+def acquire_publish_lock(db, publish_id: str | None, version: str, cfg_fp: str,
+                         mongo_db: str, ttl_minutes: int = 30) -> None:
+    """Reject overlapping snapshot publishes and take a timed lease when replacing a rules version."""
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    lock = db.snapshot_meta.find_one({"_id": "publish_lock"})
+    if lock and lock.get("expires_at") and lock["expires_at"] > now:
+        sys.exit(f"MongoDB database '{mongo_db}' has an active publish lock "
+                 f"(owner={lock.get('owner')}, expires_at={lock['expires_at'].isoformat()}Z).")
+    if publish_id is not None:
+        db.snapshot_meta.replace_one(
+            {"_id": "publish_lock"},
+            {"_id": "publish_lock", "owner": publish_id, "rules_version": version,
+             "config_fingerprint": cfg_fp, "acquired_at": now,
+             "expires_at": now + timedelta(minutes=ttl_minutes)},
+            upsert=True,
+        )
+
+
+def verify_publish_ownership(db, lock_owner: str, publish_id: str | None = None,
+                             require_current: bool = False, renew_minutes: int | None = 30) -> None:
+    """Verify this snapshot publish still holds publish_lock (renewing its lease) and optionally current."""
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    lock = db.snapshot_meta.find_one({"_id": "publish_lock"})
+    if lock is None or lock.get("owner") != lock_owner:
+        raise RuntimeError(
+            f"publish lock lost (expected owner={lock_owner}, got={lock.get('owner') if lock else None}); "
+            "aborting publish"
+        )
+    if renew_minutes is not None:
+        db.snapshot_meta.replace_one(
+            {"_id": "publish_lock"},
+            {**lock, "expires_at": now + timedelta(minutes=renew_minutes)},
+            upsert=True,
+        )
+    if require_current:
+        cur = snapshot.load_meta(db)
+        expected_pid = publish_id or lock_owner
+        if cur is None or cur.get("publish_id") != expected_pid:
+            raise RuntimeError(
+                f"snapshot superseded by newer publish (current publish_id={cur.get('publish_id') if cur else None}); "
+                "skipping stale cleanup"
+            )
+
+
+def finalize_replace_cleanup(db, publish_id: str) -> None:
+    """Delete stale old-version documents only if this run still owns the lock and active snapshot."""
+    verify_publish_ownership(db, publish_id, publish_id=publish_id, require_current=True)
+    db[score_store.COLLECTION].delete_many({"publish_id": {"$ne": publish_id}})
+    db.alerts.delete_many({"publish_id": {"$ne": publish_id}})
+    db.snapshot_meta.delete_one({"_id": "pending_cleanup"})
+    db.snapshot_meta.delete_one({"_id": "publish_lock"})
+
+
+def release_publish_lock(db, publish_id: str) -> None:
+    """Release publish_lock on exit only if this publish still owns it."""
+    lock = db.snapshot_meta.find_one({"_id": "publish_lock"})
+    if lock and lock.get("owner") == publish_id:
+        db.snapshot_meta.delete_one({"_id": "publish_lock"})
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", required=True)
@@ -190,6 +288,7 @@ def main() -> None:
     config = load_config(args.config)
     config_text = yaml.safe_dump(config, sort_keys=False)   # resolved: the live machine needs nothing else
     rules, period, version = config["rules"], config["period"], config["rules"]["version"]
+    validate_publish_period(period)
     streams = config_streams(config)
     series = score_store.config_series(config)
     cfg_fp = scoring_fingerprint(config, streams, series)
@@ -214,19 +313,8 @@ def main() -> None:
     existing_meta = snapshot.load_meta(db) if args.target == "snapshot" else None
     pending = db.snapshot_meta.find_one({"_id": "pending_cleanup"}) if args.target == "snapshot" else None
     if since_dt is not None:
-        if existing_meta is None or not existing_meta.get("until"):
-            sys.exit(f"MongoDB database '{args.mongo_db}' has no existing full snapshot; run without --publish-since first.")
-        if pending is not None:
-            sys.exit(f"MongoDB database '{args.mongo_db}' has an interrupted replacement publish; run full --replace-version first.")
-        if since_dt > origin:
-            prev_day = since_dt - timedelta(days=1)
-            first_var, first_sig = series[0]
-            if db[score_store.COLLECTION].find_one(
-                {"location_id": config["locations"][0]["id"], "loc_variant": first_var, "signal": first_sig,
-                 "day": prev_day}, {"_id": 1}
-            ) is None:
-                sys.exit(f"MongoDB database '{args.mongo_db}' is missing history on {prev_day:%Y-%m-%d} before "
-                         f"--publish-since {args.publish_since}; run a full publish first.")
+        validate_publish_since(db, config, series, existing_meta, pending, since_dt, origin,
+                               args.publish_since, args.mongo_db)
 
     replace_needed = False
     if existing_meta:
@@ -253,6 +341,9 @@ def main() -> None:
                 sys.exit(f"MongoDB database '{args.mongo_db}' has an interrupted replacement publish; pass --replace-version.")
         replace_needed = True
     publish_id = uuid.uuid4().hex if replace_needed else None
+    lock_owner = (publish_id or f"pub:{uuid.uuid4().hex}") if args.target == "snapshot" else None
+    if lock_owner is not None:
+        acquire_publish_lock(db, lock_owner, version, cfg_fp, args.mongo_db)
     spark = build_session("gdelt-risk-bootstrap", 8)
     out = args.batch_out.rstrip("/")
     if args.target == "redis":
@@ -359,71 +450,77 @@ def main() -> None:
     alerts = (spark.read.parquet(f"{out}/alerts/rules_version={version}")
               .withColumn("time_epoch", F.col("time").cast("long")).drop("time").where(allowed))
     location_ids = [loc["id"] for loc in config["locations"]]
-    if publish_id is not None:
-        db.snapshot_meta.replace_one(
-            {"_id": "pending_cleanup"},
-            {"_id": "pending_cleanup", "publish_id": publish_id, "rules_version": version,
-             "config_fingerprint": cfg_fp, "started_at": datetime.now(timezone.utc).replace(tzinfo=None)},
-            upsert=True,
-        )
-    if since_dt is not None:
-        since_epoch = epoch(since_dt)
-        n_days = publish_scores(scores.where(F.col("time_epoch") >= since_epoch), db, series)
-        n_alerts = publish_alerts(alerts.where(F.col("time_epoch") >= since_epoch), db, version,
-                                  location_ids, series, since_dt, end)
-    else:
-        n_days = publish_scores(scores, db, series, publish_id=publish_id)
-        n_alerts = publish_alerts(alerts, db, version, location_ids, series, origin, end, publish_id=publish_id)
-    n_traffic = publish_traffic(args.traffic, db) if args.traffic else 0
+    try:
+        if lock_owner is not None:
+            verify_publish_ownership(db, lock_owner, require_current=False)
+        if publish_id is not None:
+            db.snapshot_meta.replace_one(
+                {"_id": "pending_cleanup"},
+                {"_id": "pending_cleanup", "publish_id": publish_id, "rules_version": version,
+                 "config_fingerprint": cfg_fp, "started_at": datetime.now(timezone.utc).replace(tzinfo=None)},
+                upsert=True,
+            )
+        if since_dt is not None:
+            since_epoch = epoch(since_dt)
+            n_days = publish_scores(scores.where(F.col("time_epoch") >= since_epoch), db, series)
+            n_alerts = publish_alerts(alerts.where(F.col("time_epoch") >= since_epoch), db, version,
+                                      location_ids, series, since_dt, end)
+        else:
+            n_days = publish_scores(scores, db, series, publish_id=publish_id)
+            n_alerts = publish_alerts(alerts, db, version, location_ids, series, origin, end, publish_id=publish_id)
+        n_traffic = publish_traffic(args.traffic, db) if args.traffic else 0
 
-    def final_armed(frame: pd.DataFrame) -> pd.DataFrame:
-        armed = True
-        for z, n, lvl in frame.sort_values("time_epoch")[["z", "n_events", "level_pct"]].itertuples(index=False):
-            _, armed = alert_step(armed, z, n, rules, lvl)
-        return pd.DataFrame({"series": [f"{frame.location_id.iloc[0]}|{frame.loc_variant.iloc[0]}|"
-                                        f"{frame.signal.iloc[0]}"], "armed": ["1" if armed else "0"]})
-    armed = (scores.select("location_id", "loc_variant", "signal", "time_epoch", "z", "n_events", "level_pct")
-             .groupBy("location_id", "loc_variant", "signal")
-             .applyInPandas(final_armed, T.StructType([T.StructField("series", T.StringType()),
-                                                       T.StructField("armed", T.StringType())])).toPandas())
-    if len(armed):
-        sink.add("hset", "armed", dict(zip(armed["series"], armed["armed"])))
-    # current state of the primary series, so the dashboard ranking is filled before the first live batch
-    primary = config.get("primary", DEFAULT_PRIMARY)
-    latest = (scores.where((F.col("loc_variant") == primary["loc_variant"]) & (F.col("signal") == primary["signal"])
-                           & (F.col("time_epoch") == F.lit(epoch(end) - BIN_SECONDS)))
-              .select("location_id", "time_epoch", "z", "level_pct", "S", "n_events").collect())
-    nan = float("nan")   # a series without a baseline yet has z / level None; stored as NaN like stream/state.py
-    for row in latest:
-        z = 0.0 if row["z"] is None or np.isnan(row["z"]) else row["z"]
-        level = 0.0 if row["level_pct"] is None or np.isnan(row["level_pct"]) else row["level_pct"]
-        sink.add("zadd", "rank:z", {row["location_id"]: z})
-        sink.add("zadd", "rank:level", {row["location_id"]: level})
-        t = (datetime(1970, 1, 1) + timedelta(seconds=row["time_epoch"])).isoformat()
-        sink.add("hset", f"current:{row['location_id']}", {
-            "time": t, "z": nan if row["z"] is None else row["z"],
-            "level_pct": nan if row["level_pct"] is None else row["level_pct"],
-            "S": nan if row["S"] is None else row["S"], "n_events": row["n_events"] or 0})
-    until = (end - timedelta(minutes=15)).strftime("%Y%m%d%H%M%S")
-    row_hash = F.xxhash64("location_id", "loc_variant", "signal", "time_epoch",
-                          F.round("S_norm", 6), "n_events")
-    digest_row = scores.agg(F.count("*").alias("n"), F.bit_xor(row_hash).alias("x"),
-                            F.sum(F.round("S_norm", 6)).alias("s"), F.sum("n_events").alias("e")).first()
-    digest_payload = (f"{until}|{version}|{cfg_fp}|{int(digest_row.n or 0)}|{int(digest_row.x or 0)}|"
-                      f"{round(float(digest_row.s or 0.0), 6)}|{int(digest_row.e or 0)}")
-    bootstrap_id = hashlib.sha256(digest_payload.encode()).hexdigest()[:16]
-    sink.add("set", "bootstrap_id", bootstrap_id)
-    sink.add("set", "bootstrap_until", until)
-    sink.flush()
-    where = f"Redis {args.redis_prefix}*"
-    if args.target == "snapshot":
-        meta = sink.save(db, until, config_text, rules_version=version, config_fingerprint=cfg_fp)
-        where = (f"MongoDB snapshot {meta['sid']} ({meta['ops']} operations, {meta['bytes'] / 1e6:.1f} MB "
-                 f"compressed, {meta['raw_bytes'] / 1e6:.1f} MB raw)")
-    if publish_id is not None:
-        db[score_store.COLLECTION].delete_many({"publish_id": {"$ne": publish_id}})
-        db.alerts.delete_many({"publish_id": {"$ne": publish_id}})
-        db.snapshot_meta.delete_one({"_id": "pending_cleanup"})
+        def final_armed(frame: pd.DataFrame) -> pd.DataFrame:
+            armed = True
+            for z, n, lvl in frame.sort_values("time_epoch")[["z", "n_events", "level_pct"]].itertuples(index=False):
+                _, armed = alert_step(armed, z, n, rules, lvl)
+            return pd.DataFrame({"series": [f"{frame.location_id.iloc[0]}|{frame.loc_variant.iloc[0]}|"
+                                            f"{frame.signal.iloc[0]}"], "armed": ["1" if armed else "0"]})
+        armed = (scores.select("location_id", "loc_variant", "signal", "time_epoch", "z", "n_events", "level_pct")
+                 .groupBy("location_id", "loc_variant", "signal")
+                 .applyInPandas(final_armed, T.StructType([T.StructField("series", T.StringType()),
+                                                           T.StructField("armed", T.StringType())])).toPandas())
+        if len(armed):
+            sink.add("hset", "armed", dict(zip(armed["series"], armed["armed"])))
+        # current state of the primary series, so the dashboard ranking is filled before the first live batch
+        primary = config.get("primary", DEFAULT_PRIMARY)
+        latest = (scores.where((F.col("loc_variant") == primary["loc_variant"]) & (F.col("signal") == primary["signal"])
+                               & (F.col("time_epoch") == F.lit(epoch(end) - BIN_SECONDS)))
+                  .select("location_id", "time_epoch", "z", "level_pct", "S", "n_events").collect())
+        nan = float("nan")   # a series without a baseline yet has z / level None; stored as NaN like stream/state.py
+        for row in latest:
+            z = 0.0 if row["z"] is None or np.isnan(row["z"]) else row["z"]
+            level = 0.0 if row["level_pct"] is None or np.isnan(row["level_pct"]) else row["level_pct"]
+            sink.add("zadd", "rank:z", {row["location_id"]: z})
+            sink.add("zadd", "rank:level", {row["location_id"]: level})
+            t = (datetime(1970, 1, 1) + timedelta(seconds=row["time_epoch"])).isoformat()
+            sink.add("hset", f"current:{row['location_id']}", {
+                "time": t, "z": nan if row["z"] is None else row["z"],
+                "level_pct": nan if row["level_pct"] is None else row["level_pct"],
+                "S": nan if row["S"] is None else row["S"], "n_events": row["n_events"] or 0})
+        until = (end - timedelta(minutes=15)).strftime("%Y%m%d%H%M%S")
+        row_hash = F.xxhash64("location_id", "loc_variant", "signal", "time_epoch",
+                              F.round("S_norm", 6), "n_events")
+        digest_row = scores.agg(F.count("*").alias("n"), F.bit_xor(row_hash).alias("x"),
+                                F.sum(F.round("S_norm", 6)).alias("s"), F.sum("n_events").alias("e")).first()
+        digest_payload = (f"{until}|{version}|{cfg_fp}|{int(digest_row.n or 0)}|{int(digest_row.x or 0)}|"
+                          f"{round(float(digest_row.s or 0.0), 6)}|{int(digest_row.e or 0)}")
+        bootstrap_id = hashlib.sha256(digest_payload.encode()).hexdigest()[:16]
+        sink.add("set", "bootstrap_id", bootstrap_id)
+        sink.add("set", "bootstrap_until", until)
+        sink.flush()
+        where = f"Redis {args.redis_prefix}*"
+        if args.target == "snapshot":
+            verify_publish_ownership(db, lock_owner, require_current=False)
+            meta = sink.save(db, until, config_text, rules_version=version,
+                             config_fingerprint=cfg_fp, publish_id=publish_id)
+            where = (f"MongoDB snapshot {meta['sid']} ({meta['ops']} operations, {meta['bytes'] / 1e6:.1f} MB "
+                     f"compressed, {meta['raw_bytes'] / 1e6:.1f} MB raw)")
+        if publish_id is not None:
+            finalize_replace_cleanup(db, publish_id)
+    finally:
+        if lock_owner is not None:
+            release_publish_lock(db, lock_owner)
     print(f"bootstrapped live state up to {until} into {where}: {len(series)} series per location, "
           f"{n_days} score day-documents, {n_alerts} alerts, {n_traffic} PortWatch days", flush=True)
     spark.stop()

@@ -17,7 +17,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
-from datetime import date
+from datetime import datetime, timezone
 from pathlib import Path
 
 from pyspark.sql import functions as F
@@ -30,10 +30,11 @@ from common.gdelt import config_streams  # noqa: E402
 
 
 def name_pattern(loc: dict) -> str:
-    """Case-insensitive regex built from the location name (dropping generic words)."""
+    """Case-insensitive regex of whole words from the location name (dropping generic and short words,
+    so "el" does not match "Israel" nor "Dover" "Andover")."""
     stop = {"port", "of", "strait", "canal", "the", "and"}
-    tokens = [t for t in re.split(r"[^A-Za-z0-9]+", loc["name"]) if t and t.lower() not in stop]
-    return "|".join(re.escape(t) for t in tokens) if tokens else re.escape(loc["name"])
+    tokens = [t for t in re.split(r"[^A-Za-z0-9]+", loc["name"]) if len(t) >= 3 and t.lower() not in stop]
+    return r"\b(" + "|".join(re.escape(t) for t in (tokens or [loc["name"]])) + r")\b"
 
 
 def main() -> None:
@@ -41,7 +42,7 @@ def main() -> None:
     parser.add_argument("--config", default=str(ROOT / "live" / "config_live.yaml"))
     parser.add_argument("--events", required=True)
     parser.add_argument("--start", default="2022-01-01")
-    parser.add_argument("--end", default=str(date.today()))
+    parser.add_argument("--end", default=str(datetime.now(timezone.utc).date()))
     parser.add_argument("--top", type=int, default=15)
     parser.add_argument("--pattern", help="also list, anywhere in the world, the FeatureIDs whose place name matches "
                         "this case-insensitive regex (e.g. 'hormuz|persian gulf|english channel'), with the "

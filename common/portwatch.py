@@ -11,7 +11,7 @@ Writes portwatch_daily.parquet and disruptions.csv into RISK_DATA (or --out).
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import os
 import sys
 from pathlib import Path
@@ -159,11 +159,13 @@ def run(config_path: Path, data_dir: Path) -> None:
     config = load_config(config_path)
     period, rules = config["period"], config["disruption"]
     pw_start = effective_portwatch_start(config)
-    if pw_start < period["portwatch_start"]:
-        print(f"Extending portwatch_start {period['portwatch_start']} -> {pw_start} for baseline history")
+    configured_start = period.get("portwatch_start", period["start"])
+    pw_end = period.get("portwatch_end") or datetime.now(timezone.utc).date().isoformat()
+    if pw_start < configured_start:
+        print(f"Extending portwatch_start {configured_start} -> {pw_start} for baseline history")
     frames, episodes = [], []
     for location in config["locations"]:
-        raw = fetch(location["portwatch_id"], pw_start, period["portwatch_end"])
+        raw = fetch(location["portwatch_id"], pw_start, pw_end)
         labelled, found = label(raw, {**rules, **location.get("disruption", {})})
         labelled["location_id"] = location["id"]
         frames.append(labelled)
@@ -171,7 +173,7 @@ def run(config_path: Path, data_dir: Path) -> None:
             episodes.append({"location_id": location["id"], **episode})
         print(f"{location['id']}: {len(raw)} days, {len(found)} disruptions")
         if len(labelled) and labelled["baseline"].notna().sum() == 0:
-            print(f"   WARNING: 0 valid baseline days (insufficient history before {period['portwatch_end']})")
+            print(f"   WARNING: 0 valid baseline days (insufficient history before {pw_end})")
         for episode in found:
             print(f"   {episode}")
     data_dir.mkdir(parents=True, exist_ok=True)
