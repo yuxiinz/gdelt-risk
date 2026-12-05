@@ -110,17 +110,100 @@ def publish_scores(scores, db, series: list[tuple[str, str]], publish_id: str | 
     return score_store.replace_days(db, docs())
 
 
+def build_alert_evidence(spark, target_alerts, tied, mentions_path: str, streams: list[str],
+                         origin: datetime, rules: dict) -> dict[tuple[str, str, str, int], list[dict]]:
+    """Compute top-5 contributing units and sample news URLs for historical batch alerts."""
+    alert_rows = target_alerts.select("location_id", "loc_variant", "signal", "time_epoch").collect()
+    if not alert_rows:
+        return {}
+    origin_epoch = epoch(origin)
+    window_bins = int(rules["window_hours"] * 3600 // BIN_SECONDS)
+    horizon = rules["url_dedupe_days"] * 96
+    registry_s = rules["event_registry_days"] * 86400
+    window_s = window_bins * BIN_SECONDS
+    min_ep = min(int(r.time_epoch) for r in alert_rows)
+    max_ep = max(int(r.time_epoch) for r in alert_rows)
+    ev_lo_dt = max(origin, datetime.fromtimestamp(min_ep, timezone.utc).replace(tzinfo=None)
+                   - timedelta(minutes=15 * (horizon + window_bins)) - timedelta(days=1))
+    ev_hi_dt = datetime.fromtimestamp(max_ep, timezone.utc).replace(tzinfo=None) + timedelta(minutes=15)
+    loc_ids = sorted({r.location_id for r in alert_rows})
+    loc_vars = sorted({r.loc_variant for r in alert_rows})
+    tied_sub = tied.where(F.col("location_id").isin(*loc_ids) & F.col("loc_variant").isin(*loc_vars))
+    age = F.col("available") - F.col("added_epoch")
+    src_url = F.col("SOURCEURL") if "SOURCEURL" in tied_sub.columns else F.lit("")
+    m_ev = (spark.read.parquet(mentions_path)
+            .where((F.col("batch") >= ev_lo_dt.strftime("%Y%m%d%H%M%S"))
+                   & (F.col("batch") < ev_hi_dt.strftime("%Y%m%d%H%M%S"))
+                   & F.col("stream").isin(*streams)
+                   & (F.col("batch") >= origin.strftime("%Y%m%d%H%M%S")))
+            .select(F.col("GLOBALEVENTID").cast("long").alias("event_id"),
+                    F.col("MentionIdentifier").alias("url"),
+                    F.to_timestamp("batch", "yyyyMMddHHmmss").cast("long").alias("available"))
+            .join(tied_sub.select("event_id", "location_id", "loc_variant", "incident",
+                                  "weight", "incident_weight", "added_epoch", src_url.alias("_src_url")), "event_id")
+            .where((age >= 0) & (age <= registry_s))
+            .withColumn("bin", F.floor((F.col("available") - origin_epoch) / BIN_SECONDS))
+            .withColumn("_", F.lit("_"))
+            .withColumn("url", F.when(F.col("url").isNotNull() & (F.col("url") != ""), F.col("url"))
+                                .otherwise(F.col("_src_url")))
+            .cache())
+    evidence_map: dict[tuple[str, str, str, int], list[dict]] = {}
+    for sig, unit, weight_col in (("incident", "incident", "incident_weight"),
+                                  ("event", "event_id", "weight"), ("count", "_", None)):
+        sig_rows = [(r.location_id, r.loc_variant, int(r.time_epoch)) for r in alert_rows if r.signal == sig]
+        if not sig_rows:
+            continue
+        sig_alerts = spark.createDataFrame(sig_rows, "location_id string, loc_variant string, alert_epoch long")
+        fresh = new_sightings(m_ev, [unit], horizon).withColumn(
+            "bin_epoch", F.lit(origin_epoch) + F.col("bin") * BIN_SECONDS
+        )
+        in_win = (fresh.join(F.broadcast(sig_alerts), ["location_id", "loc_variant"])
+                  .where((F.col("bin_epoch") > F.col("alert_epoch") - window_s)
+                         & (F.col("bin_epoch") <= F.col("alert_epoch"))))
+        agg = in_win.groupBy("location_id", "loc_variant", "alert_epoch", unit).agg(
+            F.count("*").alias("new_urls_24h"),
+            F.slice(F.array_distinct(F.collect_list(F.when(F.col("url") != "", F.col("url")))), 1, 3)
+            .alias("sample_urls"),
+        )
+        if weight_col:
+            weights = m_ev.groupBy("location_id", "loc_variant", unit).agg(F.max(weight_col).alias("w"))
+            agg = agg.join(weights, ["location_id", "loc_variant", unit]).withColumn(
+                "contribution", F.col("w") * F.log1p(F.col("new_urls_24h"))
+            )
+        else:
+            agg = agg.withColumn("contribution", F.col("new_urls_24h").cast("double"))
+        rank_w = Window.partitionBy("location_id", "loc_variant", "alert_epoch").orderBy(
+            F.desc("contribution"), F.desc("new_urls_24h"), F.asc(F.col(unit).cast("string"))
+        )
+        top = agg.withColumn("_rn", F.row_number().over(rank_w)).where(F.col("_rn") <= 5).collect()
+        for row in top:
+            key = (row["location_id"], row["loc_variant"], sig, int(row["alert_epoch"]))
+            evidence_map.setdefault(key, []).append({
+                "unit": str(row[unit]),
+                "contribution": round(float(row["contribution"]), 3),
+                "new_urls_24h": int(row["new_urls_24h"]),
+                "sample_urls": [u for u in (row["sample_urls"] or ()) if u][:3],
+            })
+    m_ev.unpersist()
+    return evidence_map
+
+
 def publish_alerts(alerts, db, version: str, location_ids: list[str], series: list[tuple[str, str]],
-                   since_dt: datetime, end_dt: datetime, publish_id: str | None = None) -> int:
+                   since_dt: datetime, end_dt: datetime, publish_id: str | None = None,
+                   evidence_map: dict[tuple[str, str, str, int], list[dict]] | None = None) -> int:
     """Upsert current alerts in [since_dt, end_dt) and retract any stale ones in that same scope."""
     from pymongo import ReplaceOne
     ops, keep_ids = [], set()
     for row in alerts.toLocalIterator():
         doc = row.asDict()
-        doc["time"] = datetime(1970, 1, 1) + timedelta(seconds=doc.pop("time_epoch"))
+        epoch_s = int(doc.pop("time_epoch"))
+        doc["time"] = datetime(1970, 1, 1) + timedelta(seconds=epoch_s)
         doc.update(rules_version=version, source="batch")
         if publish_id is not None:
             doc["publish_id"] = publish_id
+        ev = (evidence_map or {}).get((doc["location_id"], doc["loc_variant"], doc["signal"], epoch_s))
+        if ev:
+            doc["evidence"] = ev
         doc["_id"] = score_store.alert_id(doc)
         keep_ids.add(doc["_id"])
         ops.append(ReplaceOne({"_id": doc["_id"]}, doc, upsert=True))
@@ -462,12 +545,16 @@ def main() -> None:
             )
         if since_dt is not None:
             since_epoch = epoch(since_dt)
+            target_alerts = alerts.where(F.col("time_epoch") >= since_epoch)
+            evidence_map = build_alert_evidence(spark, target_alerts, tied, args.mentions, streams, origin, rules)
             n_days = publish_scores(scores.where(F.col("time_epoch") >= since_epoch), db, series)
-            n_alerts = publish_alerts(alerts.where(F.col("time_epoch") >= since_epoch), db, version,
-                                      location_ids, series, since_dt, end)
+            n_alerts = publish_alerts(target_alerts, db, version, location_ids, series, since_dt, end,
+                                      evidence_map=evidence_map)
         else:
+            evidence_map = build_alert_evidence(spark, alerts, tied, args.mentions, streams, origin, rules)
             n_days = publish_scores(scores, db, series, publish_id=publish_id)
-            n_alerts = publish_alerts(alerts, db, version, location_ids, series, origin, end, publish_id=publish_id)
+            n_alerts = publish_alerts(alerts, db, version, location_ids, series, origin, end,
+                                      publish_id=publish_id, evidence_map=evidence_map)
         n_traffic = publish_traffic(args.traffic, db) if args.traffic else 0
 
         def final_armed(frame: pd.DataFrame) -> pd.DataFrame:

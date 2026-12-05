@@ -505,9 +505,37 @@ class LiveState:
                          "sigma": sigma, "z": z, "level_pct": level})
             if fire:
                 top = sorted(contributions.items(), key=lambda kv: -kv[1])[:5]
-                evidence = [{"unit": u, "contribution": round(c, 3), "new_urls_24h": counts[u],
-                             "sample_urls": self.r.lrange(self.k("incurl", u), 0, 2) if sig == "incident" else []}
-                            for u, c in top]
+                evidence = []
+                for u, c in top:
+                    urls: list[str] = []
+                    if sig == "incident":
+                        urls = [x for x in self.r.lrange(self.k("incurl", u), 0, 2) if x]
+                    elif sig == "event":
+                        ev_raw = self.r.get(self.k("ev", u))
+                        for entry in json.loads(ev_raw) if ev_raw else ():
+                            if entry.get("loc") == loc and entry.get("var") == var and entry.get("incident"):
+                                urls = [x for x in self.r.lrange(self.k("incurl", entry["incident"]), 0, 2) if x]
+                                break
+                    evidence.append({"unit": u, "contribution": round(c, 3),
+                                     "new_urls_24h": counts[u], "sample_urls": urls})
+                if sig == "count" and ne > 0:
+                    ev_ids = sorted(self.r.sunion([self.k("evbin", f"{loc}|{var}", bb) for bb in bins]))[:10]
+                    count_urls: list[str] = []
+                    if ev_ids:
+                        for ev_raw in self.r.mget([self.k("ev", e) for e in ev_ids]):
+                            for entry in json.loads(ev_raw) if ev_raw else ():
+                                if entry.get("loc") == loc and entry.get("var") == var and entry.get("incident"):
+                                    for x in self.r.lrange(self.k("incurl", entry["incident"]), 0, 2):
+                                        if x and x not in count_urls:
+                                            count_urls.append(x)
+                                        if len(count_urls) >= 3:
+                                            break
+                                if len(count_urls) >= 3:
+                                    break
+                            if len(count_urls) >= 3:
+                                break
+                    evidence = [{"unit": "_", "contribution": round(s, 3),
+                                 "new_urls_24h": int(s), "sample_urls": count_urls}]
                 alerts.append({"location_id": loc, "loc_variant": var, "signal": sig, "time": t,
                                "z": round(z, 2), "S": round(s, 2), "n_events": ne, "level_pct": round(level, 1),
                                "rules_version": self.rules["version"], "evidence": evidence})

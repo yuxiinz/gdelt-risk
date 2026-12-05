@@ -110,9 +110,13 @@ class _FakeCollection:
         self.docs = [d for d in self.docs if d.get("_id") != filt.get("_id")]
         self.docs.append({"_id": filt.get("_id"), **doc})
 
-    def update_one(self, *args, **kwargs):
+    def update_one(self, query=None, update=None, *args, **kwargs):
         if self.fail_write:
             raise RuntimeError("transient Atlas error")
+        first = next(iter(self.find(query)), None)
+        if first is not None and isinstance(update, dict):
+            for k, v in update.get("$set", {}).items():
+                first[k] = v
 
     def update_many(self, query, update):
         if self.fail_write:
@@ -1624,3 +1628,125 @@ def test_serving_ranking_handles_z_suffix_time(monkeypatch):
     bab = next(row for row in rows if row["id"] == "bab_el_mandeb")
     assert bab["alert_24h"] is True
     assert bab["z"] == 3.5
+
+
+def test_historical_batch_and_live_alerts_include_news_urls(monkeypatch):
+    import json as _json
+    from pyspark.sql import Row
+    from batch import bootstrap_live
+    import serving.api as api
+
+    # 1. Batch alerts published with evidence_map persist sample_urls and serve cleanly via /api/alerts.
+    class _FakeAlertsDF:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def toLocalIterator(self):
+            return iter(self._rows)
+
+    db = _FakeDB()
+    ep = int((datetime(2026, 11, 20, 6, 0) - datetime(1970, 1, 1)).total_seconds())
+    fake_alerts = _FakeAlertsDF([Row(
+        location_id="bab_el_mandeb", loc_variant="gazetteer", signal="incident",
+        time_epoch=ep, z=4.2, S=1.5, n_events=3, level_pct=96.0,
+    )])
+    ev_map = {
+        ("bab_el_mandeb", "gazetteer", "incident", ep): [{
+            "unit": "bab_el_mandeb|gazetteer|19|HOU~SHIP#1",
+            "contribution": 1.1,
+            "new_urls_24h": 4,
+            "sample_urls": ["https://news.example/red-sea-1"],
+        }]
+    }
+    n = bootstrap_live.publish_alerts(
+        fake_alerts, db, "v2", ["bab_el_mandeb"], [("gazetteer", "incident")],
+        datetime(2026, 11, 1), datetime(2026, 12, 1), evidence_map=ev_map,
+    )
+    assert n == 1
+    monkeypatch.setattr(api, "DB", db)
+    res = api.alerts(location="bab_el_mandeb", variant="gazetteer", signal="incident",
+                     days=0, start=None, end=None, limit=200)
+    assert len(res) == 1
+    assert res[0]["evidence"][0]["sample_urls"] == ["https://news.example/red-sea-1"]
+
+    # 2. Live alerts attach sample_urls for event and count series too (not only incident).
+    cfg = load_config(ROOT / "slice_red_sea" / "config.yaml")
+    cfg["location_ids"] = ["bab_el_mandeb"]
+    cfg["locations"] = [loc for loc in cfg["locations"] if loc["id"] == "bab_el_mandeb"]
+    cfg["series"] = [["gazetteer", "event"], ["gazetteer", "count"]]
+    cfg["rules"] = {**cfg["rules"], "baseline_days": 1, "baseline_exclude_hours": 0,
+                    "alert_z": 1.0, "sigma_floor": 0.1}
+    r = _FakeRedis()
+    r.set("e:bootstrap_until", "20230801234500")
+    scores = [
+        {"location_id": "bab_el_mandeb", "loc_variant": "gazetteer", "signal": sig,
+         "day": datetime(2023, 8, 1), "mu": 0.0, "sigma": 0.1, "S_norm": [0.0] * 96,
+         "level_pct": [0.0] * 96, "n_events": [0] * 96}
+        for sig in ("event", "count")
+    ]
+    live_db = _FakeDB(scores=scores)
+    for b in range(96):
+        r.hset("e:global_rolling", str(b), "10.0")
+    r.set("e:ev:101", _json.dumps([{"loc": "bab_el_mandeb", "var": "gazetteer",
+                                     "incident": "bab_el_mandeb|gazetteer|19|#1",
+                                     "iw": 1.0, "w": 1.0, "added": 1690934400}]))
+    r.rpush("e:incurl:bab_el_mandeb|gazetteer|19|#1", "https://news.example/live-event")
+    r.hset("e:win:bab_el_mandeb|gazetteer|event:96", "101", "4")
+    r.hset("e:w:bab_el_mandeb|gazetteer|event", "101", "1.0")
+    r.hset("e:win:bab_el_mandeb|gazetteer|count:96", "_", "4")
+    r.sadd("e:evbin:bab_el_mandeb|gazetteer:96", "101", "102")
+    st = LiveState(cfg, r, live_db, prefix="e:")
+    st.score("20230802000000", 10)
+    by_sig = {a["signal"]: a for a in live_db.alerts.docs}
+    assert by_sig["event"]["evidence"][0]["sample_urls"] == ["https://news.example/live-event"]
+    assert by_sig["count"]["evidence"][0]["sample_urls"] == ["https://news.example/live-event"]
+
+
+def test_serving_alert_news_backfills_legacy_batch_alert_and_caches(monkeypatch):
+    import pandas as pd
+    import serving.api as api
+
+    alert_dt = datetime(2026, 11, 20, 6, 0)
+    aid = score_store.alert_id({
+        "location_id": "bab_el_mandeb", "loc_variant": "gazetteer", "signal": "incident", "time": alert_dt,
+    })
+    db = _FakeDB(alerts=[{
+        "_id": aid, "location_id": "bab_el_mandeb", "loc_variant": "gazetteer", "signal": "incident",
+        "time": alert_dt, "z": 4.0, "S": 1.2, "n_events": 2, "level_pct": 95.0, "source": "batch",
+    }])
+    fake_raw = pd.DataFrame([{
+        "GLOBALEVENTID": "777",
+        "SQLDATE": "20261120",
+        "DATEADDED": "20261120053000",
+        "EventRootCode": "19",
+        "EventCode": "190",
+        "Actor1Code": "HOU",
+        "Actor2Code": "SHIP",
+        "ActionGeo_Type": "3",
+        "ActionGeo_Lat": "12.6",
+        "ActionGeo_Long": "43.35",
+        "ActionGeo_CountryCode": "YM",
+        "ActionGeo_FeatureID": "-2037160",
+        "NumMentions": "6",
+        "SOURCEURL": "https://news.example/historical-legacy",
+    }])
+    calls = {"n": 0}
+
+    def _fake_load(lo, hi, streams):
+        calls["n"] += 1
+        return fake_raw
+
+    monkeypatch.setattr(api, "DB", db)
+    monkeypatch.setattr(api, "_load_window_events", _fake_load)
+    first = api.alert_news(location="bab_el_mandeb", time="2026-11-20T06:00:00Z",
+                           variant="gazetteer", signal="incident")
+    assert first["cached"] is False
+    assert first["evidence"][0]["sample_urls"] == ["https://news.example/historical-legacy"]
+    assert calls["n"] == 1
+
+    # Second click reads directly from MongoDB cache without re-fetching GDELT.
+    second = api.alert_news(location="bab_el_mandeb", time="2026-11-20T06:00:00Z",
+                            variant="gazetteer", signal="incident")
+    assert second["cached"] is True
+    assert second["evidence"][0]["sample_urls"] == ["https://news.example/historical-legacy"]
+    assert calls["n"] == 1

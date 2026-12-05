@@ -70,13 +70,35 @@ tr.loc.selected td:first-child { box-shadow: inset 3px 0 0 var(--s1); }
   border-radius: 10px; white-space: nowrap; }
 .badge.alert { color: var(--critical); border: 1px solid var(--critical); }
 .badge.ok { color: var(--ink-3); border: 1px solid var(--border); font-weight: 500; }
-.filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 12px; }
+.filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 10px; }
 .filters label { font-size: 12px; color: var(--ink-2); display: flex; gap: 6px; align-items: center; }
 select, button, input[type=date] { font: inherit; font-size: 13px; color: var(--ink); background: var(--surface);
   border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; }
 .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
 .seg button { border: 0; border-radius: 0; padding: 4px 10px; background: transparent; cursor: pointer; }
 .seg button.on { background: var(--hover); font-weight: 600; }
+.timeline { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; padding: 6px 8px;
+  border: 1px solid var(--border); border-radius: 8px; background: var(--page); }
+.timeline button { padding: 2px 8px; font-size: 12px; cursor: pointer; line-height: 1.4; }
+.timeline button:disabled { opacity: 0.4; cursor: default; }
+.tl-track { position: relative; flex: 1; height: 22px; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 5px; cursor: pointer; overflow: hidden; user-select: none; }
+.tl-tick { position: absolute; top: 3px; bottom: 3px; width: 2px; background: var(--critical); opacity: 0.65;
+  pointer-events: none; border-radius: 1px; }
+.tl-thumb { position: absolute; top: 1px; bottom: 1px; min-width: 14px; background: rgba(42, 120, 214, 0.18);
+  border: 1.5px solid var(--s1); border-radius: 4px; cursor: grab; touch-action: none; }
+.tl-thumb:active { cursor: grabbing; }
+.tl-info { font-size: 11px; color: var(--ink-2); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.chart-pan { cursor: grab; touch-action: pan-y; }
+.chart-pan.panning { cursor: grabbing; }
+.alert-hit { cursor: pointer; }
+.selected-alert { border: 1px solid var(--critical); border-radius: 8px; padding: 10px 12px; margin-top: 10px;
+  background: var(--page); }
+.selected-alert .sa-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+.selected-alert button { font-size: 11px; padding: 2px 8px; cursor: pointer; }
+.alerts li.selectable { cursor: pointer; transition: background .12s ease; padding: 10px 8px; border-radius: 6px; }
+.alerts li.selectable:hover { background: var(--hover); }
+.alerts li.selected { background: var(--hover); box-shadow: inset 3px 0 0 var(--critical); }
 .tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
 @media (max-width: 600px) { .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .tile { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
@@ -152,10 +174,22 @@ svg text { fill: var(--ink-3); font-size: 10px; }
       <label>From <input type="date" id="f-from"></label>
       <label>To <input type="date" id="f-to"></label>
     </div>
+    <div class="timeline" id="timeline" hidden>
+      <button id="tl-prev" title="Scroll earlier">‹</button>
+      <div class="tl-track" id="tl-track" title="Drag window or click to jump in history">
+        <div class="tl-thumb" id="tl-thumb"></div>
+      </div>
+      <button id="tl-next" title="Scroll later">›</button>
+      <button id="tl-zin" title="Zoom in">+</button>
+      <button id="tl-zout" title="Zoom out">−</button>
+      <span class="tl-info" id="tl-info"></span>
+      <button id="tl-latest" title="Jump to latest">Latest</button>
+    </div>
     <div class="tiles" id="tiles"></div>
     <div class="chart" id="c-z"></div>
     <div class="chart" id="c-level"></div>
     <div class="chart" id="c-traffic"></div>
+    <div class="selected-alert" id="selected-alert" hidden></div>
     <h2 style="margin-top:18px">Alerts and evidence</h2>
     <ul class="alerts" id="alerts"></ul>
   </section>
@@ -169,12 +203,21 @@ const CAMEO = {"13": "Threaten", "14": "Protest", "15": "Military posture", "17"
 const VARIANT_LABEL = {"gazetteer": "Gazetteer (radius + named sea areas)", "circle": "Radius only",
                        "region": "Region box", "region+country": "Region box + country"};
 const SIGNAL_LABEL = {"incident": "Incident-weighted", "event": "Event-weighted", "count": "Article count"};
-const state = { loc: null, variant: null, signal: null, days: 30, from: "", to: "", request: 0, meta: null, latest: null, hoverT: null, mapMetric: "z", ranking: [] };
+const state = {
+  loc: null, variant: null, signal: null, days: 30, from: "", to: "",
+  request: 0, meta: null, latest: null, hoverT: null, mapMetric: "z", ranking: [],
+  fullRange: null, viewRange: null, selectedAlertKey: null, showAllAlerts: false,
+};
 const SNAP_MS = {"15min": 9e5, "1h": 36e5, "6h": 216e5, "1D": 864e5};
-// Window of the detail charts: one of the day buttons (0 = all history), or From / To dates.
+const DAY_MS = 864e5;
+const toUtcDay = ts => new Date(ts).toISOString().slice(0, 10);
+// Window of the detail charts: explicit [start, end] / [viewRange], or trailing `days` (0 = all history).
 function rangeQuery() {
   if (state.from || state.to) return `days=0${state.from ? `&start=${state.from}` : ""}${state.to ? `&end=${state.to}` : ""}`;
   return `days=${state.days}`;
+}
+function alertKey(a) {
+  return `${a.time}|${a.location_id}|${a.loc_variant}|${a.signal}`;
 }
 const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const $ = id => document.getElementById(id);
@@ -185,10 +228,30 @@ const fmtTime = s => {
   return new Date(iso).toISOString().slice(0, 16).replace("T", " ") + " UTC";
 };
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
-const api = path => fetch(path).then(r => r.json());
+const api = async path => {
+  const r = await fetch(path);
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return r.json();
+};
 
 // ---------------------------------------------------------------- charts (SVG, shared x axis)
 const charts = [];
+let chartDrag = null;
+addEventListener("mousemove", e => {
+  if (!chartDrag) return;
+  const dx = e.clientX - chartDrag.x0;
+  if (!chartDrag.moved && Math.abs(dx) < 5) return;
+  chartDrag.moved = true;
+  const shift = -(dx / chartDrag.w) * (chartDrag.endT - chartDrag.startT);
+  panTo(chartDrag.startT + shift, chartDrag.endT + shift, false);
+});
+addEventListener("mouseup", () => {
+  if (!chartDrag) return;
+  const moved = chartDrag.moved;
+  chartDrag = null;
+  document.body.style.userSelect = "";
+  if (moved) scheduleWindowFetch();
+});
 function lineChart(el, opts) {
   const width = el.clientWidth || 600, height = opts.height || 150;
   const m = {l: 40, r: 12, t: 8, b: 20}, w = width - m.l - m.r, h = height - m.t - m.b;
@@ -217,18 +280,53 @@ function lineChart(el, opts) {
     svg += `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="${s.width || 2}" stroke-linejoin="round"
              ${s.dash ? 'stroke-dasharray="4 3"' : ""}/>`;
   }
-  for (const mk of opts.markers || []) if (mk.t >= x0 && mk.t <= x1)
-    svg += `<path d="M${x(mk.t)},${m.t + h + 1} l-5,8 h10 z" fill="var(--critical)" stroke="var(--surface)" stroke-width="2"/>`;
   svg += `<line class="xh" y1="${m.t}" y2="${m.t + h}" stroke="var(--ink-3)" visibility="hidden"/>`;
-  svg += `<rect class="hit" x="${m.l}" y="${m.t}" width="${w}" height="${h + 12}" fill="transparent"/></svg>`;
+  svg += `<rect class="hit chart-pan" x="${m.l}" y="${m.t}" width="${w}" height="${h + 12}" fill="transparent"/>`;
+  for (const mk of opts.markers || []) if (mk.t >= x0 && mk.t <= x1) {
+    const px = x(mk.t);
+    const sel = mk.selected;
+    if (sel) {
+      svg += `<line x1="${px}" x2="${px}" y1="${m.t}" y2="${m.t + h}" stroke="var(--critical)" stroke-width="1.2" stroke-dasharray="3 2"/>` +
+             `<circle cx="${px}" cy="${m.t + h + 5}" r="8" fill="none" stroke="var(--ink)" stroke-width="1.5"/>`;
+    }
+    svg += `<g class="alert-hit" data-key="${esc(mk.key)}" data-t="${mk.t}">` +
+           `<circle cx="${px}" cy="${m.t + h + 4}" r="11" fill="transparent"/>` +
+           `<path d="M${px},${m.t + h + 1} l-${sel ? 6 : 5},${sel ? 9 : 8} h${sel ? 12 : 10} z" fill="var(--critical)" stroke="var(--surface)" stroke-width="2"/></g>`;
+  }
+  svg += `</svg>`;
   el.innerHTML = `<div class="title">${opts.title}</div>${svg}<div class="tip" hidden></div>`;
   const chart = { el, x, m, w, opts };
-  el.querySelector(".hit").addEventListener("mousemove", e => {
-    const box = el.querySelector("svg").getBoundingClientRect();
+  const svgEl = el.querySelector("svg");
+  const hit = el.querySelector(".hit");
+  hit.addEventListener("mousedown", e => {
+    if (e.button !== 0 || !state.fullRange || !state.viewRange) return;
+    chartDrag = { x0: e.clientX, w, startT: state.viewRange[0], endT: state.viewRange[1], moved: false };
+    document.body.style.userSelect = "none";
+  });
+  svgEl.addEventListener("wheel", e => {
+    if (!state.fullRange || !state.viewRange) return;
+    const horiz = Math.abs(e.deltaX) > Math.abs(e.deltaY);
+    if (!horiz && !e.shiftKey) return;
+    e.preventDefault();
+    const delta = horiz ? e.deltaX : e.deltaY;
+    const span = state.viewRange[1] - state.viewRange[0];
+    const shift = (delta / Math.max(w, 200)) * span;
+    panTo(state.viewRange[0] + shift, state.viewRange[1] + shift, true);
+  }, { passive: false });
+  hit.addEventListener("mousemove", e => {
+    if (chartDrag?.moved) return;
+    const box = svgEl.getBoundingClientRect();
     const px = (e.clientX - box.left) * (width / box.width);
     setHover(x0 + (px - m.l) / w * (x1 - x0));
   });
-  el.querySelector(".hit").addEventListener("mouseleave", () => setHover(null));
+  svgEl.addEventListener("mouseleave", () => setHover(null));
+  for (const g of el.querySelectorAll(".alert-hit")) {
+    g.addEventListener("mousemove", () => { if (!chartDrag?.moved) setHover(+g.dataset.t); });
+    g.addEventListener("click", e => {
+      e.stopPropagation();
+      selectAlert(g.dataset.key);
+    });
+  }
   charts.push(chart);
 }
 function setHover(t) { state.hoverT = t; for (const c of charts) drawHover(c); }
@@ -243,7 +341,7 @@ function drawHover(c) {
     if (p) { at = at ?? p.t; rows.push(`<div><span style="color:${s.color}">■</span> ${s.name}: <b>${p.v == null ? "–" : c.opts.tipFormat(p.v)}</b></div>`); }
   }
   const mk = (c.opts.markers || []).find(mk => Math.abs(mk.t - state.hoverT) < (c.opts.snapMs || 9e5) * 2);
-  if (mk) rows.push(`<div style="color:var(--critical)">▲ ${mk.label}</div>`);
+  if (mk) rows.push(`<div style="color:var(--critical)">▲ ${mk.label} · click triangle for news</div>`);
   if (at == null) { line.setAttribute("visibility", "hidden"); tip.hidden = true; return; }
   const px = c.x(at), svgEl = c.el.querySelector("svg"), scale = svgEl.getBoundingClientRect().width / svgEl.viewBox.baseVal.width;
   line.setAttribute("x1", px); line.setAttribute("x2", px); line.setAttribute("visibility", "visible");
@@ -292,18 +390,21 @@ async function init() {
     if (!ok.includes(state.signal)) { state.signal = ok[0]; $("f-sig").value = state.signal; }
   };
   syncSignals();
-  $("f-var").onchange = e => { state.variant = e.target.value; syncSignals(); renderDetail(); };
-  $("f-sig").onchange = e => { state.signal = e.target.value; renderDetail(); };
+  $("f-var").onchange = e => { state.variant = e.target.value; syncSignals(); state.fullRange = state.viewRange = state.selectedAlertKey = null; renderDetail(); };
+  $("f-sig").onchange = e => { state.signal = e.target.value; state.fullRange = state.viewRange = state.selectedAlertKey = null; renderDetail(); };
   for (const b of $("f-range").querySelectorAll("button")) b.onclick = () => {
     $("f-range").querySelectorAll("button").forEach(x => x.classList.toggle("on", x === b));
     state.days = +b.dataset.d; state.from = state.to = ""; $("f-from").value = $("f-to").value = "";
+    state.viewRange = null;
     renderDetail();
   };
   for (const id of ["f-from", "f-to"]) $(id).onchange = () => {
     state.from = $("f-from").value; state.to = $("f-to").value;
     $("f-range").querySelectorAll("button").forEach(x => x.classList.remove("on"));
+    state.viewRange = null;
     renderDetail();
   };
+  initTimeline();
   $("rank-note").textContent = `Ranked by z of the ${SIGNAL_LABEL[state.meta.primary.signal].toLowerCase()} signal, ` +
     `${VARIANT_LABEL[state.meta.primary.loc_variant].toLowerCase()}. Rules ${state.meta.rules_version}.`;
   for (const b of $("map-metric").querySelectorAll("button")) b.onclick = () => {
@@ -324,7 +425,7 @@ async function refresh(first) {
   state.ranking = ranking;
   renderStatus(status); renderRanking(ranking); renderMap(ranking);
   if (first) select(ranking[0]?.id || state.meta.locations[0].id);
-  else if (status.latest !== state.latest) renderDetail();
+  else if (status.latest !== state.latest && isAtLatest()) renderDetail();
   state.latest = status.latest;
 }
 
@@ -447,54 +548,288 @@ function renderRanking(rows) {
 
 function select(id) {
   state.loc = id; $("f-loc").value = id;
+  state.fullRange = state.viewRange = state.selectedAlertKey = null;
+  state.showAllAlerts = false;
   for (const tr of $("ranking").querySelectorAll("tr")) tr.classList.toggle("selected", tr.dataset.id === id);
   renderMap(state.ranking);
   renderDetail();
 }
 
 let cache = {};
+let overviewCache = {};
+let panFetchTimer = null;
+
+function isAtLatest() {
+  return !state.to && (!state.fullRange || !state.viewRange || state.viewRange[1] >= state.fullRange[1] - 9e5);
+}
+function clampRange(a, b) {
+  if (!state.fullRange) return [a, b];
+  const [f0, f1] = state.fullRange;
+  const minSpan = Math.min(DAY_MS, f1 - f0);
+  let span = Math.max(minSpan, Math.min(f1 - f0, b - a));
+  let s = Math.max(f0, Math.min(a, f1 - span));
+  return [s, Math.min(f1, s + span)];
+}
+function syncDateInputsFromView() {
+  if (!state.viewRange || !state.fullRange) return;
+  const [v0, v1] = state.viewRange;
+  const atLive = v1 >= state.fullRange[1] - 9e5;
+  const spanDays = Math.round((v1 - v0) / DAY_MS);
+  if (v0 <= state.fullRange[0] + 9e5 && atLive) {
+    state.days = 0; state.from = state.to = "";
+    $("f-from").value = $("f-to").value = "";
+    $("f-range").querySelectorAll("button").forEach(x => x.classList.toggle("on", +x.dataset.d === 0));
+  } else if (atLive && [3, 14, 30, 120].includes(spanDays)) {
+    state.days = spanDays; state.from = state.to = "";
+    $("f-from").value = $("f-to").value = "";
+    $("f-range").querySelectorAll("button").forEach(x => x.classList.toggle("on", +x.dataset.d === spanDays));
+  } else {
+    state.from = toUtcDay(v0);
+    state.to = toUtcDay(Math.max(v0, v1 - 9e5));
+    $("f-from").value = state.from;
+    $("f-to").value = state.to;
+    $("f-range").querySelectorAll("button").forEach(x => x.classList.remove("on"));
+  }
+}
+function panTo(a, b, debounceFetch) {
+  if (!state.fullRange) return;
+  state.viewRange = clampRange(a, b);
+  syncDateInputsFromView();
+  renderDetail(true);
+  if (debounceFetch) scheduleWindowFetch();
+}
+function scheduleWindowFetch() {
+  clearTimeout(panFetchTimer);
+  panFetchTimer = setTimeout(() => renderDetail(false), 180);
+}
+function zoomBy(factor) {
+  if (!state.fullRange || !state.viewRange) return;
+  const [v0, v1] = state.viewRange;
+  const mid = isAtLatest() ? v1 : (v0 + v1) / 2;
+  const span = Math.max(DAY_MS, Math.min(state.fullRange[1] - state.fullRange[0], (v1 - v0) * factor));
+  const nextA = isAtLatest() ? v1 - span : mid - span / 2;
+  panTo(nextA, nextA + span, true);
+}
+function initTimeline() {
+  const track = $("tl-track"), thumb = $("tl-thumb");
+  let drag = null;
+  thumb.addEventListener("mousedown", e => {
+    e.stopPropagation();
+    if (!state.fullRange || !state.viewRange) return;
+    drag = { kind: "thumb", x0: e.clientX, w: track.clientWidth, v0: state.viewRange[0], v1: state.viewRange[1] };
+  });
+  track.addEventListener("mousedown", e => {
+    if (!state.fullRange || !state.viewRange || e.target === thumb) return;
+    const box = track.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (e.clientX - box.left) / box.width));
+    const [f0, f1] = state.fullRange, span = state.viewRange[1] - state.viewRange[0];
+    const center = f0 + frac * (f1 - f0);
+    panTo(center - span / 2, center + span / 2, true);
+  });
+  addEventListener("mousemove", e => {
+    if (!drag) return;
+    const [f0, f1] = state.fullRange;
+    const dt = ((e.clientX - drag.x0) / Math.max(drag.w, 1)) * (f1 - f0);
+    panTo(drag.v0 + dt, drag.v1 + dt, false);
+  });
+  addEventListener("mouseup", () => {
+    if (!drag) return;
+    drag = null;
+    scheduleWindowFetch();
+  });
+  $("tl-prev").onclick = () => {
+    if (!state.viewRange) return;
+    const step = (state.viewRange[1] - state.viewRange[0]) * 0.5;
+    panTo(state.viewRange[0] - step, state.viewRange[1] - step, true);
+  };
+  $("tl-next").onclick = () => {
+    if (!state.viewRange) return;
+    const step = (state.viewRange[1] - state.viewRange[0]) * 0.5;
+    panTo(state.viewRange[0] + step, state.viewRange[1] + step, true);
+  };
+  $("tl-zin").onclick = () => zoomBy(0.5);
+  $("tl-zout").onclick = () => zoomBy(2.0);
+  $("tl-latest").onclick = () => {
+    if (!state.fullRange || !state.viewRange) return;
+    const span = state.viewRange[1] - state.viewRange[0];
+    panTo(state.fullRange[1] - span, state.fullRange[1], true);
+  };
+}
+function renderTimeline(allAlerts, resLabel) {
+  const bar = $("timeline");
+  if (!state.fullRange || !state.viewRange) { bar.hidden = true; return; }
+  const [f0, f1] = state.fullRange, [v0, v1] = state.viewRange;
+  if (!(f1 > f0)) { bar.hidden = true; return; }
+  bar.hidden = false;
+  const track = $("tl-track"), thumb = $("tl-thumb");
+  track.querySelectorAll(".tl-tick").forEach(n => n.remove());
+  for (const a of allAlerts || []) {
+    const t = Date.parse(a.time);
+    if (t < f0 || t > f1) continue;
+    const tick = document.createElement("div");
+    tick.className = "tl-tick";
+    tick.style.left = `${((t - f0) / (f1 - f0) * 100).toFixed(2)}%`;
+    track.insertBefore(tick, thumb);
+  }
+  const leftPct = Math.max(0, (v0 - f0) / (f1 - f0) * 100);
+  const widthPct = Math.max(2, Math.min(100 - leftPct, (v1 - v0) / (f1 - f0) * 100));
+  thumb.style.left = `${leftPct.toFixed(2)}%`;
+  thumb.style.width = `${widthPct.toFixed(2)}%`;
+  const spanDays = Math.max(1, Math.round((v1 - v0) / DAY_MS));
+  $("tl-info").textContent = `${toUtcDay(v0)} .. ${toUtcDay(Math.max(v0, v1 - 9e5))} (${spanDays}d · ${resLabel})`;
+  $("tl-prev").disabled = v0 <= f0 + 9e5;
+  $("tl-next").disabled = v1 >= f1 - 9e5;
+  $("tl-latest").disabled = v1 >= f1 - 9e5;
+  $("tl-zout").disabled = (v1 - v0) >= (f1 - f0) - 9e5;
+  $("tl-zin").disabled = (v1 - v0) <= DAY_MS + 9e5;
+}
+function selectAlert(key, centerIfOffscreen = false) {
+  state.selectedAlertKey = state.selectedAlertKey === key && !centerIfOffscreen ? null : key;
+  const sel = state.selectedAlertKey ? findAlertByKey(state.selectedAlertKey) : null;
+  if (sel && !hasEvidenceUrls(sel) && !sel._loadingNews && !sel._newsChecked) {
+    loadAlertNews(sel);
+  }
+  if (centerIfOffscreen && state.selectedAlertKey && state.fullRange && state.viewRange && sel) {
+    const t = Date.parse(sel.time), [v0, v1] = state.viewRange;
+    if (t < v0 || t > v1) {
+      const half = (v1 - v0) / 2;
+      panTo(t - half, t + half, true);
+      return;
+    }
+  }
+  renderDetail(true);
+}
+function hasEvidenceUrls(a) {
+  return (a?.evidence || []).some(e => (e.sample_urls || []).some(Boolean));
+}
+async function loadAlertNews(a) {
+  a._loadingNews = true;
+  a._newsError = null;
+  renderSelectedAlert();
+  try {
+    const q = `location=${encodeURIComponent(a.location_id || state.loc)}&variant=${encodeURIComponent(a.loc_variant || state.variant)}&signal=${encodeURIComponent(a.signal || state.signal)}&time=${encodeURIComponent(a.time)}`;
+    const res = await api(`/api/alert_news?${q}`);
+    if (res && Array.isArray(res.evidence) && res.evidence.length) {
+      a.evidence = res.evidence;
+    }
+    a._newsChecked = true;
+  } catch (e) {
+    a._newsError = e?.message || "request failed";
+  } finally {
+    a._loadingNews = false;
+    renderSelectedAlert();
+    renderAlerts(visibleAlertsCache);
+  }
+}
+function findAlertByKey(key) {
+  const pool = [...(cache.alerts || []), ...(overviewCache[overviewKey()]?.alerts || [])];
+  return pool.find(a => alertKey(a) === key) || null;
+}
+function overviewKey() {
+  return `${state.loc}|${state.variant}|${state.signal}`;
+}
+
 async function renderDetail(redrawOnly) {
   if (!state.loc) return;
+  const ovKey = overviewKey();
   if (!redrawOnly || !cache.series) {
     const ticket = ++state.request;   // a slower, older request must not overwrite a newer window
     const q = `location=${state.loc}&variant=${encodeURIComponent(state.variant)}&signal=${state.signal}`;
-    const series = await api(`/api/series?${q}&${rangeQuery()}`);
+    const needOv = !overviewCache[ovKey];
+    const [series, ov] = await Promise.all([
+      api(`/api/series?${q}&${rangeQuery()}`),
+      needOv ? Promise.all([
+        api(`/api/series?${q}&days=0`),
+        api(`/api/alerts?${q}&days=0&limit=2000`),
+        api(`/api/traffic?location=${state.loc}&days=0`),
+      ]) : Promise.resolve(null),
+    ]);
+    if (ticket !== state.request) return;
+    if (ov) {
+      const [ovSeries, ovAlerts, ovTraffic] = ov;
+      const ovPts = ovSeries.points.map(p => ({...p, t: Date.parse(p.time)}));
+      const ovLast = ovSeries.latest || ovPts.at(-1);
+      const ovMax = ovPts.length ? Math.max(ovPts.at(-1).t, Date.parse(ovLast.time)) + 9e5 : null;
+      overviewCache[ovKey] = { pts: ovPts, alerts: ovAlerts, traffic: ovTraffic, res: ovSeries.resolution,
+        range: ovPts.length ? [ovPts[0].t, ovMax] : null };
+    } else if (series.points.length && overviewCache[ovKey]?.range && isAtLatest()) {
+      const sLast = series.latest || series.points.at(-1);
+      const newMax = Math.max(Date.parse(series.points.at(-1).time), Date.parse(sLast.time)) + 9e5;
+      if (newMax > overviewCache[ovKey].range[1]) overviewCache[ovKey].range[1] = newMax;
+    }
+    const curOv = overviewCache[ovKey];
+    if (curOv?.range) state.fullRange = [...curOv.range];
     const end = series.points.length ? series.points.at(-1).time.slice(0, 10) : "";
     const windowQuery = state.from || state.to ? rangeQuery()
       : (state.days && end ? `days=${state.days}&end=${end}` : `days=${state.days}`);
     const [traffic, alerts] = await Promise.all([api(`/api/traffic?location=${state.loc}&${windowQuery}`),
-                                                 api(`/api/alerts?${q}&${windowQuery}&limit=500`)]);
+                                                 api(`/api/alerts?${q}&${windowQuery}&limit=2000`)]);
     if (ticket !== state.request) return;
     cache = {series, traffic, alerts};
+    if (!state.viewRange) {
+      if (state.from || state.to) {
+        const f0 = state.fullRange ? state.fullRange[0] : (series.points.length ? Date.parse(series.points[0].time) : 0);
+        const f1 = state.fullRange ? state.fullRange[1] : (series.points.length ? Date.parse(series.points.at(-1).time) + 9e5 : 0);
+        const v0 = state.from ? Date.parse(state.from + "T00:00:00Z") : f0;
+        const v1 = state.to ? Date.parse(state.to + "T00:00:00Z") + DAY_MS : f1;
+        state.viewRange = f1 > f0 ? clampRange(v0, v1) : null;
+      } else if (state.fullRange) {
+        const [f0, f1] = state.fullRange;
+        state.viewRange = state.days ? clampRange(f1 - state.days * DAY_MS, f1) : [f0, f1];
+      }
+    }
   }
   const {series, traffic, alerts} = cache;
-  const pts = series.points.map(p => ({...p, t: Date.parse(p.time)}));
+  const ov = overviewCache[ovKey];
+  const detPts = series.points.map(p => ({...p, t: Date.parse(p.time)}));
+  let pts = detPts, usedRes = series.resolution;
+  if (state.viewRange && ov?.pts?.length) {
+    const [v0, v1] = state.viewRange;
+    const detCovers = detPts.length && detPts[0].t <= v0 + SNAP_MS[series.resolution] * 2 && detPts.at(-1).t >= v1 - 2 * DAY_MS;
+    if (!detCovers) {
+      pts = ov.pts.filter(p => p.t >= v0 - DAY_MS && p.t <= v1 + DAY_MS);
+      usedRes = ov.res;
+    }
+  }
+  const allAlerts = ov?.alerts?.length ? ov.alerts : alerts;
   charts.length = 0;
-  if (!pts.length) {
+  if (!pts.length && !(ov?.pts?.length)) {
+    $("timeline").hidden = true;
+    $("selected-alert").hidden = true;
     for (const id of ["c-z", "c-level", "c-traffic"]) $(id).innerHTML = "";
     $("tiles").innerHTML = '<p class="empty">No data for this series yet.</p>';
     renderAlerts([]);
     return;
   }
+  if (!pts.length) pts = ov.pts;
   const last = series.latest || pts.at(-1);
   const endTs = Math.max(pts.at(-1).t, Date.parse(last.time));
-  state.xDomain = [pts[0].t, endTs + 9e5];
-  const inWindow = alerts.filter(a => Date.parse(a.time) >= state.xDomain[0] && Date.parse(a.time) < state.xDomain[1]);
+  state.xDomain = state.viewRange ? [...state.viewRange] : [pts[0].t, endTs + 9e5];
+  renderTimeline(allAlerts, usedRes);
+  const inWindow = allAlerts.filter(a => {
+    const t = Date.parse(a.time);
+    return t >= state.xDomain[0] && t < state.xDomain[1];
+  });
+  const tileRef = isAtLatest() ? last : (pts.filter(p => p.t >= state.xDomain[0] && p.t <= state.xDomain[1]).at(-1) || last);
   $("tiles").innerHTML = [
-    [state.to ? "z at end of window" : "Current z", fmt(last.z), `alert at z ≥ ${state.meta.alert_z}`],
-    ["Long-run level", last.level_pct == null ? "–" : `${fmt(last.level_pct, 0)}%`, "percentile of all history"],
-    ["Relevant events", last.n_events ?? "–", "with a mention in the last 24 h"],
+    [isAtLatest() ? "Current z" : "z at end of window", fmt(tileRef.z), `alert at z ≥ ${state.meta.alert_z}`],
+    ["Long-run level", tileRef.level_pct == null ? "–" : `${fmt(tileRef.level_pct, 0)}%`, "percentile of all history"],
+    ["Relevant events", tileRef.n_events ?? "–", "with a mention in the last 24 h"],
     ["Alerts in view", inWindow.length, inWindow.length ? `latest ${fmtTime(inWindow[0].time).slice(0, 10)}` : "none in this window"],
   ].map(([k, v, s]) => `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${s}</div></div>`).join("");
 
-  const markers = inWindow.map(a => ({t: Date.parse(a.time), label: `Alert, z ${fmt(a.z)}`}));
-  const zs = pts.map(p => p.z).filter(v => v != null);
+  const markers = inWindow.map(a => {
+    const k = alertKey(a);
+    return {t: Date.parse(a.time), key: k, selected: k === state.selectedAlertKey, label: `Alert, z ${fmt(a.z)}`};
+  });
+  const visPts = pts.filter(p => p.t >= state.xDomain[0] && p.t <= state.xDomain[1]);
+  const zs = (visPts.length ? visPts : pts).map(p => p.z).filter(v => v != null);
   const Z_CLIP = 30;
   const zMax = Math.max(state.meta.alert_z + 1, Math.min(Z_CLIP, Math.max(...zs, 0) * 1.1));
-  const snap = SNAP_MS[series.resolution] || 9e5;
+  const snap = SNAP_MS[usedRes] || 9e5;
   lineChart($("c-z"), {
     title: `<b>Risk z</b><span class="key" style="color:${css("--s1")}"><i></i>${SIGNAL_LABEL[state.signal]}</span>
-            <span class="key" style="color:var(--critical)">▲ alert</span><span>clipped at ${Z_CLIP}</span>`,
+            <span class="key" style="color:var(--critical)">▲ alert</span><span>clipped at ${Z_CLIP} · drag chart or bar to scroll · click ▲ for news</span>`,
     height: 170, yDomain: [Math.min(-2, ...zs), zMax], snapMs: snap, tipFormat: v => fmt(v, 2),
     series: [{name: "z", color: css("--s1"), points: pts.map(p => ({t: p.t, v: p.z}))}],
     refs: [{v: state.meta.alert_z, label: `alert threshold z = ${state.meta.alert_z}`}], markers,
@@ -504,7 +839,8 @@ async function renderDetail(redrawOnly) {
     height: 110, yDomain: [0, 100], yFormat: v => `${v}%`, snapMs: snap, tipFormat: v => `${fmt(v, 0)}%`,
     series: [{name: "level", color: css("--ink"), points: pts.map(p => ({t: p.t, v: p.level_pct}))}],
   });
-  const tp = traffic.points.map(p => ({...p, t: Date.parse(p.time)}));
+  const srcTraffic = (traffic?.points?.length ? traffic : ov?.traffic) || {points: []};
+  const tp = srcTraffic.points.map(p => ({...p, t: Date.parse(p.time)})).filter(p => p.t >= state.xDomain[0] - DAY_MS && p.t <= state.xDomain[1] + DAY_MS);
   const bands = [];
   for (const p of tp) if (p.disrupted) {
     const lastBand = bands.at(-1);
@@ -516,42 +852,89 @@ async function renderDetail(redrawOnly) {
   if (!tp.length) {
     $("c-traffic").innerHTML = `<div class="title"><b>PortWatch daily ${trafficNoun}</b></div>
       <p class="empty">No PortWatch data in this window yet: PortWatch publishes weekly, about a week behind.
-      Pick a longer range to compare with traffic.</p>`;
-    renderAlerts(alerts);
-    return;
+      Pick a longer range or scroll earlier to compare with traffic.</p>`;
+  } else {
+    const tMax = Math.max(1, ...tp.map(p => Math.max(p.transits, p.baseline || 0)));
+    lineChart($("c-traffic"), {
+      title: `<b>PortWatch daily ${trafficNoun}</b> <span>(ground truth, published weekly)</span>
+              <span class="key" style="color:${css("--ink")}"><i></i>${smoothDays}-day mean</span>
+              <span class="key" style="color:${css("--ink-2")}"><i class="dash"></i>baseline</span>
+              <span class="key" style="color:${css("--serious")}"><i class="box" style="background:var(--shade)"></i>disruption</span>`,
+      height: 130, yDomain: [0, tMax * 1.1], snapMs: 864e5, tipFormat: v => fmt(v, 0), bands,
+      series: [{name: `${smoothDays}-day mean`, color: css("--ink"), points: tp.map(p => ({t: p.t, v: p.smooth}))},
+               {name: "baseline", color: css("--ink-2"), dash: true, width: 1.5, points: tp.map(p => ({t: p.t, v: p.baseline}))}],
+    });
   }
-  const tMax = Math.max(1, ...tp.map(p => Math.max(p.transits, p.baseline || 0)));
-  lineChart($("c-traffic"), {
-    title: `<b>PortWatch daily ${trafficNoun}</b> <span>(ground truth, published weekly)</span>
-            <span class="key" style="color:${css("--ink")}"><i></i>${smoothDays}-day mean</span>
-            <span class="key" style="color:${css("--ink-2")}"><i class="dash"></i>baseline</span>
-            <span class="key" style="color:${css("--serious")}"><i class="box" style="background:var(--shade)"></i>disruption</span>`,
-    height: 130, yDomain: [0, tMax * 1.1], snapMs: 864e5, tipFormat: v => fmt(v, 0), bands,
-    series: [{name: `${smoothDays}-day mean`, color: css("--ink"), points: tp.map(p => ({t: p.t, v: p.smooth}))},
-             {name: "baseline", color: css("--ink-2"), dash: true, width: 1.5, points: tp.map(p => ({t: p.t, v: p.baseline}))}],
-  });
-  renderAlerts(alerts);
+  renderSelectedAlert();
+  renderAlerts(inWindow.length || state.from || state.to ? inWindow : alerts);
 }
 
 function describeUnit(unit) {
   // incident ids look like  location|variant|root|ACTOR1~ACTOR2#n ; event ids are numbers
+  if (unit === "_") return "All matching articles in 24 h";
   if (/^\d+$/.test(unit)) return `GDELT event ${unit}`;
   const [key] = unit.split("#"), parts = key.split("|");
   const root = parts[2], actors = (parts[3] || "").split("~").filter(Boolean).join(" · ");
   return `${CAMEO[root] || "CAMEO " + root}${actors ? " — " + actors : ""}`;
 }
 
+function alertEvidenceHtml(a) {
+  if (a._loadingNews) {
+    return '<div class="meta" style="margin-top:4px">Fetching related GDELT news articles for this alert…</div>';
+  }
+  if (a._newsError) {
+    return `<div class="meta" style="margin-top:4px">Could not load news links (${esc(a._newsError)}). Restart <code>serving.api</code> if it was already running before the update.</div>`;
+  }
+  if ((a.evidence || []).length) {
+    return `<ul class="ev">${a.evidence.map(e => `<li><b>${esc(describeUnit(e.unit))}</b>
+      — contribution ${fmt(e.contribution, 2)}, ${e.new_urls_24h} new articles in 24 h
+      ${(e.sample_urls || []).filter(Boolean).map(u => `<br><a href="${esc(u)}" target="_blank" rel="noopener">${esc(u)}</a>`).join("")}</li>`).join("")}</ul>`;
+  }
+  if (!a._newsChecked) {
+    return '<div class="meta" style="margin-top:4px">Click this alert (or ▲ on the chart) to load related GDELT news links.</div>';
+  }
+  return '<div class="meta" style="margin-top:4px">No matching news links found for this 24 h window.</div>';
+}
+
+function renderSelectedAlert() {
+  const box = $("selected-alert");
+  if (!state.selectedAlertKey) { box.hidden = true; box.innerHTML = ""; return; }
+  const a = findAlertByKey(state.selectedAlertKey);
+  if (!a) { box.hidden = true; box.innerHTML = ""; return; }
+  box.hidden = false;
+  box.innerHTML = `<div class="sa-top">
+      <div class="head"><span class="badge alert">▲ Selected alert</span> <span class="when">${fmtTime(a.time)}</span>
+        <span class="meta">z ${fmt(a.z)} · long-run level ${fmt(a.level_pct, 0)}% · ${a.n_events} relevant events in 24 h${a.source === "batch" ? " · from batch history" : ""}</span></div>
+      <button id="sa-close">Close</button>
+    </div>${alertEvidenceHtml(a)}`;
+  $("sa-close").onclick = () => { state.selectedAlertKey = null; renderDetail(true); };
+}
+
+let visibleAlertsCache = [];
 function renderAlerts(alerts) {
-  if (!alerts.length) { $("alerts").innerHTML = '<li class="empty">No alerts for this series.</li>'; return; }
-  $("alerts").innerHTML = alerts.slice(0, 15).map(a => `<li>
-    <div class="head"><span class="badge alert">▲ Alert</span><span class="when">${fmtTime(a.time)}</span>
-      <span class="meta">z ${fmt(a.z)} · long-run level ${fmt(a.level_pct, 0)}% · ${a.n_events} relevant events in 24 h
-      ${a.source === "batch" ? " · from batch history" : ""}</span></div>
-    ${(a.evidence || []).length ? `<ul class="ev">${a.evidence.map(e => `<li><b>${esc(describeUnit(e.unit))}</b>
-        — contribution ${fmt(e.contribution, 2)}, ${e.new_urls_24h} new articles in 24 h
-        ${(e.sample_urls || []).filter(Boolean).map(u => `<br><a href="${esc(u)}" target="_blank" rel="noopener">${esc(u)}</a>`).join("")}</li>`).join("")}</ul>`
-      : '<div class="meta" style="margin-top:4px">Imported from batch history: contributing incidents are recorded only for alerts raised live.</div>'}
-  </li>`).join("");
+  visibleAlertsCache = alerts || [];
+  if (!alerts.length) { $("alerts").innerHTML = '<li class="empty">No alerts in this window.</li>'; return; }
+  const limit = state.showAllAlerts ? alerts.length : 25;
+  const shown = alerts.slice(0, limit);
+  $("alerts").innerHTML = shown.map(a => {
+    const k = alertKey(a);
+    return `<li class="selectable ${k === state.selectedAlertKey ? "selected" : ""}" data-key="${esc(k)}">
+      <div class="head"><span class="badge alert">▲ Alert</span><span class="when">${fmtTime(a.time)}</span>
+        <span class="meta">z ${fmt(a.z)} · long-run level ${fmt(a.level_pct, 0)}% · ${a.n_events} relevant events in 24 h
+        ${a.source === "batch" ? " · from batch history" : ""}</span></div>
+      ${alertEvidenceHtml(a)}
+    </li>`;
+  }).join("") + (alerts.length > limit
+    ? `<li style="border:0"><button id="alerts-more">Show all ${alerts.length} alerts in window</button></li>`
+    : "");
+  for (const li of $("alerts").querySelectorAll("li.selectable")) {
+    li.addEventListener("click", e => {
+      if (e.target.closest("a")) return;
+      selectAlert(li.dataset.key, true);
+    });
+  }
+  const more = $("alerts-more");
+  if (more) more.onclick = () => { state.showAllAlerts = true; renderAlerts(alerts); };
 }
 
 function onAlert(a) {
