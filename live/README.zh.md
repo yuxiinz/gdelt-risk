@@ -2,6 +2,8 @@
 
 [English](README.md) · 中文（组内沟通用；正式文档以英文版为准）
 
+运行系统请按主 README 的「运行系统」一节（[README.zh.md](../README.zh.md)）操作；本文件说明 producer 和实时运行。
+
 ## producer.py
 
 每个 GDELT 15 分钟批次按以下顺序发布到 Kafka 的 `<prefix>.batches`（一个分区，保证总有序）：

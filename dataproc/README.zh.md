@@ -2,6 +2,8 @@
 
 [English](README.md) · 中文（组内沟通用；正式文档以英文版为准）
 
+运行系统请按主 README 的「运行系统」一节（[README.zh.md](../README.zh.md)）操作；本文件保留集群的细节和实测结果。
+
 依据 NYU 文档：[登录](https://services.rt.nyu.edu/docs/cloud/dataproc/intro/)、[数据上传](https://services.rt.nyu.edu/docs/cloud/dataproc/data_management/)、[Spark/YARN](https://services.rt.nyu.edu/docs/cloud/dataproc/computation/)。
 
 ## 集群情况（2026-12-03 环境检查）

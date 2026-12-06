@@ -8,6 +8,174 @@
 - 已实现的架构、规则、关键决策：[docs/design.md](docs/design.zh.md)
 - 红海切片实验的结果：[docs/findings_red_sea.md](docs/findings_red_sea.zh.md)
 
+## 运行系统
+
+运行平台所需的全部步骤都在这一节，按顺序做即可。系统分两半，在 MongoDB Atlas 交汇：
+
+- **集群（NYU Dataproc）**：下载 GDELT 历史，用 Spark 评分，把分数历史、alert、PortWatch 流量和实时状态快照发布到 Atlas。
+- **你的电脑**：加载这份快照，接上 GDELT 每 15 分钟的实时流（producer → Kafka → Spark Streaming → Redis / Atlas）；dashboard 读取 Redis 和 Atlas。
+
+| 你想要 | 做法 |
+| --- | --- |
+| 按部署方式跑完整系统 | 第 1 到 6 步 |
+| 只看或开发 dashboard，用 Atlas 里已有的数据 | 第 1、2 步，然后看下文「只跑 dashboard」 |
+| 不用集群和 Atlas，在一台电脑上跑完整链路 | 第 1 步，然后看下文「全部在一台电脑上」 |
+| 演示红海案例的实时回放 | 第 1 步，然后看下文「回放演示」 |
+
+### 第 1 步：你的电脑：工具与代码
+
+安装 Python 3.11（推荐 [uv](https://docs.astral.sh/uv/)）、Docker Desktop 和 Java 17（Spark 需要；Mac 上 `brew install openjdk@17`，然后用 `java -version` 检查）。然后：
+
+```bash
+git clone https://github.com/yuxiinz/gdelt-risk.git && cd gdelt-risk
+uv venv --python 3.11 .venv
+uv pip install --python .venv/bin/python -r requirements.txt
+```
+
+### 第 2 步：MongoDB Atlas：你自己的账号（每人一次）
+
+项目在 Atlas 上用一个免费的 M0 集群。接受项目邀请（从零开始的话就新建一个 M0 集群），然后在 Atlas 里：
+
+1. **Database Access** → Add New Database User：密码认证，角色选 "Read and write to any database"。每人建自己的用户。
+2. **Network Access** → Add IP Address → Add Current IP Address。换了网络要再加一次。
+3. **Connect** → Drivers：复制连接串 `mongodb+srv://<用户名>:<密码>@<集群地址>/`，填上你的用户名和密码。
+
+把它存进仓库根目录的 `.env`（已被 git 忽略）。不要提交，也不要发到聊天里。
+
+```bash
+echo "export RISK_MONGO='mongodb+srv://<用户名>:<密码>@<集群地址>/'" > .env && chmod 600 .env
+source .env && .venv/bin/python serving/check_mongo.py        # 连接，并在测试数据库里读写一次
+```
+
+### 第 3 步：集群：把历史发布到 Atlas
+
+一个人做即可，其他人通过 Atlas 共用结果。**如果 Atlas 里已经有数据，跳过这一步**（第 5 步打开 dashboard 就能看到）。
+
+1. 打开 master 节点的终端：用 NYU Google 账号登录 https://dataproc.hpc.nyu.edu/ssh（用户名 `<NetID>_nyu_edu`）。获取代码：
+   ```bash
+   git clone https://github.com/yuxiinz/gdelt-risk.git ~/gdelt-risk && cd ~/gdelt-risk
+   ```
+   之后更新用 `git pull`。第一次可以先检查集群（可选）：`dataproc/check_env.sh`，再跑 `dataproc/run_smoke.sh`（2 天数据的端到端运行，约 10 分钟）。
+2. 把一段时间发布到 Atlas。`START` 至少比 `END` 早 28 天（基线预热），`END` 必须是昨天或更早（UTC）：当天的 GDELT 还不完整。HDFS 里还没有的日期会先下载。
+   ```bash
+   python3 -m pip install --user pymongo dnspython                 # 只需一次
+   export RISK_MONGO='mongodb+srv://<用户名>:<密码>@<集群地址>/'      # 手动输入，不要存在共用的集群上
+   dataproc/run_publish.sh 2026-10-01 2026-12-02                   # 两个月约 16 分钟
+   ```
+   写入 Atlas 都从 master 节点发出。如果连不上 Atlas，把报告里打印的地址（"this node's address for Atlas Network Access"）加进 Network Access 再跑一次。报告在 `dataproc/publish_report.txt`。
+3. 可选，回测和 benchmark 需要：全量历史（约 6.5 小时、55 GB；中断后重跑同一条命令会补齐缺口），然后回测：
+   ```bash
+   nohup env SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_ingest.sh 2022-01-01 2026-12-03 > ~/ingest.log 2>&1 &
+   nohup env SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_backtest.sh 2022-01-01 2026-12-02 > ~/backtest.log 2>&1 &
+   ```
+
+### 第 4 步：你的电脑：启动实时层
+
+```bash
+source .env
+docker compose up -d              # Kafka、Redis 和本机 MongoDB，只监听 localhost
+./live/run_live.sh atlas
+```
+
+`atlas` 把 Atlas 里最新的快照载入 Redis，把集群用的配置写到 `live/run/config.yaml`，然后启动 producer、Spark Streaming scorer、archiver 和 watchdog。producer 先从快照结束处补到现在（每天约 96 个批次，几分钟），之后每来一批新的 GDELT 就发布一批。日志在 `live/run/*.log`。
+
+**同一个 Atlas 数据库同一时间只能有一个实时层在写。** 两台电脑会各自判断哪些迟到的 GDELT 文件算缺失，互相覆盖分数。想在另一台电脑上试第 4 步，先停掉正在跑的那个（`./live/run_live.sh stop`）。
+
+### 第 5 步：dashboard
+
+```bash
+source .env
+RISK_CONFIG=live/run/config.yaml .venv/bin/python -m uvicorn serving.api:app --port 8000
+```
+
+打开 http://localhost:8000。状态栏显示最新评分的批次；显示 "Stale" 说明 scorer 停了（见第 6 步）。
+
+### 第 6 步：日常运行
+
+```bash
+./live/run_live.sh stop                                           # 停止实时层
+source .env && docker compose up -d && ./live/run_live.sh resume  # 停止、重启电脑或 docker compose down 之后
+```
+
+- `resume` 保留 Redis 里的实时状态，从最后一个评分的批次接着跑，不需要集群。
+- scorer 停了（例如断网后），watchdog 会自动重启实时层。连续快速重启 5 次后放弃，并在 `live/run/watchdog.log` 写下 "giving up"；这时运行上面两条命令。
+- 只有集群重新发布之后（第 3 步），或 Redis 状态没了（`docker compose down -v`），才需要再跑 `./live/run_live.sh atlas`。
+
+### 只跑 dashboard
+
+用 Atlas 里已有的数据开发前端：做完第 1、2 步，然后
+
+```bash
+source .env
+RISK_CONFIG=live/config_live.yaml .venv/bin/python -m uvicorn serving.api:app --reload --port 8000
+```
+
+不需要 Docker、Kafka 和 Java。dashboard 是 `serving/static/index.html`，改完刷新浏览器即可（`--reload` 会在 Python 代码改动后重启 API）。没有 Redis 时，排名改用 Atlas 里的最新一个点，也收不到实时 alert 通知。
+
+### 全部在一台电脑上
+
+不用集群和 Atlas 的同一条链路：Spark 在本机对约一个月的历史评分（`live/config_live.yaml` 里的 `period`），生成快照，然后实时层接上真实的 GDELT 流，写入本机 MongoDB。需要先做第 1 步，内存约 16 GB。
+
+```bash
+docker compose up -d
+export RISK_CONFIG=live/config_live.yaml RISK_DATA=live/data
+.venv/bin/python slice_red_sea/fetch_filter.py events      # 回填这段时间的 GDELT 事件（每月约 1 GB）
+.venv/bin/python slice_red_sea/fetch_filter.py mentions
+.venv/bin/python common/portwatch.py                       # PortWatch 流量与中断标签
+unset RISK_CONFIG RISK_DATA
+./live/run_live.sh local                                    # 批处理 → 快照 → scorer + producer
+env -u RISK_MONGO RISK_CONFIG=live/config_live.yaml RISK_TRAFFIC=live/data/portwatch_daily.parquet \
+  .venv/bin/python -m uvicorn serving.api:app --port 8000   # http://localhost:8000
+./live/run_live.sh stop
+```
+
+- `local` 会先清空这台电脑的实时状态（Redis、`live/run` 目录、Kafka topic）。不要在跑第 4 步的那台电脑上运行。
+- 启动 dashboard 时保留 `env -u RISK_MONGO`，否则 API 会去读 Atlas，而不是本机 MongoDB。
+- 换时间段：修改 `live/config_live.yaml` 的 `period`。`start` 至少比 `end` 早 28 天，`end` 必须早于今天（UTC）。前 28 天是基线预热，之后才有 z 值和 alert。
+
+### 回放演示
+
+把红海案例当作实时流在本机 MongoDB 上回放：Spark 对 2023-12-10 之前的历史评分，然后 producer 从 2023-12-11 起每 0.5 秒回放一个 15 分钟批次。需要先做第 1 步。
+
+```bash
+.venv/bin/python slice_red_sea/fetch_filter.py events      # 案例数据，只需一次：约 15 分钟，流式下载约 10 GB，落盘约 500 MB
+.venv/bin/python slice_red_sea/fetch_filter.py mentions
+.venv/bin/python slice_red_sea/portwatch_labels.py
+docker compose up -d
+./serving/run_demo.sh
+env -u RISK_MONGO RISK_REDIS_PREFIX=demo: RISK_MONGO_DB=gdelt_risk_demo .venv/bin/python -m uvicorn serving.api:app --port 8000
+./serving/run_demo.sh stop
+```
+
+回放到 2023-12-15 18:45 UTC 时，Bab el-Mandeb 发出实时 alert，证据中有红海货船被也门方向发射的导弹击中的报道，比 PortWatch 流量开始下降早约 3.5 天。
+
+### 测试
+
+```bash
+.venv/bin/python -m pytest tests/test_spark_matches_pandas.py tests/test_streams.py \
+  tests/test_config.py tests/test_producer_wait.py -q                  # 不需要服务，约 4 分钟
+docker compose up -d
+.venv/bin/python -m pytest tests/ -q                                    # 加上实时 = 批处理、热启动、分数存储：约 45 分钟
+RUN_NETWORK_TESTS=1 .venv/bin/python -m pytest tests/test_ingest.py -q  # 下载真实的一天，约 40 秒
+```
+
+即使 `RISK_MONGO` 指向 Atlas，测试也始终只用本机 MongoDB。
+
+### 案例研究结果（离线）
+
+[docs/findings_red_sea.md](docs/findings_red_sea.zh.md) 里的红海结果，用「回放演示」中下载的案例数据：
+
+```bash
+.venv/bin/python slice_red_sea/score.py          # pandas 参考实现 → slice_red_sea/data/results/
+.venv/bin/python slice_red_sea/plot.py           # → slice_red_sea/figures/
+.venv/bin/python batch/score_spark.py --config slice_red_sea/config.yaml \
+  --events slice_red_sea/data/candidates/events --mentions slice_red_sea/data/candidates/mentions \
+  --counts slice_red_sea/data/counts/events --disruptions slice_red_sea/data/disruptions.csv \
+  --out slice_red_sea/data/spark
+```
+
+各部分的细节（运行系统不需要）：[dataproc/](dataproc/README.zh.md)（集群实测、两个月运行、benchmark）、[live/](live/README.zh.md)（producer）、[stream/](stream/README.zh.md)（scorer 状态）、[serving/](serving/README.zh.md)（API 接口）。
+
 ## 当前进度（2026-12-04）
 
 **最小端到端系统已在真实数据上跑通。** NYU Dataproc 集群下载 GDELT 并评分，再把分数历史和实时状态快照发布到 MongoDB Atlas；PC 加载这份快照后接上 GDELT 每 15 分钟的实时流，落后 GDELT 约 1 分钟。目前跑过的是两个地点：Bab el-Mandeb 海峡和苏伊士运河；平台的 10 个地点已经配置好，其中 8 个新地点的 gazetteer 还要建立。每一层都有逐点一致性测试。
@@ -76,93 +244,6 @@ benchmark/       扩展性与引擎对比的 benchmark（Spark、Dask、Hadoop S
 tools/           一次性的分析脚本与输入：PortWatch 地点筛选、GDACS 灾害下载
 docs/            设计、实验结论、原始提案
 ```
-
-## 复现
-
-### 0. 环境
-
-需要 Python 3.11（推荐 [uv](https://docs.astral.sh/uv/)）、Java 17、Docker。
-
-```bash
-uv venv --python 3.11 .venv
-uv pip install --python .venv/bin/python -r requirements.txt
-```
-
-### 1. 切片数据（约 15 分钟，流式下载约 10 GB，落盘约 500 MB）
-
-```bash
-.venv/bin/python slice_red_sea/fetch_filter.py events      # 2023-08-01 至 2024-03-31，只保留区域候选事件
-.venv/bin/python slice_red_sea/fetch_filter.py mentions    # 提到这些事件的报道
-.venv/bin/python slice_red_sea/portwatch_labels.py         # PortWatch 日度流量与中断标签
-```
-
-### 2. 批处理结果
-
-```bash
-.venv/bin/python slice_red_sea/score.py          # pandas 参考实现 → slice_red_sea/data/results/
-.venv/bin/python slice_red_sea/plot.py           # → slice_red_sea/figures/
-.venv/bin/python batch/score_spark.py --config slice_red_sea/config.yaml \
-  --events slice_red_sea/data/candidates/events --mentions slice_red_sea/data/candidates/mentions \
-  --counts slice_red_sea/data/counts/events --disruptions slice_red_sea/data/disruptions.csv \
-  --out slice_red_sea/data/spark
-```
-
-### 3. 测试
-
-```bash
-.venv/bin/python -m pytest tests/test_spark_matches_pandas.py tests/test_streams.py \
-  tests/test_config.py tests/test_producer_wait.py -q                  # 不需要服务，约 4 分钟
-docker compose up -d
-.venv/bin/python -m pytest tests/ -q                                    # 加上实时 = 批处理、热启动、分数存储：约 25 分钟
-RUN_NETWORK_TESTS=1 .venv/bin/python -m pytest tests/test_ingest.py -q  # 下载真实的一天，约 40 秒
-```
-
-即使 `RISK_MONGO` 指向 Atlas，测试也始终只用本机 MongoDB。
-
-### 4. 完整系统：集群 → Atlas → PC
-
-1. **Atlas**：建一个免费的 M0 集群和数据库用户；在 Network Access 里加入 PC 和 Dataproc master 的地址；用 `serving/check_mongo.py` 在两边各检查一次（见 [serving/README.md](serving/README.zh.md)）。
-2. **集群**（见 [dataproc/README.md](dataproc/README.zh.md) 第 4 步）：`dataproc/run_publish.sh <开始> <结束>` 下载这段时间，用 `live/config_live.yaml` 评分，再把历史、alert、PortWatch 流量和实时状态快照发布到 Atlas。
-3. **PC**（见 [live/README.md](live/README.zh.md)）：
-   ```bash
-   echo "export RISK_MONGO='mongodb+srv://USER:PASSWORD@<集群地址>/'" > .env && chmod 600 .env   # 只需一次；不会提交
-   source .env && docker compose up -d
-   ./live/run_live.sh atlas          # 加载快照，从快照结束处补跑，然后跟上实时流
-   RISK_CONFIG=live/run/config.yaml .venv/bin/python -m uvicorn serving.api:app --port 8000    # http://localhost:8000
-   ./live/run_live.sh stop           # 之后：./live/run_live.sh resume（不需要集群）
-   ```
-
-### 5. 回放演示（历史数据模拟实时流；本机 MongoDB）
-
-```bash
-docker compose up -d
-./serving/run_demo.sh            # 批处理到 2023-12-10 → 快照 → scorer → 从 12-11 起每批 0.5 秒回放
-env -u RISK_MONGO RISK_REDIS_PREFIX=demo: RISK_MONGO_DB=gdelt_risk_demo .venv/bin/python -m uvicorn serving.api:app --port 8000      # http://localhost:8000
-./serving/run_demo.sh stop
-```
-
-回放到 2023-12-15 18:45 UTC 时，Bab el-Mandeb 发出实时 alert，证据中有红海货船被也门方向发射的导弹击中的报道，比 PortWatch 流量开始下降早约 3.5 天。
-
-### 6. 不用集群接入真实 GDELT（本机 MongoDB）
-
-```bash
-docker compose up -d
-export RISK_CONFIG=live/config_live.yaml RISK_DATA=live/data
-.venv/bin/python slice_red_sea/fetch_filter.py events        # 回填 live/config_live.yaml 中的时间段（约一个月）
-.venv/bin/python slice_red_sea/fetch_filter.py mentions
-.venv/bin/python common/portwatch.py
-unset RISK_CONFIG RISK_DATA
-./live/run_live.sh local         # 批处理 → 快照 → scorer + producer，全部在本机
-env -u RISK_MONGO RISK_CONFIG=live/config_live.yaml RISK_TRAFFIC=live/data/portwatch_daily.parquet \
-  .venv/bin/python -m uvicorn serving.api:app --port 8001
-./live/run_live.sh stop
-```
-
-换时间段：修改 `live/config_live.yaml` 的 `period`，`start` 至少比 `end` 早 28 天。
-
-### 7. NYU Dataproc
-
-见 [dataproc/README.md](dataproc/README.zh.md)：环境检查 → 2 天端到端 → 两个月真实数据 → 全量历史 → 发布到 Atlas。代码通过 `git clone` 上集群。
 
 ## 数据来源
 

@@ -2,6 +2,8 @@
 
 English · [中文](README.zh.md)
 
+To run the system, follow [Running the system](../README.md#running-the-system) in the main README; this file explains the producer and the live run.
+
 ## producer.py
 
 Each GDELT 15-minute batch is published to the Kafka topic `<prefix>.batches` (one partition, so the order is total) in this order:

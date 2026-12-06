@@ -8,6 +8,174 @@ The platform turns the GDELT global news stream into an **early-warning risk sco
 - Architecture, rules and key decisions as built: [docs/design.md](docs/design.md)
 - Results of the Red Sea case study: [docs/findings_red_sea.md](docs/findings_red_sea.md)
 
+## Running the system
+
+Everything needed to run the platform is in this section, in order. The system has two halves that meet in MongoDB Atlas:
+
+- **Cluster (NYU Dataproc)**: downloads GDELT history, scores it with Spark and publishes the score history, alerts, PortWatch traffic and a snapshot of the live state to Atlas.
+- **Your PC**: loads that snapshot and follows the live 15-minute GDELT feed (producer → Kafka → Spark Streaming → Redis / Atlas); the dashboard reads Redis and Atlas.
+
+| You want to | Do |
+| --- | --- |
+| Run the whole system as deployed | Steps 1 to 6 |
+| Only see or work on the dashboard, on the data already in Atlas | Steps 1 and 2, then [Dashboard only](#dashboard-only) |
+| Run the whole pipeline on one machine, without the cluster or Atlas | Step 1, then [Everything on one machine](#everything-on-one-machine) |
+| Show the Red Sea case replayed as a live stream | Step 1, then [Replay demo](#replay-demo) |
+
+### Step 1. Your PC: tools and code
+
+Install Python 3.11 ([uv](https://docs.astral.sh/uv/) recommended), Docker Desktop and Java 17 (Spark needs it; on a Mac `brew install openjdk@17`, then check with `java -version`). Then:
+
+```bash
+git clone https://github.com/yuxiinz/gdelt-risk.git && cd gdelt-risk
+uv venv --python 3.11 .venv
+uv pip install --python .venv/bin/python -r requirements.txt
+```
+
+### Step 2. MongoDB Atlas: your own account (once per person)
+
+The project uses one free M0 cluster in Atlas. Accept the project invitation (or create an M0 cluster if you start from scratch), then in Atlas:
+
+1. **Database Access** → Add New Database User: password authentication, role "Read and write to any database". Each person creates their own user.
+2. **Network Access** → Add IP Address → Add Current IP Address. Do this again when your network changes.
+3. **Connect** → Drivers: copy the connection string `mongodb+srv://<user>:<password>@<cluster host>/` and fill in your user and password.
+
+Save it in `.env` in the repository root (git-ignored). Never commit it or post it in a chat.
+
+```bash
+echo "export RISK_MONGO='mongodb+srv://<user>:<password>@<cluster host>/'" > .env && chmod 600 .env
+source .env && .venv/bin/python serving/check_mongo.py        # connects, reads and writes a test database
+```
+
+### Step 3. Cluster: publish history to Atlas
+
+One person does this; everyone then shares the result through Atlas. **Skip this step if the data is already in Atlas** (Step 5 shows it).
+
+1. Open a terminal on the master node: sign in with your NYU Google account at https://dataproc.hpc.nyu.edu/ssh (user `<NetID>_nyu_edu`). Get the code:
+   ```bash
+   git clone https://github.com/yuxiinz/gdelt-risk.git ~/gdelt-risk && cd ~/gdelt-risk
+   ```
+   Later updates: `git pull`. A first-time check of the cluster (optional): `dataproc/check_env.sh`, then `dataproc/run_smoke.sh` (a 2-day end-to-end run, about 10 minutes).
+2. Publish a period to Atlas. `START` must be at least 28 days before `END` (the baseline warm-up), and `END` must be yesterday or earlier (UTC): today's GDELT is not complete yet. Days not yet in HDFS are downloaded first.
+   ```bash
+   python3 -m pip install --user pymongo dnspython                 # once
+   export RISK_MONGO='mongodb+srv://<user>:<password>@<cluster host>/'   # type it; do not save it on the shared cluster
+   dataproc/run_publish.sh 2026-10-01 2026-12-02                   # about 16 minutes for two months
+   ```
+   All writes to Atlas come from the master node. If the publish cannot reach Atlas, add the address the report prints ("this node's address for Atlas Network Access") to Network Access and run it again. The report is in `dataproc/publish_report.txt`.
+3. Optional, for the backtest and benchmarks: the full history (about 6.5 hours, 55 GB; re-running the same command fills any gaps), then the backtest:
+   ```bash
+   nohup env SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_ingest.sh 2022-01-01 2026-12-03 > ~/ingest.log 2>&1 &
+   nohup env SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_backtest.sh 2022-01-01 2026-12-02 > ~/backtest.log 2>&1 &
+   ```
+
+### Step 4. Your PC: start the live layer
+
+```bash
+source .env
+docker compose up -d              # Kafka, Redis and a local MongoDB, on localhost only
+./live/run_live.sh atlas
+```
+
+`atlas` loads the latest snapshot from Atlas into Redis, writes the cluster's config to `live/run/config.yaml`, then starts the producer, the Spark Streaming scorer, the archiver and a watchdog. The producer first catches up from the snapshot's end to now (about 96 batches per day, a few minutes), then publishes each new GDELT batch. Logs are in `live/run/*.log`.
+
+**Only one live layer may write to the same Atlas database at a time.** Two machines would each decide which late GDELT files are missing and overwrite each other's scores. To try Step 4 on another machine, stop the running one first (`./live/run_live.sh stop`).
+
+### Step 5. Dashboard
+
+```bash
+source .env
+RISK_CONFIG=live/run/config.yaml .venv/bin/python -m uvicorn serving.api:app --port 8000
+```
+
+Open http://localhost:8000. The status bar shows the latest scored batch; "Stale" means the scorer has stopped (Step 6).
+
+### Step 6. Day to day
+
+```bash
+./live/run_live.sh stop                                           # stop the live layer
+source .env && docker compose up -d && ./live/run_live.sh resume  # after a stop, a reboot or docker compose down
+```
+
+- `resume` keeps the live state in Redis and continues after the last scored batch; the cluster is not needed.
+- If the scorer stops (for example after a network outage), the watchdog restarts the live layer. After 5 quick restarts it gives up and writes "giving up" to `live/run/watchdog.log`; then run the two commands above.
+- Use `./live/run_live.sh atlas` again only after a new publish from the cluster (Step 3), or if the Redis state is gone (`docker compose down -v`).
+
+### Dashboard only
+
+For frontend work on the data already in Atlas: Steps 1 and 2, then
+
+```bash
+source .env
+RISK_CONFIG=live/config_live.yaml .venv/bin/python -m uvicorn serving.api:app --reload --port 8000
+```
+
+No Docker, Kafka or Java needed. The dashboard is `serving/static/index.html`; reload the browser after editing it (`--reload` restarts the API after Python changes). Without Redis the ranking falls back to the latest point in Atlas and live alert notifications do not arrive.
+
+### Everything on one machine
+
+The same pipeline without the cluster or Atlas: Spark scores about a month of history locally (`period` in `live/config_live.yaml`), takes the snapshot, then the live layer follows the real GDELT feed, writing to the local MongoDB. Needs Step 1 and about 16 GB of memory.
+
+```bash
+docker compose up -d
+export RISK_CONFIG=live/config_live.yaml RISK_DATA=live/data
+.venv/bin/python slice_red_sea/fetch_filter.py events      # backfill the period's GDELT events (about 1 GB per month)
+.venv/bin/python slice_red_sea/fetch_filter.py mentions
+.venv/bin/python common/portwatch.py                       # PortWatch traffic and disruption labels
+unset RISK_CONFIG RISK_DATA
+./live/run_live.sh local                                    # batch -> snapshot -> scorer + producer
+env -u RISK_MONGO RISK_CONFIG=live/config_live.yaml RISK_TRAFFIC=live/data/portwatch_daily.parquet \
+  .venv/bin/python -m uvicorn serving.api:app --port 8000   # http://localhost:8000
+./live/run_live.sh stop
+```
+
+- `local` first resets this machine's live state (Redis, the `live/run` directory, the Kafka topic). Do not run it on the machine that runs Step 4.
+- Keep `env -u RISK_MONGO` when starting the dashboard: otherwise the API reads Atlas instead of the local MongoDB.
+- Another period: edit `period` in `live/config_live.yaml`. `start` must be at least 28 days before `end`, and `end` must be before today (UTC). The first 28 days are the baseline warm-up, so z scores and alerts start after them.
+
+### Replay demo
+
+The Red Sea case study replayed as a live stream on the local MongoDB: Spark scores history up to 2023-12-10, then the producer replays from 2023-12-11 at 0.5 s per 15-minute batch. Needs Step 1.
+
+```bash
+.venv/bin/python slice_red_sea/fetch_filter.py events      # case-study data, once: about 15 minutes; streams about 10 GB, stores about 500 MB
+.venv/bin/python slice_red_sea/fetch_filter.py mentions
+.venv/bin/python slice_red_sea/portwatch_labels.py
+docker compose up -d
+./serving/run_demo.sh
+env -u RISK_MONGO RISK_REDIS_PREFIX=demo: RISK_MONGO_DB=gdelt_risk_demo .venv/bin/python -m uvicorn serving.api:app --port 8000
+./serving/run_demo.sh stop
+```
+
+When the replay reaches 2023-12-15 18:45 UTC, Bab el-Mandeb raises a live alert. Its evidence includes reports of a cargo ship in the Red Sea hit by a projectile launched from Yemen. The alert comes about 3.5 days before PortWatch traffic starts to fall.
+
+### Tests
+
+```bash
+.venv/bin/python -m pytest tests/test_spark_matches_pandas.py tests/test_streams.py \
+  tests/test_config.py tests/test_producer_wait.py -q                  # no services needed, about 4 min
+docker compose up -d
+.venv/bin/python -m pytest tests/ -q                                    # adds live vs batch, warm start, score store: about 45 min
+RUN_NETWORK_TESTS=1 .venv/bin/python -m pytest tests/test_ingest.py -q  # downloads one real day, about 40 s
+```
+
+The tests always use the local MongoDB, even when `RISK_MONGO` points at Atlas.
+
+### Case-study results (offline)
+
+The Red Sea results in [docs/findings_red_sea.md](docs/findings_red_sea.md), from the case-study data downloaded in [Replay demo](#replay-demo):
+
+```bash
+.venv/bin/python slice_red_sea/score.py          # pandas reference -> slice_red_sea/data/results/
+.venv/bin/python slice_red_sea/plot.py           # -> slice_red_sea/figures/
+.venv/bin/python batch/score_spark.py --config slice_red_sea/config.yaml \
+  --events slice_red_sea/data/candidates/events --mentions slice_red_sea/data/candidates/mentions \
+  --counts slice_red_sea/data/counts/events --disruptions slice_red_sea/data/disruptions.csv \
+  --out slice_red_sea/data/spark
+```
+
+Component details (not needed to run the system): [dataproc/](dataproc/README.md) (cluster measurements, month runs, benchmarks), [live/](live/README.md) (producer), [stream/](stream/README.md) (scorer state), [serving/](serving/README.md) (API endpoints).
+
 ## Status (2026-12-04)
 
 **The minimal end-to-end system runs on real data.** The NYU Dataproc cluster downloads and scores GDELT, then publishes the score history and a snapshot of the live state to MongoDB Atlas. A PC loads that snapshot and continues on the live 15-minute GDELT feed, about one minute behind GDELT. The run so far covered two locations, the Bab el-Mandeb Strait and the Suez Canal; the platform's 10 locations are now configured, with the gazetteer for the 8 new ones still to build. Every layer is covered by point-by-point consistency tests.
@@ -77,93 +245,6 @@ benchmark/       Scaling and engine-comparison benchmarks (Spark, Dask, Hadoop S
 tools/           One-off analyses and inputs: PortWatch location screening, GDACS hazard download
 docs/            Design, findings, original proposal
 ```
-
-## Reproducing the results
-
-### 0. Environment
-
-Requires Python 3.11 ([uv](https://docs.astral.sh/uv/) recommended), Java 17 and Docker.
-
-```bash
-uv venv --python 3.11 .venv
-uv pip install --python .venv/bin/python -r requirements.txt
-```
-
-### 1. Case-study data (about 15 minutes; streams about 10 GB and stores about 500 MB)
-
-```bash
-.venv/bin/python slice_red_sea/fetch_filter.py events      # 2023-08-01 to 2024-03-31; keeps only regional candidates
-.venv/bin/python slice_red_sea/fetch_filter.py mentions    # articles mentioning those events
-.venv/bin/python slice_red_sea/portwatch_labels.py         # PortWatch daily traffic and disruption labels
-```
-
-### 2. Batch results
-
-```bash
-.venv/bin/python slice_red_sea/score.py          # pandas reference -> slice_red_sea/data/results/
-.venv/bin/python slice_red_sea/plot.py           # -> slice_red_sea/figures/
-.venv/bin/python batch/score_spark.py --config slice_red_sea/config.yaml \
-  --events slice_red_sea/data/candidates/events --mentions slice_red_sea/data/candidates/mentions \
-  --counts slice_red_sea/data/counts/events --disruptions slice_red_sea/data/disruptions.csv \
-  --out slice_red_sea/data/spark
-```
-
-### 3. Tests
-
-```bash
-.venv/bin/python -m pytest tests/test_spark_matches_pandas.py tests/test_streams.py \
-  tests/test_config.py tests/test_producer_wait.py -q                  # no services needed, about 4 min
-docker compose up -d
-.venv/bin/python -m pytest tests/ -q                                    # adds live vs batch, warm start, score store: about 25 min
-RUN_NETWORK_TESTS=1 .venv/bin/python -m pytest tests/test_ingest.py -q  # downloads one real day, about 40 s
-```
-
-The tests always use the local MongoDB, even when `RISK_MONGO` points at Atlas.
-
-### 4. The full system: cluster → Atlas → PC
-
-1. **Atlas**: create a free M0 cluster and a database user. Add the PC's address and the Dataproc master's address to Network Access. Check both with `serving/check_mongo.py` ([serving/README.md](serving/README.md)).
-2. **Cluster** ([dataproc/README.md](dataproc/README.md), step 4): `dataproc/run_publish.sh <start> <end>` downloads the period, scores it with `live/config_live.yaml`, and publishes the history, alerts, PortWatch traffic and the live-state snapshot to Atlas.
-3. **PC** ([live/README.md](live/README.md)):
-   ```bash
-   echo "export RISK_MONGO='mongodb+srv://USER:PASSWORD@<cluster host>/'" > .env && chmod 600 .env   # once; git-ignored
-   source .env && docker compose up -d
-   ./live/run_live.sh atlas          # load the snapshot, catch up from its end, then follow the live feed
-   RISK_CONFIG=live/run/config.yaml .venv/bin/python -m uvicorn serving.api:app --port 8000    # http://localhost:8000
-   ./live/run_live.sh stop           # later: ./live/run_live.sh resume (no cluster needed)
-   ```
-
-### 5. Replay demo (history replayed as a live stream; local MongoDB)
-
-```bash
-docker compose up -d
-./serving/run_demo.sh            # batch to 2023-12-10 -> snapshot -> scorer -> replay from 12-11 at 0.5 s per batch
-env -u RISK_MONGO RISK_REDIS_PREFIX=demo: RISK_MONGO_DB=gdelt_risk_demo .venv/bin/python -m uvicorn serving.api:app --port 8000      # http://localhost:8000
-./serving/run_demo.sh stop
-```
-
-When the replay reaches 2023-12-15 18:45 UTC, Bab el-Mandeb raises a live alert. Its evidence includes reports of a cargo ship in the Red Sea hit by a projectile launched from Yemen. The alert comes about 3.5 days before PortWatch traffic starts to fall.
-
-### 6. Live GDELT feed without the cluster (local MongoDB)
-
-```bash
-docker compose up -d
-export RISK_CONFIG=live/config_live.yaml RISK_DATA=live/data
-.venv/bin/python slice_red_sea/fetch_filter.py events        # backfill the period in live/config_live.yaml (about a month)
-.venv/bin/python slice_red_sea/fetch_filter.py mentions
-.venv/bin/python common/portwatch.py
-unset RISK_CONFIG RISK_DATA
-./live/run_live.sh local         # batch -> snapshot -> scorer + producer, all on this machine
-env -u RISK_MONGO RISK_CONFIG=live/config_live.yaml RISK_TRAFFIC=live/data/portwatch_daily.parquet \
-  .venv/bin/python -m uvicorn serving.api:app --port 8001
-./live/run_live.sh stop
-```
-
-To use another period, edit `period` in `live/config_live.yaml`; `start` must be at least 28 days before `end`.
-
-### 7. NYU Dataproc
-
-See [dataproc/README.md](dataproc/README.md): environment check → 2-day end-to-end run → two months of real data → full history → publish to Atlas. The code reaches the cluster with `git clone`.
 
 ## Data sources
 

@@ -2,7 +2,7 @@
 
 [English](findings_red_sea.md) · 中文（组内沟通用；正式文档以英文版为准）
 
-验证的问题：**GDELT 风险分数是否领先 PortWatch 流量下降？** 一个地点（Bab el-Mandeb 海峡，另加苏伊士运河作对照），2023-08-01 至 2024-03-31。复现方法见 [README](../README.zh.md#复现)。
+验证的问题：**GDELT 风险分数是否领先 PortWatch 流量下降？** 一个地点（Bab el-Mandeb 海峡，另加苏伊士运河作对照），2023-08-01 至 2024-03-31。复现方法见 [README](../README.zh.md) 的「案例研究结果（离线）」。
 
 ![Bab el-Mandeb](../slice_red_sea/figures/bab_el_mandeb.png)
 

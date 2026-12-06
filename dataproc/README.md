@@ -2,6 +2,8 @@
 
 English · [中文](README.zh.md)
 
+To run the system, follow [Running the system](../README.md#running-the-system) in the main README; this file keeps the cluster details and measurements.
+
 Based on NYU's documentation: [access](https://services.rt.nyu.edu/docs/cloud/dataproc/intro/), [data transfer](https://services.rt.nyu.edu/docs/cloud/dataproc/data_management/), [Spark / YARN](https://services.rt.nyu.edu/docs/cloud/dataproc/computation/).
 
 ## The cluster (environment check, 2026-12-03)

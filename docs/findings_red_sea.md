@@ -2,7 +2,7 @@
 
 English · [中文](findings_red_sea.zh.md)
 
-The question: **does the GDELT risk score rise before PortWatch traffic falls?** The study covers one location, the Bab el-Mandeb Strait, with the Suez Canal as a control, from 2023-08-01 to 2024-03-31. To reproduce, see the [README](../README.md#reproducing-the-results).
+The question: **does the GDELT risk score rise before PortWatch traffic falls?** The study covers one location, the Bab el-Mandeb Strait, with the Suez Canal as a control, from 2023-08-01 to 2024-03-31. To reproduce, see the [README](../README.md#case-study-results-offline).
 
 ![Bab el-Mandeb](../slice_red_sea/figures/bab_el_mandeb.png)
 
