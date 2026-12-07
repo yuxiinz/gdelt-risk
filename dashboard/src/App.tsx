@@ -727,7 +727,9 @@ function DashboardApp(): ReactElement {
                 setView((prev) => ({ ...prev, hoverT: t }));
               }}
               onSelectAlert={(key) => {
-                selectAlert(key, false);
+                // Use centerIfOffscreen=true so chart ▲ clicks always select
+                // (false toggles off on a second click, which felt like "not clickable").
+                selectAlert(key, true);
               }}
               onViewRangeChange={handlePan}
             />

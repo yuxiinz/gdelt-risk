@@ -26,12 +26,12 @@ import {
   SNAP_MS,
 } from "../state/dashboard.ts";
 
-/** Risk-z plot height (legacy `#c-z`). */
-const Z_HEIGHT = 170;
+/** Risk-z plot height (legacy `#c-z`); extra px for DateAxis label band. */
+const Z_HEIGHT = 196;
 /** Long-run level plot height (legacy `#c-level`). */
-const LEVEL_HEIGHT = 110;
+const LEVEL_HEIGHT = 136;
 /** PortWatch plot height (legacy `#c-traffic`). */
-const TRAFFIC_HEIGHT = 130;
+const TRAFFIC_HEIGHT = 156;
 /** Clip extreme z values for axis scaling (parity with index.html). */
 const Z_CLIP = 30;
 
@@ -307,7 +307,8 @@ function createLineChart(
       paddingLeft: 0,
       paddingRight: 8,
       paddingTop: 4,
-      paddingBottom: 4,
+      // Small chart padding; DateAxis `height` owns the label band (not this).
+      paddingBottom: 8,
       layout: root.verticalLayout,
     }),
   );
@@ -319,6 +320,8 @@ function createLineChart(
   xRenderer.labels.template.setAll({
     fontSize: 10,
     fill: cssToColor(opts.theme.ink3),
+    paddingTop: 2,
+    paddingBottom: 4,
   });
   xRenderer.grid.template.setAll({
     stroke: cssToColor(opts.theme.grid),
@@ -332,6 +335,9 @@ function createLineChart(
       tooltip: am5.Tooltip.new(root, {}),
       strictMinMax: true,
       maxDeviation: 0,
+      // Fixed axis band so date labels fit inside the chart (paddingBottom alone
+      // only added empty space below the axis; bottomAxesH stayed ~17px).
+      height: 36,
     }),
   );
 
@@ -541,6 +547,26 @@ function createLineChart(
           const selected = isAlertMarkerPoint(context) ? context.selected : false;
           const size = selected ? 12 : 10;
           const activeColors = alertColorsRef.current;
+          const markerKey = isAlertMarkerPoint(context) ? context.key : null;
+          const markerLabel = isAlertMarkerPoint(context) ? context.label : "Alert";
+          const alertTooltip = am5.Tooltip.new(root, {
+            getFillFromSprite: false,
+            getStrokeFromSprite: false,
+            autoTextColor: false,
+            keepTargetHover: true,
+            pointerOrientation: "vertical",
+            labelText: markerLabel,
+          });
+          alertTooltip.get("background")?.setAll({
+            fill: activeColors?.critical ?? cssToColor("#d03b3b"),
+            fillOpacity: 0.95,
+            strokeOpacity: 0,
+          });
+          alertTooltip.label.setAll({
+            fill: am5.color(0xffffff),
+            fontSize: 11,
+            interactive: true,
+          });
           const triangle = am5.Triangle.new(root, {
             width: size,
             height: selected ? 10 : 8,
@@ -550,17 +576,38 @@ function createLineChart(
             centerX: am5.p50,
             centerY: am5.p50,
             cursorOverStyle: "pointer",
-            tooltipText: "{label}",
+            tooltip: alertTooltip,
           });
-          triangle.events.on("click", (ev) => {
-            const item = ev.target.dataItem;
-            if (!item) {
-              return;
+          /**
+           * Select the alert for this bullet (triangle or interactive tooltip).
+           */
+          function selectFromMarker(): void {
+            if (markerKey) {
+              alertSelectRef.current?.(markerKey);
             }
-            const ctx = item.dataContext;
-            if (isAlertMarkerPoint(ctx)) {
-              alertSelectRef.current?.(ctx.key);
+          }
+          triangle.events.on("pointerdown", (ev) => {
+            // Keep React chart-pan from treating this as a pan start.
+            // AmCharts `IPointerEvent` is PointerEvent | MouseEvent | Touch;
+            // only DOM Events expose stopPropagation (Touch does not).
+            const nativeEvent = ev.originalEvent;
+            if (
+              nativeEvent !== null &&
+              typeof nativeEvent === "object" &&
+              "stopPropagation" in nativeEvent &&
+              typeof nativeEvent.stopPropagation === "function"
+            ) {
+              nativeEvent.stopPropagation();
             }
+          });
+          triangle.events.on("click", () => {
+            selectFromMarker();
+          });
+          alertTooltip.events.on("click", () => {
+            selectFromMarker();
+          });
+          alertTooltip.label.events.on("click", () => {
+            selectFromMarker();
           });
           return am5.Bullet.new(root, {
             locationY: 0,
@@ -937,7 +984,8 @@ export function SeriesCharts({
       moved: false,
       pending: null,
     };
-    event.currentTarget.setPointerCapture(event.pointerId);
+    // Do not setPointerCapture here — capturing on pointerdown stole AmCharts
+    // bullet clicks (triangle never received click / selectAlert).
   }
 
   function handlePointerMove(event: ReactPointerEvent<HTMLDivElement>): void {
@@ -948,6 +996,10 @@ export function SeriesCharts({
     const dx = event.clientX - drag.x0;
     if (!drag.moved && Math.abs(dx) < 5) {
       return;
+    }
+    if (!drag.moved) {
+      // Capture only after the gesture becomes a pan.
+      event.currentTarget.setPointerCapture(event.pointerId);
     }
     drag.moved = true;
     const shift = -(dx / Math.max(drag.width, 1)) * (drag.endT - drag.startT);
