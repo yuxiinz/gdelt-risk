@@ -166,7 +166,7 @@ function buildPointData(
 
 /**
  * AmCharts MapChart: worldLow basemap + risk-sized dots; pulse currently on all
- * locations (alert-only gate commented out for easy revert).
+ * locations.
  * Chart modules are dynamic-imported; root is disposed on unmount.
  */
 export function RiskMap({
@@ -293,42 +293,6 @@ export function RiskMap({
             cursorOverStyle: "pointer",
           });
 
-          // OLD: pulse only when alert_24h — restore by uncommenting this
-          // block and deleting the always-on pulse below.
-          // if (ctx.alert_24h) {
-          //   container.children.push(
-          //     am5.Circle.new(bulletRoot, {
-          //       radius: 6,
-          //       fillOpacity: 0,
-          //       stroke: am5.color(CRITICAL_HEX),
-          //       strokeWidth: 1.6,
-          //       strokeOpacity: 0.9,
-          //       // loops: 0 = forever in AmCharts animation settings
-          //       animations: [
-          //         {
-          //           key: "radius",
-          //           from: 6,
-          //           to: 22,
-          //           duration: 2000,
-          //           easing: "cubic",
-          //           ease: "out",
-          //           loops: 0,
-          //         },
-          //         {
-          //           key: "strokeOpacity",
-          //           from: 0.9,
-          //           to: 0,
-          //           duration: 2000,
-          //           easing: "cubic",
-          //           ease: "out",
-          //           loops: 0,
-          //         },
-          //       ],
-          //     }),
-          //   );
-          // }
-
-          // NEW: pulse every location all the time.
           container.children.push(
             am5.Circle.new(bulletRoot, {
               radius: 6,
