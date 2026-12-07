@@ -1,5 +1,7 @@
 import {
+  lazy,
   startTransition,
+  Suspense,
   useEffect,
   useEffectEvent,
   useMemo,
@@ -33,10 +35,16 @@ import { Filters } from "./components/Filters.tsx";
 import { MetricTiles, type MetricTile } from "./components/MetricTiles.tsx";
 import { RankingTable } from "./components/RankingTable.tsx";
 import { RiskMap } from "./components/RiskMap.tsx";
-import { SeriesCharts } from "./components/SeriesCharts.tsx";
 import { StatusBar } from "./components/StatusBar.tsx";
 import { Timeline } from "./components/Timeline.tsx";
 import { Toast } from "./components/Toast.tsx";
+
+/** Lazy so AmCharts XY stays out of the main entry chunk (map already dynamic-imports). */
+const SeriesCharts = lazy(() =>
+  import("./components/SeriesCharts.tsx").then((mod) => ({
+    default: mod.SeriesCharts,
+  })),
+);
 import {
   alertKey,
   computeOverviewRange,
@@ -725,29 +733,37 @@ function DashboardApp(): ReactElement {
           <MetricTiles tiles={tiles} />
 
           <ChartErrorBoundary label="Series charts">
-            <SeriesCharts
-              points={chartPts}
-              trafficPoints={trafficPts}
-              alertsInView={allAlerts}
-              viewRange={view.viewRange}
-              fullRange={view.fullRange}
-              resolution={String(chartRes)}
-              alertZ={meta.alert_z}
-              signal={filters.signal}
-              location={locationMeta}
-              selectedAlertKey={view.selectedAlertKey}
-              hoverT={view.hoverT}
-              onHover={(t) => {
-                setView((prev) => ({ ...prev, hoverT: t }));
-              }}
-              onSelectAlert={(key) => {
-                // Use centerIfOffscreen=true so chart ▲ clicks always select
-                // (false toggles off on a second click, which felt like "not clickable").
-                selectAlert(key, true);
-              }}
-              onViewRangeChange={handlePan}
-              seriesLoading={seriesLoading}
-            />
+            <Suspense
+              fallback={
+                <p className="series-loading" role="status" aria-live="polite">
+                  Loading series…
+                </p>
+              }
+            >
+              <SeriesCharts
+                points={chartPts}
+                trafficPoints={trafficPts}
+                alertsInView={allAlerts}
+                viewRange={view.viewRange}
+                fullRange={view.fullRange}
+                resolution={String(chartRes)}
+                alertZ={meta.alert_z}
+                signal={filters.signal}
+                location={locationMeta}
+                selectedAlertKey={view.selectedAlertKey}
+                hoverT={view.hoverT}
+                onHover={(t) => {
+                  setView((prev) => ({ ...prev, hoverT: t }));
+                }}
+                onSelectAlert={(key) => {
+                  // Use centerIfOffscreen=true so chart ▲ clicks always select
+                  // (false toggles off on a second click, which felt like "not clickable").
+                  selectAlert(key, true);
+                }}
+                onViewRangeChange={handlePan}
+                seriesLoading={seriesLoading}
+              />
+            </Suspense>
           </ChartErrorBoundary>
 
           <AlertsPanel

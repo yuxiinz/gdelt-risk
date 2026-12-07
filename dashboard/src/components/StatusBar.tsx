@@ -50,15 +50,9 @@ export function StatusBar({ status, loading, errorMessage }: StatusBarProps): Re
       </span>
       {ageText != null ? (
         <span>
-          {stale ? (
-            <>
-              Stale · updated <b>{ageText} ago</b>
-            </>
-          ) : (
-            <>
-              Updated <b>{ageText} ago</b>
-            </>
-          )}
+          <>
+            Updated <b>{ageText} ago</b>
+          </>
         </span>
       ) : null}
       {status.lag_seconds != null ? (
