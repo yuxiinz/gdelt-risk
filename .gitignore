@@ -6,6 +6,9 @@ __pycache__/
 .DS_Store
 .claude/
 
+# Dashboard (Vite) — keep built serving/static tracked; ignore Node deps only
+dashboard/node_modules/
+
 # Data and run state (all reproducible; see README "复现")
 slice_red_sea/data/*
 # PortWatch disruption labels: tiny, and the cluster scripts need them

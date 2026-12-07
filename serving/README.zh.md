@@ -21,14 +21,23 @@
 | `GET /api/series?location=&variant=&signal=&days=` 或 `&start=&end=` | 最近 `days` 天（`0` 表示全部历史）或两个日期之间的分数序列；30 天以内为 15 分钟粒度，更长时取每小时、每 6 小时或每天的最大值（见 `resolution`） |
 | `GET /api/traffic?location=&days=&start=&end=` | 同一时间窗口的 PortWatch 日数据 |
 | `GET /api/alerts?location=&variant=&signal=&limit=` | alert 及证据 |
+| `GET /api/alert_news?location=&time=&variant=&signal=` | 单条 alert 的新闻 / 证据链接（补全缺失样例 URL；可能标记为 approximate） |
 | `GET /api/stream` | SSE：每条新 alert 推送一次 |
 
-**dashboard**（`static/index.html`）：
+**dashboard**（`../dashboard/` 下的 Vite + React + AmCharts SPA；构建产物在 `static/`）：
+
+```bash
+cd dashboard && npm install && npm run build
+```
+
+然后按上文启动 uvicorn。`npm run build` 会替换 `serving/static/`（`base: /static/`）。热更新可在 API 跑在 `:8000` 时，在 `dashboard/` 里执行 `npm run dev`（Vite 代理 `/api`）。
+
+界面：
 - 顶部状态栏；
-- 时间窗口：3、14、30、120 天，全部历史，或任意起止日期；
-- 地点排名；
-- 三张共享时间轴的图（z、长期水平、PortWatch 流量），鼠标悬停时十字线同步；
-- alert 列表及证据：CAMEO 类别、actor、贡献值、样例链接；
+- 时间窗口：3、14、30、120 天，全部历史，或任意起止日期（使用天数预设时，From / To 会镜像当前可见窗口）；
+- 可排序的地点排名表，以及 AmCharts 世界地图（各地点持续脉冲；排名仍显示 `alert_24h`）；
+- 三张共享时间轴的 AmCharts XY 图（z、长期水平、PortWatch 流量）：十字线同步、标题旁 `?` 说明、拖拽平移、滚轮缩放、Shift+滚轮平移；序列图懒加载，AmCharts XY 不在主 JS 包内；
+- alert 列表及证据：CAMEO 类别、actor、贡献值、样例链接（缺 URL 时懒加载 `/api/alert_news`）；
 - 新 alert 弹出提示。
 
 浅色、深色模式和手机宽度都检查过。

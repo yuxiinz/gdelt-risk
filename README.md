@@ -103,14 +103,14 @@ source .env && docker compose up -d && ./live/run_live.sh resume  # after a stop
 
 ### Dashboard only
 
-For frontend work on the data already in Atlas: Steps 1 and 2, then
+For frontend work on the data already in Atlas: Steps 1 and 2, then edit under `dashboard/`, run `npm install && npm run build` (writes into `serving/static/`), then:
 
 ```bash
 source .env
 RISK_CONFIG=live/config_live.yaml .venv/bin/python -m uvicorn serving.api:app --reload --port 8000
 ```
 
-No Docker, Kafka or Java needed. The dashboard is `serving/static/index.html`; reload the browser after editing it (`--reload` restarts the API after Python changes). Without Redis the ranking falls back to the latest point in Atlas and live alert notifications do not arrive.
+No Docker, Kafka or Java needed. The SPA lives in `dashboard/` (Vite + React + AmCharts); `npm run build` replaces `serving/static/` so uvicorn can serve it without Node. For hot reload while coding, run `npm run dev` in `dashboard/` (proxies `/api` to `:8000`) with the API up. Without Redis the ranking falls back to the latest point in Atlas and live alert notifications do not arrive.
 
 ### Everything on one machine
 

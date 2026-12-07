@@ -21,14 +21,23 @@ Connections are set through environment variables: `RISK_CONFIG`, `RISK_REDIS`, 
 | `GET /api/series?location=&variant=&signal=&days=` or `&start=&end=` | Score series for the last `days` days (`0` = all history) or between two dates; 15-minute points up to 30 days, longer windows bucketed to the maximum per hour, 6 hours or day (`resolution`) |
 | `GET /api/traffic?location=&days=&start=&end=` | PortWatch daily traffic for the same window |
 | `GET /api/alerts?location=&variant=&signal=&limit=` | Alerts with evidence |
+| `GET /api/alert_news?location=&time=&variant=&signal=` | News / evidence links for one alert (fills missing sample URLs; may mark approximate) |
 | `GET /api/stream` | Server-sent events: one message per new alert |
 
-**Dashboard** (`static/index.html`):
+**Dashboard** (Vite + React + AmCharts SPA in `../dashboard/`; build output in `static/`):
+
+```bash
+cd dashboard && npm install && npm run build
+```
+
+Then start uvicorn as above. `npm run build` replaces `serving/static/` (`base: /static/`). For hot reload, run `npm run dev` in `dashboard/` with the API on `:8000` (Vite proxies `/api`).
+
+UI:
 - a status bar;
-- a time window: 3, 14, 30 or 120 days, all history, or any From / To dates;
-- the location ranking;
-- three charts on a shared time axis (z, long-run level, PortWatch traffic) with a synchronised crosshair;
-- the alert list with evidence: CAMEO category, actors, contribution, sample links;
+- a time window: 3, 14, 30 or 120 days, all history, or any From / To dates (date inputs mirror the visible window when a day preset is active);
+- a sortable location ranking table and an AmCharts world map (all locations pulse; ranking still shows `alert_24h`);
+- three AmCharts XY charts on a shared time axis (z, long-run level, PortWatch traffic): synchronised crosshair, `?` help tips, drag to pan, scroll to zoom, shift+scroll to pan; series charts load lazily so AmCharts XY is not in the main JS chunk;
+- the alert list with evidence: CAMEO category, actors, contribution, sample links (lazy `/api/alert_news` when URLs are missing);
 - a notification for each new alert.
 
 Checked in light mode, dark mode and at phone width.
