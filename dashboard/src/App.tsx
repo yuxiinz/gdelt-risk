@@ -361,14 +361,14 @@ function DashboardApp(): ReactElement {
     ? view.viewRange
     : chartPts.length > 0
       ? ([
-          chartPts[0]?.t ?? 0,
-          Math.max(
-            chartPts[chartPts.length - 1]?.t ?? 0,
-            Date.parse(
-              (detail.data?.series.latest ?? chartPts[chartPts.length - 1])?.time ?? "",
-            ),
-          ) + 9e5,
-        ] as const)
+        chartPts[0]?.t ?? 0,
+        Math.max(
+          chartPts[chartPts.length - 1]?.t ?? 0,
+          Date.parse(
+            (detail.data?.series.latest ?? chartPts[chartPts.length - 1])?.time ?? "",
+          ),
+        ) + 9e5,
+      ] as const)
       : null;
 
   const alertsInView = useMemo(() => {
@@ -402,18 +402,18 @@ function DashboardApp(): ReactElement {
     chartPts.length === 0 && ovPts.length === 0
       ? null
       : buildTiles({
-          liveEdge,
-          alertZ: meta?.alert_z ?? 3,
-          tileRef,
-          alertsInView,
-        });
+        liveEdge,
+        alertZ: meta?.alert_z ?? 3,
+        tileRef,
+        alertsInView,
+      });
 
   const selectedAlert: Alert | null =
     view.selectedAlertKey == null
       ? null
       : ([...allAlerts, ...(detail.data?.alerts ?? [])].find(
-          (alert) => alertKey(alert) === view.selectedAlertKey,
-        ) ?? null);
+        (alert) => alertKey(alert) === view.selectedAlertKey,
+      ) ?? null);
 
   const needsNews =
     selectedAlert != null && !hasEvidenceUrls(selectedAlert);
@@ -442,10 +442,6 @@ function DashboardApp(): ReactElement {
 
   const activePreset =
     filters.from || filters.to ? null : filters.days;
-
-  const rankNote = meta
-    ? `Ranked by z of the ${(SIGNAL_LABEL[meta.primary.signal] ?? meta.primary.signal).toLowerCase()} signal, ${(VARIANT_LABEL[meta.primary.loc_variant] ?? meta.primary.loc_variant).toLowerCase()}. Rules ${meta.rules_version}.`
-    : "";
 
   /**
    * Pan / zoom the view window; optionally debounce the detail fetch key.
@@ -551,21 +547,21 @@ function DashboardApp(): ReactElement {
     void mutateLiveData({
       overview:
         alert.location_id === filters.loc &&
-        filters.loc &&
-        filters.variant &&
-        filters.signal
+          filters.loc &&
+          filters.variant &&
+          filters.signal
           ? { loc: filters.loc, variant: filters.variant, signal: filters.signal }
           : undefined,
       detail:
         alert.location_id === filters.loc
           ? {
-              loc: filters.loc,
-              variant: filters.variant,
-              signal: filters.signal,
-              days: fetchWindow.days,
-              from: fetchWindow.from,
-              to: fetchWindow.to,
-            }
+            loc: filters.loc,
+            variant: filters.variant,
+            signal: filters.signal,
+            days: fetchWindow.days,
+            from: fetchWindow.from,
+            to: fetchWindow.to,
+          }
           : undefined,
     });
   });
@@ -659,7 +655,6 @@ function DashboardApp(): ReactElement {
         <RankingTable
           rows={ranking}
           selectedLoc={filters.loc}
-          note={rankNote}
           onSelect={selectLocation}
         />
 

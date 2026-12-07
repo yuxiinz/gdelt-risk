@@ -1,25 +1,118 @@
-import type { KeyboardEvent, ReactElement } from "react";
+import { useState, type KeyboardEvent, type ReactElement } from "react";
 import type { RankingRow } from "../api/types.ts";
 import { fmt } from "../state/dashboard.ts";
 
 export type RankingTableProps = {
   rows: RankingRow[];
   selectedLoc: string | null;
-  /** Footnote under the table (primary signal / rules version). */
-  note: string;
   onSelect: (locationId: string) => void;
 };
 
+/** Sortable ranking columns (API default is z descending). */
+type SortKey = "name" | "z" | "level_pct" | "status";
+type SortDir = "asc" | "desc";
+
+type SortState = {
+  key: SortKey;
+  dir: SortDir;
+};
+
+/**
+ * Compare nullable numbers; nulls always sort last regardless of direction.
+ */
+function compareNullableNumber(
+  a: number | null,
+  b: number | null,
+  dir: SortDir,
+): number {
+  if (a == null && b == null) {
+    return 0;
+  }
+  if (a == null) {
+    return 1;
+  }
+  if (b == null) {
+    return -1;
+  }
+  return dir === "asc" ? a - b : b - a;
+}
+
+/**
+ * Sort ranking rows by the active column (stable secondary key: name).
+ */
+function sortRows(rows: ReadonlyArray<RankingRow>, sort: SortState): RankingRow[] {
+  const copy = [...rows];
+  copy.sort((left, right) => {
+    let primary = 0;
+    switch (sort.key) {
+      case "name":
+        primary =
+          sort.dir === "asc"
+            ? left.name.localeCompare(right.name)
+            : right.name.localeCompare(left.name);
+        break;
+      case "z":
+        primary = compareNullableNumber(left.z, right.z, sort.dir);
+        break;
+      case "level_pct":
+        primary = compareNullableNumber(left.level_pct, right.level_pct, sort.dir);
+        break;
+      case "status": {
+        const leftAlert = left.alert_24h ? 1 : 0;
+        const rightAlert = right.alert_24h ? 1 : 0;
+        primary =
+          sort.dir === "asc" ? leftAlert - rightAlert : rightAlert - leftAlert;
+        break;
+      }
+      default: {
+        const _exhaustive: never = sort.key;
+        return _exhaustive;
+      }
+    }
+    if (primary !== 0) {
+      return primary;
+    }
+    return left.name.localeCompare(right.name);
+  });
+  return copy;
+}
+
+/**
+ * Accessible sort indicator for the active column.
+ */
+function sortMark(active: boolean, dir: SortDir): string {
+  if (!active) {
+    return "";
+  }
+  return dir === "asc" ? " ↑" : " ↓";
+}
+
 /**
  * Ranked locations table with z, long-run level bar, and alert badge.
- * Parity with `renderRanking` in serving/static/index.html.
+ * Column headers toggle ascending / descending sort.
  */
 export function RankingTable({
   rows,
   selectedLoc,
-  note,
   onSelect,
 }: RankingTableProps): ReactElement {
+  const [sort, setSort] = useState<SortState>({ key: "z", dir: "desc" });
+  const sortedRows = sortRows(rows, sort);
+
+  /**
+   * Toggle sort: same column flips direction; new column uses a sensible default.
+   */
+  function handleSort(key: SortKey): void {
+    setSort((prev) => {
+      if (prev.key === key) {
+        return { key, dir: prev.dir === "asc" ? "desc" : "asc" };
+      }
+      // Text columns default high→low; location defaults A→Z.
+      const dir: SortDir = key === "name" ? "asc" : "desc";
+      return { key, dir };
+    });
+  }
+
   /**
    * Activate a row via Enter / Space for keyboard parity with click.
    */
@@ -30,20 +123,52 @@ export function RankingTable({
     }
   }
 
+  /**
+   * Build a sortable `<th>` button with aria-sort.
+   */
+  function renderSortHeader(
+    key: SortKey,
+    label: string,
+    className?: string,
+  ): ReactElement {
+    const active = sort.key === key;
+    const ariaSort = active
+      ? sort.dir === "asc"
+        ? "ascending"
+        : "descending"
+      : "none";
+    return (
+      <th className={className} aria-sort={ariaSort}>
+        <button
+          type="button"
+          className={`sort-th${active ? " is-active" : ""}`}
+          onClick={() => {
+            handleSort(key);
+          }}
+        >
+          {label}
+          <span className="sort-mark" aria-hidden="true">
+            {sortMark(active, sort.dir)}
+          </span>
+        </button>
+      </th>
+    );
+  }
+
   return (
     <section className="card">
       <h2>Locations</h2>
       <table>
         <thead>
           <tr>
-            <th>Location</th>
-            <th className="num">z</th>
-            <th>Long-run level</th>
-            <th>Status</th>
+            {renderSortHeader("name", "Location")}
+            {renderSortHeader("z", "z", "num")}
+            {renderSortHeader("level_pct", "Long-run level")}
+            {renderSortHeader("status", "Status")}
           </tr>
         </thead>
         <tbody>
-          {rows.map((row) => {
+          {sortedRows.map((row) => {
             const selected = row.id === selectedLoc;
             const levelWidth = row.level_pct ?? 0;
             return (
@@ -83,7 +208,6 @@ export function RankingTable({
           })}
         </tbody>
       </table>
-      <p className="note">{note}</p>
     </section>
   );
 }

@@ -258,6 +258,39 @@ th {
   padding: 4px 6px;
 }
 
+th.num {
+  text-align: right;
+}
+
+.sort-th {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
+}
+
+th.num .sort-th {
+  width: 100%;
+  justify-content: flex-end;
+}
+
+.sort-th:hover,
+.sort-th.is-active {
+  color: var(--ink);
+}
+
+.sort-mark {
+  font-size: 10px;
+  min-width: 0.9em;
+}
+
 td {
   padding: 8px 6px;
   border-top: 1px solid var(--grid);
