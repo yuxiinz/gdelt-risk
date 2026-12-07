@@ -4,7 +4,6 @@ import {
   useEffectEvent,
   useRef,
   useState,
-  type PointerEvent as ReactPointerEvent,
   type ReactElement,
 } from "react";
 import * as am5 from "@amcharts/amcharts5";
@@ -34,6 +33,22 @@ const LEVEL_HEIGHT = 136;
 const TRAFFIC_HEIGHT = 156;
 /** Clip extreme z values for axis scaling (parity with index.html). */
 const Z_CLIP = 30;
+
+/**
+ * Compact "?" control that reveals chart help text on hover/focus.
+ */
+function ChartHelp({ text }: { text: string }): ReactElement {
+  return (
+    <span className="chart-help">
+      <button type="button" className="chart-help-btn" aria-label={text}>
+        ?
+      </button>
+      <span className="chart-help-tip" role="tooltip">
+        {text}
+      </span>
+    </span>
+  );
+}
 
 /**
  * Props wired by App (`shell-ui`). Keep this surface stable for pan/select/hover.
@@ -1023,28 +1038,46 @@ export function SeriesCharts({
     traffic.setStrokeColors([cssToColor(theme.ink), cssToColor(theme.ink2)], [false, true]);
   }, [trafficSetup.result, trafficPoints, hasTraffic, theme]);
 
+  const showCharts = Boolean(viewRange && points.length > 0);
+  const showSeriesLoading = seriesLoading || (!showCharts && Boolean(location));
+
   /**
-   * Begin drag-pan on a chart plot (legacy shared `chartDrag`).
+   * Live DateAxis window during drag (React state commits only on pointerup).
    */
-  function handlePointerDown(event: ReactPointerEvent<HTMLDivElement>): void {
-    if (event.button !== 0 || !viewRange) {
+  function applyLiveWindow(next: TimeRange): void {
+    viewRangeRef.current = next;
+    zSetup.result?.setWindow(next);
+    levelSetup.result?.setWindow(next);
+    if (hasTraffic) {
+      trafficSetup.result?.setWindow(next);
+    }
+  }
+
+  /**
+   * Drag-pan on chart plots. Uses window move/up (no setPointerCapture) so
+   * AmCharts canvas hits still pan, while clicks without movement keep ▲ selectable.
+   */
+  const onChartPointerDown = useEffectEvent((event: PointerEvent) => {
+    if (event.button !== 0) {
       return;
     }
-    const width = event.currentTarget.clientWidth || 600;
+    const range = viewRangeRef.current;
+    const target = event.currentTarget;
+    if (!range || !(target instanceof HTMLElement)) {
+      return;
+    }
     dragRef.current = {
       pointerId: event.pointerId,
       x0: event.clientX,
-      width,
-      startT: viewRange[0],
-      endT: viewRange[1],
+      width: target.clientWidth || 600,
+      startT: range[0],
+      endT: range[1],
       moved: false,
       pending: null,
     };
-    // Do not setPointerCapture here — capturing on pointerdown stole AmCharts
-    // bullet clicks (triangle never received click / selectAlert).
-  }
+  });
 
-  function handlePointerMove(event: ReactPointerEvent<HTMLDivElement>): void {
+  const onChartPointerMove = useEffectEvent((event: PointerEvent) => {
     const drag = dragRef.current;
     if (!drag || event.pointerId !== drag.pointerId) {
       return;
@@ -1052,10 +1085,6 @@ export function SeriesCharts({
     const dx = event.clientX - drag.x0;
     if (!drag.moved && Math.abs(dx) < 5) {
       return;
-    }
-    if (!drag.moved) {
-      // Capture only after the gesture becomes a pan.
-      event.currentTarget.setPointerCapture(event.pointerId);
     }
     drag.moved = true;
     const shift = -(dx / Math.max(drag.width, 1)) * (drag.endT - drag.startT);
@@ -1065,16 +1094,10 @@ export function SeriesCharts({
       ? clampRange(full, Math.round(raw[0]), Math.round(raw[1]))
       : [Math.round(raw[0]), Math.round(raw[1])];
     drag.pending = next;
-    viewRangeRef.current = next;
-    // Imperative axis update only — React setState every move blanked the page.
-    zSetup.result?.setWindow(next);
-    levelSetup.result?.setWindow(next);
-    if (hasTraffic) {
-      trafficSetup.result?.setWindow(next);
-    }
-  }
+    applyLiveWindow(next);
+  });
 
-  function handlePointerUp(event: ReactPointerEvent<HTMLDivElement>): void {
+  const onChartPointerUp = useEffectEvent((event: PointerEvent) => {
     const drag = dragRef.current;
     if (!drag || event.pointerId !== drag.pointerId) {
       return;
@@ -1084,35 +1107,47 @@ export function SeriesCharts({
     if (drag.moved && pending) {
       callbacksRef.current.onViewRangeChange(pending, true);
     }
-  }
-
-  const showCharts = Boolean(viewRange && points.length > 0);
-  const showSeriesLoading = seriesLoading || (!showCharts && Boolean(location));
+  });
 
   /**
-   * Horizontal wheel / shift+wheel pans the date window (legacy parity).
-   * Must run on a non-passive native listener — React's onWheel is passive,
-   * so preventDefault() only logs "Unable to preventDefault…".
+   * Wheel: horizontal / shift+wheel pans; vertical wheel zooms the date window.
+   * Non-passive native listener — React's onWheel is passive.
    */
   const onChartWheel = useEffectEvent((event: WheelEvent) => {
     const range = viewRangeRef.current;
     if (!range) {
       return;
     }
-    const horiz = Math.abs(event.deltaX) > Math.abs(event.deltaY);
-    if (!horiz && !event.shiftKey) {
-      return;
-    }
-    event.preventDefault();
     const target = event.currentTarget;
     if (!(target instanceof HTMLElement)) {
       return;
     }
-    const delta = horiz ? event.deltaX : event.deltaY;
+    event.preventDefault();
     const width = Math.max(target.clientWidth, 200);
     const span = range[1] - range[0];
-    const shift = (delta / width) * span;
-    applyPan(range[0] + shift, range[1] + shift, true);
+    const horiz = Math.abs(event.deltaX) > Math.abs(event.deltaY);
+    if (horiz || event.shiftKey) {
+      const delta = horiz ? event.deltaX : event.deltaY;
+      const shift = (delta / width) * span;
+      applyPan(range[0] + shift, range[1] + shift, true);
+      return;
+    }
+    // Vertical wheel zooms around the pointer (timeline +/- alternative).
+    const full = fullRangeRef.current;
+    const rect = target.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (event.clientX - rect.left) / width));
+    const zoomIn = event.deltaY < 0;
+    const factor = zoomIn ? 0.85 : 1 / 0.85;
+    let nextSpan = Math.max(DAY_MS, span * factor);
+    if (full) {
+      nextSpan = Math.min(full[1] - full[0], nextSpan);
+    }
+    if (nextSpan === span) {
+      return;
+    }
+    const center = range[0] + frac * span;
+    const nextA = center - nextSpan * frac;
+    applyPan(nextA, nextA + nextSpan, true);
   });
 
   useEffect(() => {
@@ -1126,17 +1161,29 @@ export function SeriesCharts({
     const pans = host.querySelectorAll<HTMLDivElement>(
       ".chart-pan:not(.chart-pan-placeholder)",
     );
-    const opts: AddEventListenerOptions = { passive: false };
-    const listener = (event: Event): void => {
+    const wheelOpts: AddEventListenerOptions = { passive: false };
+    const downOpts: AddEventListenerOptions = { capture: true };
+    const onDown = (event: Event): void => {
+      onChartPointerDown(event as PointerEvent);
+    };
+    const onWheel = (event: Event): void => {
       onChartWheel(event as WheelEvent);
     };
     pans.forEach((el) => {
-      el.addEventListener("wheel", listener, opts);
+      el.addEventListener("pointerdown", onDown, downOpts);
+      el.addEventListener("wheel", onWheel, wheelOpts);
     });
+    window.addEventListener("pointermove", onChartPointerMove);
+    window.addEventListener("pointerup", onChartPointerUp);
+    window.addEventListener("pointercancel", onChartPointerUp);
     return () => {
       pans.forEach((el) => {
-        el.removeEventListener("wheel", listener, opts);
+        el.removeEventListener("pointerdown", onDown, downOpts);
+        el.removeEventListener("wheel", onWheel, wheelOpts);
       });
+      window.removeEventListener("pointermove", onChartPointerMove);
+      window.removeEventListener("pointerup", onChartPointerUp);
+      window.removeEventListener("pointercancel", onChartPointerUp);
     };
   }, [showCharts, hasTraffic]);
 
@@ -1151,7 +1198,12 @@ export function SeriesCharts({
       ) : null}
       <div className="chart" id="c-z">
         <div className="title">
-          <b>Risk z</b>
+          <span className="chart-title-label">
+            <b>Risk z</b>
+            <ChartHelp
+              text={`clipped at ${Z_CLIP} · drag to pan · scroll to zoom · shift+scroll to pan · click ▲ for news`}
+            />
+          </span>
           <span className="key" style={{ color: "var(--s1)" }}>
             <i />
             {signalName}
@@ -1159,19 +1211,12 @@ export function SeriesCharts({
           <span className="key" style={{ color: "var(--critical)" }}>
             ▲ alert
           </span>
-          <span>
-            clipped at {Z_CLIP} · drag chart or bar to scroll · click ▲ for news
-          </span>
         </div>
         {showCharts ? (
           <div
             ref={zSetup.ref}
             className={`chart-pan${seriesLoading ? " is-loading" : ""}`}
             style={{ height: Z_HEIGHT, width: "100%" }}
-            onPointerDown={handlePointerDown}
-            onPointerMove={handlePointerMove}
-            onPointerUp={handlePointerUp}
-            onPointerCancel={handlePointerUp}
           />
         ) : (
           <div className="chart-pan chart-pan-placeholder" style={{ height: Z_HEIGHT }} />
@@ -1180,10 +1225,9 @@ export function SeriesCharts({
 
       <div className="chart" id="c-level">
         <div className="title">
-          <b>Long-run risk level</b>
-          <span>
-            percentile of the current score among all earlier scores; stays high while risk
-            persists
+          <span className="chart-title-label">
+            <b>Long-run risk level</b>
+            <ChartHelp text="percentile of the current score among all earlier scores; stays high while risk persists" />
           </span>
         </div>
         {showCharts ? (
@@ -1191,10 +1235,6 @@ export function SeriesCharts({
             ref={levelSetup.ref}
             className={`chart-pan${seriesLoading ? " is-loading" : ""}`}
             style={{ height: LEVEL_HEIGHT, width: "100%" }}
-            onPointerDown={handlePointerDown}
-            onPointerMove={handlePointerMove}
-            onPointerUp={handlePointerUp}
-            onPointerCancel={handlePointerUp}
           />
         ) : (
           <div
@@ -1206,10 +1246,12 @@ export function SeriesCharts({
 
       <div className="chart" id="c-traffic">
         <div className="title">
-          <b>{`PortWatch daily ${trafficNoun}`}</b>
+          <span className="chart-title-label">
+            <b>{`PortWatch daily ${trafficNoun}`}</b>
+            <ChartHelp text="ground truth, published weekly" />
+          </span>
           {hasTraffic ? (
             <>
-              <span>(ground truth, published weekly)</span>
               <span className="key" style={{ color: "var(--ink)" }}>
                 <i />
                 {`${smoothDays}-day mean`}
@@ -1230,10 +1272,6 @@ export function SeriesCharts({
             ref={trafficSetup.ref}
             className="chart-pan"
             style={{ height: TRAFFIC_HEIGHT, width: "100%" }}
-            onPointerDown={handlePointerDown}
-            onPointerMove={handlePointerMove}
-            onPointerUp={handlePointerUp}
-            onPointerCancel={handlePointerUp}
           />
         ) : null}
         {showCharts && !hasTraffic ? (
@@ -1245,9 +1283,8 @@ export function SeriesCharts({
       </div>
 
       <p className="note" id="charts-resolution-note">
-        {`Series resolution: ${resolution}${
-          showCharts ? " · shared cursor across charts · pan/zoom updates the window" : ""
-        }`}
+        {`Series resolution: ${resolution}${showCharts ? ". Pan/zoom updates the window" : ""
+          }`}
       </p>
     </div>
   );
