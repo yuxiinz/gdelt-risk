@@ -1,11 +1,11 @@
 import {
   startTransition,
   useEffect,
+  useEffectEvent,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
   type ReactElement,
-  type WheelEvent as ReactWheelEvent,
 } from "react";
 import * as am5 from "@amcharts/amcharts5";
 import * as am5xy from "@amcharts/amcharts5/xy";
@@ -55,6 +55,8 @@ export type SeriesChartsProps = {
   onHover: (t: number | null) => void;
   onSelectAlert: (key: string) => void;
   onViewRangeChange: (next: TimeRange, debounceFetch: boolean) => void;
+  /** True while overview/detail SWR is fetching (kept previous data may still show). */
+  seriesLoading?: boolean;
 };
 
 /** CSS-variable theme snapshot for AmCharts InterfaceColors / series strokes. */
@@ -130,6 +132,8 @@ type LineChartHandles = {
     colors: { critical: am5.Color; surface: am5.Color },
     onSelect: (key: string) => void,
   ) => void;
+  /** Update selected ▲ styling/guides without `data.setAll` (keeps bullets clickable). */
+  setAlertSelection: (selectedKey: string | null) => void;
   setStrokeColors: (colors: ReadonlyArray<am5.Color>, dashes?: ReadonlyArray<boolean>) => void;
   setInterfaceColors: (theme: ChartTheme) => void;
 };
@@ -413,10 +417,58 @@ function createLineChart(
   const alertColorsRef: {
     current: { critical: am5.Color; surface: am5.Color } | null;
   } = { current: null };
+  const selectedAlertKeyRef: { current: string | null } = { current: null };
+  const alertMarkerSigRef: { current: string } = { current: "" };
+  let lastAlertMarkers: AlertMarkerPoint[] = [];
 
   /** Skip updates after useAmChart disposes the root (avoids "Template is disposed"). */
   function alive(): boolean {
     return !root.isDisposed();
+  }
+
+  /**
+   * Stable fingerprint of marker identity (not selection) so selection-only
+   * updates can skip `data.setAll` and avoid destroying clickable bullets.
+   */
+  function markerStructureSig(markers: ReadonlyArray<AlertMarkerPoint>): string {
+    return markers.map((marker) => `${marker.key}@${marker.date}`).join("|");
+  }
+
+  /**
+   * Draw/clear the dashed vertical guide for the selected alert.
+   */
+  function rebuildAlertGuides(selectedKey: string | null): void {
+    if (!alive()) {
+      return;
+    }
+    for (const item of alertGuideItems) {
+      xAxis.axisRanges.removeValue(item);
+    }
+    alertGuideItems.length = 0;
+    const colors = alertColorsRef.current;
+    if (!selectedKey || !colors) {
+      return;
+    }
+    const selected = lastAlertMarkers.find((marker) => marker.key === selectedKey);
+    if (!selected) {
+      return;
+    }
+    const guide = xAxis.makeDataItem({ value: selected.date });
+    const range = xAxis.createAxisRange(guide);
+    const grid = range.get("grid");
+    if (grid) {
+      grid.setAll({
+        stroke: colors.critical,
+        strokeWidth: 1.2,
+        strokeDasharray: [3, 2],
+        strokeOpacity: 1,
+      });
+    }
+    const axisFill = range.get("axisFill");
+    if (axisFill) {
+      axisFill.set("visible", false);
+    }
+    alertGuideItems.push(guide);
   }
 
   const handles: LineChartHandles = {
@@ -524,9 +576,16 @@ function createLineChart(
       if (!alive()) {
         return;
       }
+      const structureSig = markerStructureSig(markers);
+      const structureChanged = structureSig !== alertMarkerSigRef.current;
+      const recreatingSeries = !alertSeries || alertSeries.isDisposed();
       alertSelectRef.current = onSelect;
       alertColorsRef.current = colors;
-      if (!alertSeries || alertSeries.isDisposed()) {
+      lastAlertMarkers = markers.map((marker) => ({ ...marker }));
+      selectedAlertKeyRef.current =
+        markers.find((marker) => marker.selected)?.key ?? selectedAlertKeyRef.current;
+
+      if (recreatingSeries) {
         alertSeries = chart.series.push(
           am5xy.LineSeries.new(root, {
             name: "alerts",
@@ -544,8 +603,6 @@ function createLineChart(
             return am5.Bullet.new(root, { sprite: am5.Container.new(root, {}) });
           }
           const context = dataItem.dataContext;
-          const selected = isAlertMarkerPoint(context) ? context.selected : false;
-          const size = selected ? 12 : 10;
           const activeColors = alertColorsRef.current;
           const markerKey = isAlertMarkerPoint(context) ? context.key : null;
           const markerLabel = isAlertMarkerPoint(context) ? context.label : "Alert";
@@ -568,8 +625,8 @@ function createLineChart(
             interactive: true,
           });
           const triangle = am5.Triangle.new(root, {
-            width: size,
-            height: selected ? 10 : 8,
+            width: 10,
+            height: 8,
             fill: activeColors?.critical ?? cssToColor("#d03b3b"),
             stroke: activeColors?.surface ?? cssToColor("#fcfcfb"),
             strokeWidth: 2,
@@ -578,6 +635,13 @@ function createLineChart(
             cursorOverStyle: "pointer",
             tooltip: alertTooltip,
           });
+          // Selection size via adapters — survives without data.setAll remounts.
+          triangle.adapters.add("width", () =>
+            markerKey != null && selectedAlertKeyRef.current === markerKey ? 12 : 10,
+          );
+          triangle.adapters.add("height", () =>
+            markerKey != null && selectedAlertKeyRef.current === markerKey ? 10 : 8,
+          );
           /**
            * Select the alert for this bullet (triangle or interactive tooltip).
            */
@@ -588,8 +652,6 @@ function createLineChart(
           }
           triangle.events.on("pointerdown", (ev) => {
             // Keep React chart-pan from treating this as a pan start.
-            // AmCharts `IPointerEvent` is PointerEvent | MouseEvent | Touch;
-            // only DOM Events expose stopPropagation (Touch does not).
             const nativeEvent = ev.originalEvent;
             if (
               nativeEvent !== null &&
@@ -616,36 +678,24 @@ function createLineChart(
         });
       }
 
-      for (const item of alertGuideItems) {
-        xAxis.axisRanges.removeValue(item);
+      if ((structureChanged || recreatingSeries) && alertSeries) {
+        alertMarkerSigRef.current = structureSig;
+        alertSeries.data.setAll(markers.map((marker) => ({ ...marker })));
       }
-      alertGuideItems.length = 0;
-
-      for (const marker of markers) {
-        if (!marker.selected) {
-          continue;
-        }
-        const guide = xAxis.makeDataItem({
-          value: marker.date,
+      rebuildAlertGuides(selectedAlertKeyRef.current);
+    },
+    setAlertSelection(selectedKey): void {
+      if (!alive()) {
+        return;
+      }
+      selectedAlertKeyRef.current = selectedKey;
+      rebuildAlertGuides(selectedKey);
+      if (alertSeries && !alertSeries.isDisposed()) {
+        alertSeries.markDirty();
+        alertSeries.bulletsContainer.children.each((child) => {
+          child.markDirty();
         });
-        const range = xAxis.createAxisRange(guide);
-        const grid = range.get("grid");
-        if (grid) {
-          grid.setAll({
-            stroke: colors.critical,
-            strokeWidth: 1.2,
-            strokeDasharray: [3, 2],
-            strokeOpacity: 1,
-          });
-        }
-        const axisFill = range.get("axisFill");
-        if (axisFill) {
-          axisFill.set("visible", false);
-        }
-        alertGuideItems.push(guide);
       }
-
-      alertSeries.data.setAll(markers.map((marker) => ({ ...marker })));
     },
     setStrokeColors(colors, dashes): void {
       if (!alive()) {
@@ -744,9 +794,12 @@ export function SeriesCharts({
   onHover,
   onSelectAlert,
   onViewRangeChange,
+  seriesLoading = false,
 }: SeriesChartsProps): ReactElement {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const theme = useChartTheme(hostRef);
+  const selectedAlertKeyLiveRef = useRef(selectedAlertKey);
+  selectedAlertKeyLiveRef.current = selectedAlertKey;
   const dragRef = useRef<ChartDrag | null>(null);
   const viewRangeRef = useRef<TimeRange | null>(viewRange);
   const fullRangeRef = useRef<TimeRange | null>(fullRange);
@@ -876,7 +929,10 @@ export function SeriesCharts({
     }
   }, [zSetup.result, levelSetup.result, trafficSetup.result, viewRange, hasTraffic]);
 
-  /** Push series + alert markers when data/theme/selection changes (not every drag frame). */
+  /**
+   * Push series + alert marker *data* when points/alerts/theme change.
+   * Selection is handled separately so clicks are not killed by data.setAll.
+   */
   useEffect(() => {
     const z = zSetup.result;
     const level = levelSetup.result;
@@ -914,7 +970,8 @@ export function SeriesCharts({
           date: Date.parse(alert.time),
           value: alert.z ?? alertZ,
           key,
-          selected: key === selectedAlertKey,
+          // Selection visuals come from setAlertSelection / selectedAlertKeyRef.
+          selected: false,
           label: `Alert, z ${fmt(alert.z)} · click for news`,
         };
       });
@@ -925,6 +982,8 @@ export function SeriesCharts({
         callbacksRef.current.onSelectAlert(key);
       },
     );
+    // Re-apply selection after marker structure refresh (ref avoids dep churn).
+    z.setAlertSelection(selectedAlertKeyLiveRef.current);
 
     level.setYDomain(0, 100);
     level.setSeriesData(
@@ -933,15 +992,12 @@ export function SeriesCharts({
     );
     level.setInterfaceColors(theme);
     level.setStrokeColors([cssToColor(theme.ink)]);
-  }, [
-    zSetup.result,
-    levelSetup.result,
-    points,
-    alertZ,
-    alertsInView,
-    selectedAlertKey,
-    theme,
-  ]);
+  }, [zSetup.result, levelSetup.result, points, alertZ, alertsInView, theme]);
+
+  /** Selection-only path — no series data.setAll. */
+  useEffect(() => {
+    zSetup.result?.setAlertSelection(selectedAlertKey);
+  }, [zSetup.result, selectedAlertKey]);
 
   /** PortWatch series + disruption bands (data/theme; window is separate). */
   useEffect(() => {
@@ -1030,11 +1086,17 @@ export function SeriesCharts({
     }
   }
 
+  const showCharts = Boolean(viewRange && points.length > 0);
+  const showSeriesLoading = seriesLoading || (!showCharts && Boolean(location));
+
   /**
    * Horizontal wheel / shift+wheel pans the date window (legacy parity).
+   * Must run on a non-passive native listener — React's onWheel is passive,
+   * so preventDefault() only logs "Unable to preventDefault…".
    */
-  function handleWheel(event: ReactWheelEvent<HTMLDivElement>): void {
-    if (!viewRange) {
+  const onChartWheel = useEffectEvent((event: WheelEvent) => {
+    const range = viewRangeRef.current;
+    if (!range) {
       return;
     }
     const horiz = Math.abs(event.deltaX) > Math.abs(event.deltaY);
@@ -1042,17 +1104,51 @@ export function SeriesCharts({
       return;
     }
     event.preventDefault();
+    const target = event.currentTarget;
+    if (!(target instanceof HTMLElement)) {
+      return;
+    }
     const delta = horiz ? event.deltaX : event.deltaY;
-    const width = Math.max(event.currentTarget.clientWidth, 200);
-    const span = viewRange[1] - viewRange[0];
+    const width = Math.max(target.clientWidth, 200);
+    const span = range[1] - range[0];
     const shift = (delta / width) * span;
-    applyPan(viewRange[0] + shift, viewRange[1] + shift, true);
-  }
+    applyPan(range[0] + shift, range[1] + shift, true);
+  });
 
-  const showCharts = Boolean(viewRange && points.length > 0);
+  useEffect(() => {
+    if (!showCharts) {
+      return;
+    }
+    const host = hostRef.current;
+    if (!host) {
+      return;
+    }
+    const pans = host.querySelectorAll<HTMLDivElement>(
+      ".chart-pan:not(.chart-pan-placeholder)",
+    );
+    const opts: AddEventListenerOptions = { passive: false };
+    const listener = (event: Event): void => {
+      onChartWheel(event as WheelEvent);
+    };
+    pans.forEach((el) => {
+      el.addEventListener("wheel", listener, opts);
+    });
+    return () => {
+      pans.forEach((el) => {
+        el.removeEventListener("wheel", listener, opts);
+      });
+    };
+  }, [showCharts, hasTraffic]);
 
   return (
     <div ref={hostRef} className="series-charts" data-snap-ms={snapMs}>
+      {showSeriesLoading ? (
+        <p className="series-loading" role="status" aria-live="polite">
+          {showCharts
+            ? "Updating series…"
+            : "Loading series for this location…"}
+        </p>
+      ) : null}
       <div className="chart" id="c-z">
         <div className="title">
           <b>Risk z</b>
@@ -1070,15 +1166,16 @@ export function SeriesCharts({
         {showCharts ? (
           <div
             ref={zSetup.ref}
-            className="chart-pan"
+            className={`chart-pan${seriesLoading ? " is-loading" : ""}`}
             style={{ height: Z_HEIGHT, width: "100%" }}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
             onPointerCancel={handlePointerUp}
-            onWheel={handleWheel}
           />
-        ) : null}
+        ) : (
+          <div className="chart-pan chart-pan-placeholder" style={{ height: Z_HEIGHT }} />
+        )}
       </div>
 
       <div className="chart" id="c-level">
@@ -1092,15 +1189,19 @@ export function SeriesCharts({
         {showCharts ? (
           <div
             ref={levelSetup.ref}
-            className="chart-pan"
+            className={`chart-pan${seriesLoading ? " is-loading" : ""}`}
             style={{ height: LEVEL_HEIGHT, width: "100%" }}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
             onPointerCancel={handlePointerUp}
-            onWheel={handleWheel}
           />
-        ) : null}
+        ) : (
+          <div
+            className="chart-pan chart-pan-placeholder"
+            style={{ height: LEVEL_HEIGHT }}
+          />
+        )}
       </div>
 
       <div className="chart" id="c-traffic">
@@ -1133,7 +1234,6 @@ export function SeriesCharts({
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
             onPointerCancel={handlePointerUp}
-            onWheel={handleWheel}
           />
         ) : null}
         {showCharts && !hasTraffic ? (

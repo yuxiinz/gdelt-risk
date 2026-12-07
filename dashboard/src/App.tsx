@@ -152,6 +152,12 @@ function DashboardApp(): ReactElement {
     from: fetchWindow.from,
     to: fetchWindow.to,
   });
+  const seriesLoading =
+    Boolean(filters.loc) &&
+    (Boolean(overview.isLoading) ||
+      Boolean(overview.isValidating) ||
+      Boolean(detail.isLoading) ||
+      Boolean(detail.isValidating));
 
   const ranking = live?.ranking ?? [];
   const status = live?.status;
@@ -177,13 +183,14 @@ function DashboardApp(): ReactElement {
   }
 
   /**
-   * Reset overview-driven ranges when location / variant / signal changes.
+   * Clear selection UI when location / variant / signal changes.
+   * Keep fullRange/viewRange so AmCharts hosts stay mounted while SWR
+   * keepPreviousData shows the prior series under a loading overlay
+   * (nulling viewRange unmounted charts and made ▲ clicks unresponsive).
    */
   function resetSelectionRanges(): void {
     setView((prev) => ({
       ...prev,
-      fullRange: null,
-      viewRange: null,
       selectedAlertKey: null,
       showAllAlerts: false,
       hoverT: null,
@@ -238,12 +245,14 @@ function DashboardApp(): ReactElement {
 
     setView((prev) => {
       const nextFull: TimeRange = [range[0], range[1]];
-      if (prev.viewRange) {
-        if (prev.fullRange && prev.fullRange[1] === nextFull[1] && prev.fullRange[0] === nextFull[0]) {
-          return prev;
-        }
-        return { ...prev, fullRange: nextFull };
+      const sameFull =
+        prev.fullRange != null &&
+        prev.fullRange[0] === nextFull[0] &&
+        prev.fullRange[1] === nextFull[1];
+      if (prev.viewRange && sameFull) {
+        return prev;
       }
+      // New location / overview range: reseed the visible window.
       const seeded = initialViewRange(
         { days: fetchWindow.days, from: fetchWindow.from, to: fetchWindow.to },
         nextFull,
@@ -732,6 +741,7 @@ function DashboardApp(): ReactElement {
                 selectAlert(key, true);
               }}
               onViewRangeChange={handlePan}
+              seriesLoading={seriesLoading}
             />
           </ChartErrorBoundary>
 

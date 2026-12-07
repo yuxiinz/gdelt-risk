@@ -448,6 +448,24 @@ input[type="date"] {
   cursor: grabbing;
 }
 
+/* Visual only — keep ▲ clickable on keepPreviousData while validating. */
+.chart-pan.is-loading {
+  opacity: 0.72;
+}
+
+.chart-pan-placeholder {
+  cursor: default;
+  background: var(--hover);
+  border: 1px dashed var(--border);
+  border-radius: 4px;
+}
+
+.series-loading {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
 .alert-hit {
   cursor: pointer;
 }
