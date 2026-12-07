@@ -10,8 +10,12 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@amcharts/amcharts5": "^5.25.0",
+    "@amcharts/amcharts5-geodata": "^5.2.0",
+    "@amcharts/amcharts5-react": "^5.0.1",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "swr": "^2.5.1"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",
