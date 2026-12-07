@@ -771,16 +771,34 @@ export function SeriesCharts({
     }
   }, [zSetup.result, levelSetup.result, trafficSetup.result, hasTraffic]);
 
-  /** Push series / window / markers when inputs change. */
+  /** Date-window only — must stay cheap; runs on every timeline drag frame. */
+  useEffect(() => {
+    if (!viewRange) {
+      return;
+    }
+    zSetup.result?.setWindow(viewRange);
+    levelSetup.result?.setWindow(viewRange);
+    if (hasTraffic) {
+      trafficSetup.result?.setWindow(viewRange);
+    }
+  }, [zSetup.result, levelSetup.result, trafficSetup.result, viewRange, hasTraffic]);
+
+  /** Push series / markers when data or theme changes (not on every pan). */
   useEffect(() => {
     const z = zSetup.result;
     const level = levelSetup.result;
-    if (!z || !level || !viewRange) {
+    if (!z || !level) {
       return;
     }
 
-    const zDomain = computeZDomain(points, viewRange, alertZ);
-    z.setWindow(viewRange);
+    // Y-domain from loaded points (already window-scoped by App); avoid viewRange dep
+    // so timeline drag does not rewrite thousands of points every pointermove.
+    const domainRange: TimeRange =
+      viewRangeRef.current ??
+      (points.length > 0
+        ? [points[0]?.t ?? 0, points[points.length - 1]?.t ?? 0]
+        : [0, 1]);
+    const zDomain = computeZDomain(points, domainRange, alertZ);
     z.setYDomain(zDomain.min, zDomain.max);
     z.setSeriesData(
       0,
@@ -808,7 +826,6 @@ export function SeriesCharts({
       },
     );
 
-    level.setWindow(viewRange);
     level.setYDomain(0, 100);
     level.setSeriesData(
       0,
@@ -820,24 +837,22 @@ export function SeriesCharts({
     zSetup.result,
     levelSetup.result,
     points,
-    viewRange,
     alertZ,
     alertsInView,
     selectedAlertKey,
     theme,
   ]);
 
-  /** PortWatch series + disruption bands. */
+  /** PortWatch series + disruption bands (data/theme; window is separate). */
   useEffect(() => {
     const traffic = trafficSetup.result;
-    if (!traffic || !viewRange || !hasTraffic) {
+    if (!traffic || !hasTraffic) {
       return;
     }
     const tMax = Math.max(
       1,
       ...trafficPoints.map((point) => Math.max(point.transits ?? 0, point.baseline ?? 0)),
     );
-    traffic.setWindow(viewRange);
     traffic.setYDomain(0, tMax * 1.1);
     traffic.setSeriesData(
       0,
@@ -850,7 +865,7 @@ export function SeriesCharts({
     traffic.setBands(buildDisruptionBands(trafficPoints), cssToColor(theme.shade));
     traffic.setInterfaceColors(theme);
     traffic.setStrokeColors([cssToColor(theme.ink), cssToColor(theme.ink2)], [false, true]);
-  }, [trafficSetup.result, trafficPoints, viewRange, hasTraffic, theme]);
+  }, [trafficSetup.result, trafficPoints, hasTraffic, theme]);
 
   /**
    * Begin drag-pan on a chart plot (legacy shared `chartDrag`).
@@ -920,6 +935,78 @@ export function SeriesCharts({
   }
 
   const showCharts = Boolean(viewRange && points.length > 0);
+
+  // #region agent log
+  useEffect(() => {
+    const host = hostRef.current;
+    const zEl = host?.querySelector("#c-z .chart-pan");
+    const canvasCount = host?.querySelectorAll("canvas").length ?? 0;
+    fetch("http://127.0.0.1:7825/ingest/13c4f211-da4f-48ef-89dc-52b4dac68179", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Debug-Session-Id": "b2bfa8" },
+      body: JSON.stringify({
+        sessionId: "b2bfa8",
+        runId: "post-fix",
+        hypothesisId: "H1-H2-H3",
+        location: "SeriesCharts.tsx:showCharts",
+        message: "SeriesCharts gate and DOM mount",
+        data: {
+          showCharts,
+          hasViewRange: viewRange != null,
+          viewRange,
+          pointsLen: points.length,
+          trafficLen: trafficPoints.length,
+          hasTraffic,
+          zResult: Boolean(zSetup.result),
+          levelResult: Boolean(levelSetup.result),
+          trafficResult: Boolean(trafficSetup.result),
+          chartPanMounted: Boolean(zEl),
+          chartPanH: zEl instanceof HTMLElement ? zEl.clientHeight : null,
+          canvasCount,
+          hostH: host?.clientHeight ?? null,
+          resolution,
+        },
+        timestamp: Date.now(),
+      }),
+    }).catch(() => {});
+  }, [
+    showCharts,
+    viewRange,
+    points.length,
+    trafficPoints.length,
+    hasTraffic,
+    zSetup.result,
+    levelSetup.result,
+    trafficSetup.result,
+    resolution,
+  ]);
+  // #endregion
+
+  // #region agent log
+  useEffect(() => {
+    const z = zSetup.result;
+    const level = levelSetup.result;
+    fetch("http://127.0.0.1:7825/ingest/13c4f211-da4f-48ef-89dc-52b4dac68179", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Debug-Session-Id": "b2bfa8" },
+      body: JSON.stringify({
+        sessionId: "b2bfa8",
+        runId: "post-fix",
+        hypothesisId: "H3-H5",
+        location: "SeriesCharts.tsx:data-effect-gate",
+        message: "Data push readiness",
+        data: {
+          hasZ: Boolean(z),
+          hasLevel: Boolean(level),
+          hasViewRange: viewRange != null,
+          pointsLen: points.length,
+          willPush: Boolean(z && level && viewRange),
+        },
+        timestamp: Date.now(),
+      }),
+    }).catch(() => {});
+  }, [zSetup.result, levelSetup.result, viewRange, points.length]);
+  // #endregion
 
   return (
     <div ref={hostRef} className="series-charts" data-snap-ms={snapMs}>

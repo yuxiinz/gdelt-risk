@@ -37,6 +37,7 @@ import { Timeline } from "./components/Timeline.tsx";
 import { Toast } from "./components/Toast.tsx";
 import {
   alertKey,
+  computeOverviewRange,
   DAY_MS,
   fmt,
   fmtTime,
@@ -141,6 +142,7 @@ function DashboardApp(): ReactElement {
   const panFetchTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const prevLatestRef = useRef<string | null>(null);
+  const panCountRef = useRef(0);
 
   const overview = useOverview(filters.loc, filters.variant, filters.signal);
   const detail = useDetailWindow({
@@ -212,13 +214,20 @@ function DashboardApp(): ReactElement {
     setFetchWindow({ days: 30, from: "", to: "" });
   }, [meta, live]);
 
-  /** Keep fullRange / initial viewRange in sync with overview + fetch window. */
+  /**
+   * Keep fullRange / initial viewRange in sync.
+   * Prefer overview (days=0) range; until it arrives, seed from detail so charts can mount.
+   */
   useEffect(() => {
-    const range = overview.data?.range ?? null;
+    const series = detail.data?.series;
+    const detailRange =
+      series && series.points.length > 0
+        ? computeOverviewRange(series.points, series.latest)
+        : null;
+    const range = overview.data?.range ?? detailRange;
     if (!range) {
       return;
     }
-    const series = detail.data?.series;
     const firstMs =
       series && series.points.length > 0
         ? Date.parse(series.points[0]?.time ?? "")
@@ -227,6 +236,27 @@ function DashboardApp(): ReactElement {
       series && series.points.length > 0
         ? Date.parse(series.points[series.points.length - 1]?.time ?? "")
         : null;
+
+    // #region agent log
+    fetch("http://127.0.0.1:7825/ingest/13c4f211-da4f-48ef-89dc-52b4dac68179", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Debug-Session-Id": "b2bfa8" },
+      body: JSON.stringify({
+        sessionId: "b2bfa8",
+        runId: "post-fix",
+        hypothesisId: "H1-fix",
+        location: "App.tsx:seed-viewRange",
+        message: "Seeding fullRange/viewRange",
+        data: {
+          fromOverview: overview.data?.range != null,
+          range,
+          detailPts: series?.points.length ?? 0,
+          overviewPts: overview.data?.series.points.length ?? 0,
+        },
+        timestamp: Date.now(),
+      }),
+    }).catch(() => {});
+    // #endregion
 
     setView((prev) => {
       const nextFull: TimeRange = [range[0], range[1]];
@@ -244,12 +274,22 @@ function DashboardApp(): ReactElement {
       );
       return { ...prev, fullRange: nextFull, viewRange: seeded };
     });
-  }, [overview.data?.range, detail.data?.series, fetchWindow.days, fetchWindow.from, fetchWindow.to]);
+  }, [overview.data?.range, overview.data?.series.points.length, detail.data?.series, fetchWindow.days, fetchWindow.from, fetchWindow.to]);
 
-  /** Extend overview range end when live series advances at the latest edge. */
+  /**
+   * Extend overview range end when live series advances at the latest edge.
+   * Must not run before overview (and view ranges) exist: mutate(..., revalidate:false)
+   * while overview is still loading aborts that fetch and leaves the cache empty.
+   */
   useEffect(() => {
     const series = detail.data?.series;
     if (!series || !filters.loc || !filters.variant || !filters.signal) {
+      return;
+    }
+    if (!view.fullRange || !view.viewRange) {
+      return;
+    }
+    if (!overview.data?.range) {
       return;
     }
     if (!isAtLatest(filters, view.fullRange, view.viewRange)) {
@@ -266,6 +306,7 @@ function DashboardApp(): ReactElement {
     filters,
     view.fullRange,
     view.viewRange,
+    overview.data?.range,
     mutate,
   ]);
 
@@ -419,30 +460,72 @@ function DashboardApp(): ReactElement {
 
   /**
    * Pan / zoom the view window; optionally debounce the detail fetch key.
+   * During drag (`debounceFetch=false`) only update `viewRange` — syncing filter
+   * inputs every pointermove re-renders the whole tree and freezes the page.
    */
   function handlePan(next: TimeRange, debounceFetch: boolean): void {
     if (!view.fullRange) {
       return;
     }
     const full = view.fullRange;
-    startTransition(() => {
-      setView((prev) => ({ ...prev, viewRange: next }));
-    });
-    const synced = syncFiltersFromView(full, next);
-    setFilters((prev) => ({
-      ...prev,
-      days: synced.days,
-      from: synced.from,
-      to: synced.to,
-    }));
-    const windowNext: FetchWindow = {
-      days: synced.days,
-      from: synced.from,
-      to: synced.to,
-    };
-    if (debounceFetch) {
-      scheduleFetchWindow(windowNext);
+    // #region agent log
+    panCountRef.current += 1;
+    const panCount = panCountRef.current;
+    if (panCount <= 5 || panCount % 20 === 0 || debounceFetch) {
+      fetch("http://127.0.0.1:7825/ingest/13c4f211-da4f-48ef-89dc-52b4dac68179", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Debug-Session-Id": "b2bfa8" },
+        body: JSON.stringify({
+          sessionId: "b2bfa8",
+          runId: "timeline-pan",
+          hypothesisId: "H6-H7",
+          location: "App.tsx:handlePan",
+          message: "Timeline/chart pan",
+          data: {
+            panCount,
+            debounceFetch,
+            next,
+            full,
+            syncFiltersNow: debounceFetch,
+          },
+          timestamp: Date.now(),
+        }),
+      }).catch(() => {});
     }
+    // #endregion
+    startTransition(() => {
+      setView((prev) => {
+        const cur = prev.viewRange;
+        if (cur && cur[0] === next[0] && cur[1] === next[1]) {
+          return prev;
+        }
+        return { ...prev, viewRange: next };
+      });
+    });
+    if (!debounceFetch) {
+      return;
+    }
+    const synced = syncFiltersFromView(full, next);
+    setFilters((prev) => {
+      if (
+        prev.days === synced.days &&
+        prev.from === synced.from &&
+        prev.to === synced.to
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        days: synced.days,
+        from: synced.from,
+        to: synced.to,
+      };
+    });
+    scheduleFetchWindow({
+      days: synced.days,
+      from: synced.from,
+      to: synced.to,
+    });
   }
 
   function selectLocation(locationId: string): void {
