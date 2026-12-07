@@ -23,11 +23,19 @@ Connections are set through environment variables: `RISK_CONFIG`, `RISK_REDIS`, 
 | `GET /api/alerts?location=&variant=&signal=&limit=` | Alerts with evidence |
 | `GET /api/stream` | Server-sent events: one message per new alert |
 
-**Dashboard** (`static/index.html`):
+**Dashboard** (Vite + React + AmCharts SPA in `../dashboard/`; build output in `static/`):
+
+```bash
+cd dashboard && npm install && npm run build
+```
+
+Then start uvicorn as above. `npm run build` replaces `serving/static/` (`base: /static/`). For hot reload, run `npm run dev` in `dashboard/` with the API on `:8000` (Vite proxies `/api`).
+
+UI:
 - a status bar;
 - a time window: 3, 14, 30 or 120 days, all history, or any From / To dates;
-- the location ranking;
-- three charts on a shared time axis (z, long-run level, PortWatch traffic) with a synchronised crosshair;
+- the location ranking and AmCharts world map (pulse only on `alert_24h`);
+- three AmCharts XY charts on a shared time axis (z, long-run level, PortWatch traffic) with a synchronised crosshair;
 - the alert list with evidence: CAMEO category, actors, contribution, sample links;
 - a notification for each new alert.
 

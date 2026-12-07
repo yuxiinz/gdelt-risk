@@ -228,6 +228,12 @@ export function RiskMap({
         const Animated = animatedMod.default;
 
         root = am5.Root.new(host);
+        if (cancelled) {
+          root.dispose();
+          root = undefined;
+          return;
+        }
+
         root.setThemes([Animated.new(root)]);
         root.container.setAll({
           width: am5.percent(100),
@@ -366,6 +372,12 @@ export function RiskMap({
           return am5.Bullet.new(bulletRoot, { sprite: container });
         });
 
+        if (cancelled) {
+          root.dispose();
+          root = undefined;
+          return;
+        }
+
         chart.appear(600, 100);
 
         const api: ChartApi = { root, pointSeries };
@@ -374,6 +386,10 @@ export function RiskMap({
         setLoadState("ready");
         setLoadError(null);
       } catch (err) {
+        if (root && !root.isDisposed()) {
+          root.dispose();
+          root = undefined;
+        }
         if (!cancelled) {
           setLoadState("error");
           setLoadError(err instanceof Error ? err.message : "Failed to load map");

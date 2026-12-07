@@ -23,11 +23,19 @@
 | `GET /api/alerts?location=&variant=&signal=&limit=` | alert 及证据 |
 | `GET /api/stream` | SSE：每条新 alert 推送一次 |
 
-**dashboard**（`static/index.html`）：
+**dashboard**（`../dashboard/` 下的 Vite + React + AmCharts SPA；构建产物在 `static/`）：
+
+```bash
+cd dashboard && npm install && npm run build
+```
+
+然后按上文启动 uvicorn。`npm run build` 会替换 `serving/static/`（`base: /static/`）。热更新可在 API 跑在 `:8000` 时，在 `dashboard/` 里执行 `npm run dev`（Vite 代理 `/api`）。
+
+界面：
 - 顶部状态栏；
 - 时间窗口：3、14、30、120 天，全部历史，或任意起止日期；
-- 地点排名；
-- 三张共享时间轴的图（z、长期水平、PortWatch 流量），鼠标悬停时十字线同步；
+- 地点排名与 AmCharts 世界地图（仅 `alert_24h` 时脉冲）；
+- 三张共享时间轴的 AmCharts XY 图（z、长期水平、PortWatch 流量），鼠标悬停时十字线同步；
 - alert 列表及证据：CAMEO 类别、actor、贡献值、样例链接；
 - 新 alert 弹出提示。
 

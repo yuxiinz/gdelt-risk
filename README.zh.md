@@ -103,14 +103,14 @@ source .env && docker compose up -d && ./live/run_live.sh resume  # 停止、重
 
 ### 只跑 dashboard
 
-用 Atlas 里已有的数据开发前端：做完第 1、2 步，然后
+用 Atlas 里已有的数据开发前端：做完第 1、2 步，在 `dashboard/` 下改代码，执行 `npm install && npm run build`（输出到 `serving/static/`），然后：
 
 ```bash
 source .env
 RISK_CONFIG=live/config_live.yaml .venv/bin/python -m uvicorn serving.api:app --reload --port 8000
 ```
 
-不需要 Docker、Kafka 和 Java。dashboard 是 `serving/static/index.html`，改完刷新浏览器即可（`--reload` 会在 Python 代码改动后重启 API）。没有 Redis 时，排名改用 Atlas 里的最新一个点，也收不到实时 alert 通知。
+不需要 Docker、Kafka 和 Java。SPA 在 `dashboard/`（Vite + React + AmCharts）；`npm run build` 会替换 `serving/static/`，这样 uvicorn 不依赖 Node 也能提供页面。开发时热更新可在 API 已启动的前提下，在 `dashboard/` 里跑 `npm run dev`（会把 `/api` 代理到 `:8000`）。没有 Redis 时，排名改用 Atlas 里的最新一个点，也收不到实时 alert 通知。
 
 ### 全部在一台电脑上
 

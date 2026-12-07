@@ -1,4 +1,15 @@
-import type { ReactElement } from "react";
+import {
+  startTransition,
+  useEffect,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+  type ReactElement,
+  type WheelEvent as ReactWheelEvent,
+} from "react";
+import * as am5 from "@amcharts/amcharts5";
+import * as am5xy from "@amcharts/amcharts5/xy";
+import { useAmChart } from "@amcharts/amcharts5-react";
 import type {
   Alert,
   LocationMeta,
@@ -6,16 +17,35 @@ import type {
   TimeRange,
   TrafficPoint,
 } from "../api/types.ts";
+import {
+  alertKey,
+  clampRange,
+  DAY_MS,
+  fmt,
+  signalLabel,
+  SNAP_MS,
+} from "../state/dashboard.ts";
+
+/** Risk-z plot height (legacy `#c-z`). */
+const Z_HEIGHT = 170;
+/** Long-run level plot height (legacy `#c-level`). */
+const LEVEL_HEIGHT = 110;
+/** PortWatch plot height (legacy `#c-traffic`). */
+const TRAFFIC_HEIGHT = 130;
+/** Clip extreme z values for axis scaling (parity with index.html). */
+const Z_CLIP = 30;
 
 /**
- * Props reserved for the AmCharts XY agent (`amcharts-xy` todo).
- * Shell keeps the three chart slots mounted with stable ids.
+ * Props wired by App (`shell-ui`). Keep this surface stable for pan/select/hover.
+ * `fullRange` is optional so pan can clamp like the timeline scrubber.
  */
 export type SeriesChartsProps = {
   points: ReadonlyArray<SeriesPoint & { t: number }>;
   trafficPoints: ReadonlyArray<TrafficPoint & { t: number }>;
   alertsInView: ReadonlyArray<Alert>;
   viewRange: TimeRange | null;
+  /** Overview full history window; used to clamp chart pan/zoom. */
+  fullRange?: TimeRange | null;
   resolution: string;
   alertZ: number;
   signal: string | null;
@@ -27,18 +57,968 @@ export type SeriesChartsProps = {
   onViewRangeChange: (next: TimeRange, debounceFetch: boolean) => void;
 };
 
+/** CSS-variable theme snapshot for AmCharts InterfaceColors / series strokes. */
+type ChartTheme = {
+  ink: string;
+  ink2: string;
+  ink3: string;
+  grid: string;
+  surface: string;
+  s1: string;
+  critical: string;
+  shade: string;
+  key: string;
+};
+
+/** XY point used by LineSeries (`valueX` / `valueY`). */
+type DateValuePoint = {
+  date: number;
+  value: number | null;
+};
+
+/** Alert marker point with stable key for click → news. */
+type AlertMarkerPoint = DateValuePoint & {
+  key: string;
+  selected: boolean;
+  label: string;
+};
+
 /**
- * Placeholder for the three AmCharts XY charts (z / level / traffic).
- * Ids `#c-z`, `#c-level`, `#c-traffic` match the legacy layout.
+ * Narrow unknown AmCharts `dataContext` values to alert marker points.
  */
-export function SeriesCharts(props: SeriesChartsProps): ReactElement {
-  // Props are wired by App for the AmCharts XY agent; stub keeps layout slots only.
-  void props;
+function isAlertMarkerPoint(value: unknown): value is AlertMarkerPoint {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const key = Reflect.get(value, "key");
+  const date = Reflect.get(value, "date");
+  const selected = Reflect.get(value, "selected");
   return (
-    <>
-      <div className="chart" id="c-z" />
-      <div className="chart" id="c-level" />
-      <div className="chart" id="c-traffic" />
-    </>
+    typeof key === "string" &&
+    typeof date === "number" &&
+    typeof selected === "boolean"
+  );
+}
+
+/** Disruption band `[startMs, endMs)` for DateAxis ranges. */
+type DisruptionBand = readonly [number, number];
+
+type ChartDrag = {
+  pointerId: number;
+  x0: number;
+  width: number;
+  startT: number;
+  endT: number;
+  moved: boolean;
+};
+
+type LineChartHandles = {
+  chart: am5xy.XYChart;
+  xAxis: am5xy.DateAxis<am5xy.AxisRenderer>;
+  yAxis: am5xy.ValueAxis<am5xy.AxisRenderer>;
+  series: am5xy.LineSeries[];
+  cursor: am5xy.XYCursor;
+  setWindow: (range: TimeRange) => void;
+  setSeriesData: (seriesIndex: number, data: ReadonlyArray<DateValuePoint>) => void;
+  setYDomain: (min: number, max: number) => void;
+  setBands: (bands: ReadonlyArray<DisruptionBand>, fill: am5.Color) => void;
+  setThreshold: (value: number | null, label: string, color: am5.Color) => void;
+  setAlertMarkers: (
+    markers: ReadonlyArray<AlertMarkerPoint>,
+    colors: { critical: am5.Color; surface: am5.Color },
+    onSelect: (key: string) => void,
+  ) => void;
+  setStrokeColors: (colors: ReadonlyArray<am5.Color>, dashes?: ReadonlyArray<boolean>) => void;
+  setInterfaceColors: (theme: ChartTheme) => void;
+};
+
+/**
+ * Read a CSS custom property from `el` (falls back to `document.documentElement`).
+ */
+function readCssVar(name: string, el: Element | null): string {
+  const target = el ?? document.documentElement;
+  return getComputedStyle(target).getPropertyValue(name).trim();
+}
+
+/**
+ * Snapshot theme tokens used by the three XY charts.
+ */
+function readChartTheme(el: Element | null): ChartTheme {
+  const ink = readCssVar("--ink", el) || "#0b0b0b";
+  const ink2 = readCssVar("--ink-2", el) || "#52514e";
+  const ink3 = readCssVar("--ink-3", el) || "#8a8984";
+  const grid = readCssVar("--grid", el) || "#e7e6e2";
+  const surface = readCssVar("--surface", el) || "#fcfcfb";
+  const s1 = readCssVar("--s1", el) || "#2a78d6";
+  const critical = readCssVar("--critical", el) || "#d03b3b";
+  const shade = readCssVar("--shade", el) || "rgba(236, 131, 90, 0.16)";
+  const dark =
+    window.matchMedia("(prefers-color-scheme: dark)").matches &&
+    document.documentElement.getAttribute("data-theme") !== "light";
+  return {
+    ink,
+    ink2,
+    ink3,
+    grid,
+    surface,
+    s1,
+    critical,
+    shade,
+    key: [ink, ink2, grid, surface, s1, critical, shade, dark ? "d" : "l"].join("|"),
+  };
+}
+
+/**
+ * Parse a CSS color string into an AmCharts Color (hex or rgb/rgba).
+ */
+function cssToColor(raw: string): am5.Color {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("#")) {
+    return am5.Color.fromString(trimmed);
+  }
+  if (trimmed.startsWith("rgb")) {
+    return am5.Color.fromCSS(trimmed);
+  }
+  return am5.Color.fromString("#888888");
+}
+
+/**
+ * Map series resolution to a DateAxis `baseInterval`.
+ */
+function baseIntervalFor(resolution: string): { timeUnit: "minute" | "hour" | "day"; count: number } {
+  switch (resolution) {
+    case "1h":
+      return { timeUnit: "hour", count: 1 };
+    case "6h":
+      return { timeUnit: "hour", count: 6 };
+    case "1D":
+      return { timeUnit: "day", count: 1 };
+    case "15min":
+    default:
+      return { timeUnit: "minute", count: 15 };
+  }
+}
+
+/**
+ * Merge contiguous disrupted daily PortWatch points into axis bands.
+ */
+function buildDisruptionBands(
+  points: ReadonlyArray<TrafficPoint & { t: number }>,
+): DisruptionBand[] {
+  const bands: Array<[number, number]> = [];
+  for (const point of points) {
+    if (!point.disrupted) {
+      continue;
+    }
+    const last = bands[bands.length - 1];
+    if (last && point.t - last[1] <= DAY_MS) {
+      last[1] = point.t + DAY_MS;
+    } else {
+      bands.push([point.t, point.t + DAY_MS]);
+    }
+  }
+  return bands;
+}
+
+/**
+ * Y-domain for risk z (clip extremes, keep threshold visible).
+ */
+function computeZDomain(
+  points: ReadonlyArray<SeriesPoint & { t: number }>,
+  viewRange: TimeRange,
+  alertZ: number,
+): { min: number; max: number } {
+  const vis = points.filter((point) => point.t >= viewRange[0] && point.t <= viewRange[1]);
+  const source = vis.length > 0 ? vis : points;
+  const zs = source.map((point) => point.z).filter((value): value is number => value != null);
+  const zMax = Math.max(alertZ + 1, Math.min(Z_CLIP, Math.max(...zs, 0) * 1.1));
+  const zMin = Math.min(-2, ...zs);
+  return { min: Number.isFinite(zMin) ? zMin : -2, max: Number.isFinite(zMax) ? zMax : alertZ + 1 };
+}
+
+/**
+ * Subscribe to light/dark (and optional `data-theme`) so charts re-theme.
+ */
+function useChartTheme(hostRef: React.RefObject<HTMLElement | null>): ChartTheme {
+  const [theme, setTheme] = useState<ChartTheme>(() => readChartTheme(null));
+
+  useEffect(() => {
+    const refresh = (): void => {
+      setTheme(readChartTheme(hostRef.current));
+    };
+    refresh();
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    mq.addEventListener("change", refresh);
+    const observer = new MutationObserver(refresh);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme", "class", "style"],
+    });
+    return () => {
+      mq.removeEventListener("change", refresh);
+      observer.disconnect();
+    };
+  }, [hostRef]);
+
+  return theme;
+}
+
+/**
+ * Build a themed XY line chart inside an AmCharts root.
+ * Pan/zoom of the date window is driven externally via `setWindow` (legacy parity).
+ */
+function createLineChart(
+  root: am5.Root,
+  opts: {
+    heightHint: number;
+    baseInterval: { timeUnit: "minute" | "hour" | "day"; count: number };
+    yMin: number;
+    yMax: number;
+    yNumberFormat: string;
+    tipDigits: number;
+    theme: ChartTheme;
+    seriesSpecs: ReadonlyArray<{ name: string; color: string; dash?: boolean; width?: number }>;
+  },
+): LineChartHandles {
+  root.setThemes([]);
+  root.numberFormatter.set("numberFormat", opts.yNumberFormat);
+  root.dateFormatter.setAll({
+    dateFields: ["valueX"],
+    dateFormat: "yyyy-MM-dd HH:mm",
+  });
+
+  const interfaceColors = root.interfaceColors;
+  interfaceColors.setAll({
+    grid: cssToColor(opts.theme.grid),
+    text: cssToColor(opts.theme.ink3),
+    alternativeText: cssToColor(opts.theme.ink),
+    background: cssToColor(opts.theme.surface),
+    alternativeBackground: cssToColor(opts.theme.ink),
+  });
+
+  const chart = root.container.children.push(
+    am5xy.XYChart.new(root, {
+      panX: false,
+      panY: false,
+      wheelX: "none",
+      wheelY: "none",
+      paddingLeft: 0,
+      paddingRight: 8,
+      paddingTop: 4,
+      paddingBottom: 4,
+      layout: root.verticalLayout,
+    }),
+  );
+
+  const xRenderer = am5xy.AxisRendererX.new(root, {
+    minGridDistance: 70,
+    minorGridEnabled: false,
+  });
+  xRenderer.labels.template.setAll({
+    fontSize: 10,
+    fill: cssToColor(opts.theme.ink3),
+  });
+  xRenderer.grid.template.setAll({
+    stroke: cssToColor(opts.theme.grid),
+    strokeOpacity: 1,
+  });
+
+  const xAxis = chart.xAxes.push(
+    am5xy.DateAxis.new(root, {
+      baseInterval: opts.baseInterval,
+      renderer: xRenderer,
+      tooltip: am5.Tooltip.new(root, {}),
+      strictMinMax: true,
+      maxDeviation: 0,
+    }),
+  );
+
+  const yRenderer = am5xy.AxisRendererY.new(root, {
+    minGridDistance: 28,
+  });
+  yRenderer.labels.template.setAll({
+    fontSize: 10,
+    fill: cssToColor(opts.theme.ink3),
+  });
+  yRenderer.grid.template.setAll({
+    stroke: cssToColor(opts.theme.grid),
+    strokeOpacity: 1,
+  });
+
+  const yAxis = chart.yAxes.push(
+    am5xy.ValueAxis.new(root, {
+      renderer: yRenderer,
+      min: opts.yMin,
+      max: opts.yMax,
+      strictMinMax: true,
+      extraMax: 0,
+      extraMin: 0,
+    }),
+  );
+
+  const cursor = chart.set(
+    "cursor",
+    am5xy.XYCursor.new(root, {
+      behavior: "none",
+      xAxis,
+    }),
+  );
+  cursor.lineY.set("visible", false);
+  cursor.lineX.setAll({
+    stroke: cssToColor(opts.theme.ink3),
+    strokeOpacity: 0.85,
+  });
+
+  const seriesList: am5xy.LineSeries[] = [];
+  for (const spec of opts.seriesSpecs) {
+    const series = chart.series.push(
+      am5xy.LineSeries.new(root, {
+        name: spec.name,
+        xAxis,
+        yAxis,
+        valueXField: "date",
+        valueYField: "value",
+        connect: false,
+        tooltip: am5.Tooltip.new(root, {
+          labelText: `${spec.name}: {valueY}`,
+          pointerOrientation: "horizontal",
+        }),
+      }),
+    );
+    series.strokes.template.setAll({
+      strokeWidth: spec.width ?? 2,
+      stroke: cssToColor(spec.color),
+      strokeDasharray: spec.dash ? [4, 3] : undefined,
+    });
+    series.fills.template.set("visible", false);
+    series.set("snapTooltip", true);
+    seriesList.push(series);
+  }
+
+  cursor.set("snapToSeries", seriesList);
+
+  let thresholdRange: am5.DataItem<am5xy.IValueAxisDataItem> | null = null;
+  let alertSeries: am5xy.LineSeries | null = null;
+  const bandItems: Array<am5.DataItem<am5xy.IDateAxisDataItem>> = [];
+  const alertGuideItems: Array<am5.DataItem<am5xy.IDateAxisDataItem>> = [];
+  const alertSelectRef: { current: ((key: string) => void) | null } = { current: null };
+  const alertColorsRef: {
+    current: { critical: am5.Color; surface: am5.Color } | null;
+  } = { current: null };
+
+  const handles: LineChartHandles = {
+    chart,
+    xAxis,
+    yAxis,
+    series: seriesList,
+    cursor,
+    setWindow(range: TimeRange): void {
+      xAxis.setAll({
+        min: range[0],
+        max: range[1],
+      });
+      xAxis.zoom(0, 1, 0);
+    },
+    setSeriesData(seriesIndex: number, data: ReadonlyArray<DateValuePoint>): void {
+      const series = seriesList[seriesIndex];
+      if (!series) {
+        return;
+      }
+      series.data.setAll([...data]);
+    },
+    setYDomain(min: number, max: number): void {
+      yAxis.setAll({ min, max });
+    },
+    setBands(bands: ReadonlyArray<DisruptionBand>, fill: am5.Color): void {
+      for (const item of bandItems) {
+        xAxis.axisRanges.removeValue(item);
+      }
+      bandItems.length = 0;
+      for (const band of bands) {
+        const item = xAxis.makeDataItem({
+          value: band[0],
+          endValue: band[1],
+        });
+        const range = xAxis.createAxisRange(item);
+        const axisFill = range.get("axisFill");
+        if (axisFill) {
+          axisFill.setAll({
+            visible: true,
+            fill,
+            fillOpacity: 0.35,
+          });
+        }
+        const grid = range.get("grid");
+        if (grid) {
+          grid.set("visible", false);
+        }
+        bandItems.push(item);
+      }
+    },
+    setThreshold(value: number | null, label: string, color: am5.Color): void {
+      if (thresholdRange) {
+        yAxis.axisRanges.removeValue(thresholdRange);
+        thresholdRange = null;
+      }
+      if (value == null) {
+        return;
+      }
+      const item = yAxis.makeDataItem({ value });
+      const range = yAxis.createAxisRange(item);
+      const grid = range.get("grid");
+      if (grid) {
+        grid.setAll({
+          stroke: color,
+          strokeOpacity: 0.9,
+          strokeDasharray: [4, 3],
+          strokeWidth: 1,
+        });
+      }
+      const rangeLabel = range.get("label");
+      if (rangeLabel) {
+        rangeLabel.setAll({
+          text: label,
+          fill: color,
+          fontSize: 10,
+          centerX: am5.p0,
+          x: 4,
+          dy: -4,
+          background: am5.RoundedRectangle.new(root, {
+            fill: cssToColor(opts.theme.surface),
+            fillOpacity: 0.85,
+          }),
+        });
+      }
+      thresholdRange = item;
+    },
+    setAlertMarkers(markers, colors, onSelect): void {
+      alertSelectRef.current = onSelect;
+      alertColorsRef.current = colors;
+      if (!alertSeries) {
+        alertSeries = chart.series.push(
+          am5xy.LineSeries.new(root, {
+            name: "alerts",
+            xAxis,
+            yAxis,
+            valueXField: "date",
+            valueYField: "value",
+            connect: false,
+          }),
+        );
+        alertSeries.strokes.template.set("visible", false);
+        alertSeries.fills.template.set("visible", false);
+        alertSeries.bullets.push((_root, _series, dataItem) => {
+          const context = dataItem.dataContext;
+          const selected = isAlertMarkerPoint(context) ? context.selected : false;
+          const size = selected ? 12 : 10;
+          const activeColors = alertColorsRef.current;
+          const triangle = am5.Triangle.new(root, {
+            width: size,
+            height: selected ? 10 : 8,
+            fill: activeColors?.critical ?? cssToColor("#d03b3b"),
+            stroke: activeColors?.surface ?? cssToColor("#fcfcfb"),
+            strokeWidth: 2,
+            centerX: am5.p50,
+            centerY: am5.p50,
+            cursorOverStyle: "pointer",
+            tooltipText: "{label}",
+          });
+          triangle.events.on("click", (ev) => {
+            const item = ev.target.dataItem;
+            if (!item) {
+              return;
+            }
+            const ctx = item.dataContext;
+            if (isAlertMarkerPoint(ctx)) {
+              alertSelectRef.current?.(ctx.key);
+            }
+          });
+          return am5.Bullet.new(root, {
+            locationY: 0,
+            sprite: triangle,
+          });
+        });
+      }
+
+      for (const item of alertGuideItems) {
+        xAxis.axisRanges.removeValue(item);
+      }
+      alertGuideItems.length = 0;
+
+      for (const marker of markers) {
+        if (!marker.selected) {
+          continue;
+        }
+        const guide = xAxis.makeDataItem({
+          value: marker.date,
+        });
+        const range = xAxis.createAxisRange(guide);
+        const grid = range.get("grid");
+        if (grid) {
+          grid.setAll({
+            stroke: colors.critical,
+            strokeWidth: 1.2,
+            strokeDasharray: [3, 2],
+            strokeOpacity: 1,
+          });
+        }
+        const axisFill = range.get("axisFill");
+        if (axisFill) {
+          axisFill.set("visible", false);
+        }
+        alertGuideItems.push(guide);
+      }
+
+      alertSeries.data.setAll(markers.map((marker) => ({ ...marker })));
+    },
+    setStrokeColors(colors, dashes): void {
+      seriesList.forEach((series, index) => {
+        const color = colors[index];
+        if (!color) {
+          return;
+        }
+        series.strokes.template.setAll({
+          stroke: color,
+          strokeDasharray: dashes?.[index] ? [4, 3] : undefined,
+        });
+      });
+      cursor.lineX.set("stroke", cssToColor(opts.theme.ink3));
+    },
+    setInterfaceColors(theme: ChartTheme): void {
+      interfaceColors.setAll({
+        grid: cssToColor(theme.grid),
+        text: cssToColor(theme.ink3),
+        alternativeText: cssToColor(theme.ink),
+        background: cssToColor(theme.surface),
+        alternativeBackground: cssToColor(theme.ink),
+      });
+      xRenderer.labels.template.set("fill", cssToColor(theme.ink3));
+      yRenderer.labels.template.set("fill", cssToColor(theme.ink3));
+      xRenderer.grid.template.set("stroke", cssToColor(theme.grid));
+      yRenderer.grid.template.set("stroke", cssToColor(theme.grid));
+      cursor.lineX.set("stroke", cssToColor(theme.ink3));
+    },
+  };
+
+  void opts.heightHint;
+  void opts.tipDigits;
+
+  return handles;
+}
+
+/**
+ * Attach cursor → hover time reporting for a chart.
+ */
+function wireCursorHover(
+  handles: LineChartHandles,
+  onHover: (t: number | null) => void,
+): void {
+  const { cursor, xAxis, chart } = handles;
+  cursor.events.on("cursormoved", () => {
+    const position = cursor.getPrivate("positionX");
+    if (position == null) {
+      onHover(null);
+      return;
+    }
+    const axisPos = xAxis.toAxisPosition(position);
+    const value = xAxis.positionToValue(axisPos);
+    if (!Number.isFinite(value)) {
+      onHover(null);
+      return;
+    }
+    onHover(value);
+  });
+  chart.plotContainer.events.on("pointerout", () => {
+    onHover(null);
+  });
+}
+
+/**
+ * Three stacked AmCharts XY charts: risk z, long-run level %, PortWatch traffic.
+ * Shared cursor via `syncWith`; pan/wheel updates `viewRange` through callbacks.
+ */
+export function SeriesCharts({
+  points,
+  trafficPoints,
+  alertsInView,
+  viewRange,
+  fullRange = null,
+  resolution,
+  alertZ,
+  signal,
+  location,
+  selectedAlertKey,
+  hoverT,
+  onHover,
+  onSelectAlert,
+  onViewRangeChange,
+}: SeriesChartsProps): ReactElement {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const theme = useChartTheme(hostRef);
+  const dragRef = useRef<ChartDrag | null>(null);
+  const viewRangeRef = useRef<TimeRange | null>(viewRange);
+  const fullRangeRef = useRef<TimeRange | null>(fullRange);
+  const callbacksRef = useRef({
+    onHover,
+    onSelectAlert,
+    onViewRangeChange,
+  });
+
+  // hoverT is owned by App for parity; charts drive it via onHover (AmCharts cursor).
+  void hoverT;
+
+  const signalName = signal ? signalLabel(signal) : "signal";
+  const trafficNoun = location?.kind === "port" ? "port calls" : "transits";
+  const smoothDays = location?.smooth_days ?? 3;
+  const hasTraffic = trafficPoints.length > 0;
+  const snapMs = SNAP_MS[resolution] ?? 9e5;
+
+  useEffect(() => {
+    viewRangeRef.current = viewRange;
+    fullRangeRef.current = fullRange;
+    callbacksRef.current = { onHover, onSelectAlert, onViewRangeChange };
+  }, [viewRange, fullRange, onHover, onSelectAlert, onViewRangeChange]);
+
+  /**
+   * Apply a shifted/zoomed window, clamping to `fullRange` when available.
+   */
+  function applyPan(nextA: number, nextB: number, debounceFetch: boolean): void {
+    const full = fullRangeRef.current;
+    const next: TimeRange = full ? clampRange(full, nextA, nextB) : [nextA, nextB];
+    startTransition(() => {
+      callbacksRef.current.onViewRangeChange(next, debounceFetch);
+    });
+  }
+
+  const zSetup = useAmChart(
+    (root) => {
+      const handles = createLineChart(root, {
+        heightHint: Z_HEIGHT,
+        baseInterval: baseIntervalFor(resolution),
+        yMin: -2,
+        yMax: alertZ + 1,
+        yNumberFormat: "#.##",
+        tipDigits: 2,
+        theme,
+        seriesSpecs: [{ name: "z", color: theme.s1 }],
+      });
+      wireCursorHover(handles, (t) => {
+        callbacksRef.current.onHover(t);
+      });
+      return handles;
+    },
+    [theme.key, resolution, alertZ],
+  );
+
+  const levelSetup = useAmChart(
+    (root) => {
+      const handles = createLineChart(root, {
+        heightHint: LEVEL_HEIGHT,
+        baseInterval: baseIntervalFor(resolution),
+        yMin: 0,
+        yMax: 100,
+        yNumberFormat: "#'%'",
+        tipDigits: 0,
+        theme,
+        seriesSpecs: [{ name: "level", color: theme.ink }],
+      });
+      wireCursorHover(handles, (t) => {
+        callbacksRef.current.onHover(t);
+      });
+      return handles;
+    },
+    [theme.key, resolution],
+  );
+
+  const trafficSetup = useAmChart(
+    (root) => {
+      const handles = createLineChart(root, {
+        heightHint: TRAFFIC_HEIGHT,
+        baseInterval: { timeUnit: "day", count: 1 },
+        yMin: 0,
+        yMax: 1,
+        yNumberFormat: "#.",
+        tipDigits: 0,
+        theme,
+        seriesSpecs: [
+          { name: `${smoothDays}-day mean`, color: theme.ink },
+          { name: "baseline", color: theme.ink2, dash: true, width: 1.5 },
+        ],
+      });
+      wireCursorHover(handles, (t) => {
+        callbacksRef.current.onHover(t);
+      });
+      return handles;
+    },
+    [theme.key, smoothDays, hasTraffic],
+  );
+
+  /** Sync vertical cursors across mounted charts. */
+  useEffect(() => {
+    const cursors: am5xy.XYCursor[] = [];
+    if (zSetup.result) {
+      cursors.push(zSetup.result.cursor);
+    }
+    if (levelSetup.result) {
+      cursors.push(levelSetup.result.cursor);
+    }
+    if (hasTraffic && trafficSetup.result) {
+      cursors.push(trafficSetup.result.cursor);
+    }
+    for (const cursor of cursors) {
+      const others = cursors.filter((item) => item !== cursor);
+      cursor.set("syncWith", others);
+    }
+  }, [zSetup.result, levelSetup.result, trafficSetup.result, hasTraffic]);
+
+  /** Push series / window / markers when inputs change. */
+  useEffect(() => {
+    const z = zSetup.result;
+    const level = levelSetup.result;
+    if (!z || !level || !viewRange) {
+      return;
+    }
+
+    const zDomain = computeZDomain(points, viewRange, alertZ);
+    z.setWindow(viewRange);
+    z.setYDomain(zDomain.min, zDomain.max);
+    z.setSeriesData(
+      0,
+      points.map((point) => ({ date: point.t, value: point.z })),
+    );
+    z.setThreshold(alertZ, `alert threshold z = ${alertZ}`, cssToColor(theme.ink2));
+    z.setInterfaceColors(theme);
+    z.setStrokeColors([cssToColor(theme.s1)]);
+
+    const markers: AlertMarkerPoint[] = alertsInView.map((alert) => {
+      const key = alertKey(alert);
+      return {
+        date: Date.parse(alert.time),
+        value: alert.z ?? alertZ,
+        key,
+        selected: key === selectedAlertKey,
+        label: `Alert, z ${fmt(alert.z)} · click for news`,
+      };
+    });
+    z.setAlertMarkers(
+      markers,
+      { critical: cssToColor(theme.critical), surface: cssToColor(theme.surface) },
+      (key) => {
+        callbacksRef.current.onSelectAlert(key);
+      },
+    );
+
+    level.setWindow(viewRange);
+    level.setYDomain(0, 100);
+    level.setSeriesData(
+      0,
+      points.map((point) => ({ date: point.t, value: point.level_pct })),
+    );
+    level.setInterfaceColors(theme);
+    level.setStrokeColors([cssToColor(theme.ink)]);
+  }, [
+    zSetup.result,
+    levelSetup.result,
+    points,
+    viewRange,
+    alertZ,
+    alertsInView,
+    selectedAlertKey,
+    theme,
+  ]);
+
+  /** PortWatch series + disruption bands. */
+  useEffect(() => {
+    const traffic = trafficSetup.result;
+    if (!traffic || !viewRange || !hasTraffic) {
+      return;
+    }
+    const tMax = Math.max(
+      1,
+      ...trafficPoints.map((point) => Math.max(point.transits ?? 0, point.baseline ?? 0)),
+    );
+    traffic.setWindow(viewRange);
+    traffic.setYDomain(0, tMax * 1.1);
+    traffic.setSeriesData(
+      0,
+      trafficPoints.map((point) => ({ date: point.t, value: point.smooth })),
+    );
+    traffic.setSeriesData(
+      1,
+      trafficPoints.map((point) => ({ date: point.t, value: point.baseline })),
+    );
+    traffic.setBands(buildDisruptionBands(trafficPoints), cssToColor(theme.shade));
+    traffic.setInterfaceColors(theme);
+    traffic.setStrokeColors([cssToColor(theme.ink), cssToColor(theme.ink2)], [false, true]);
+  }, [trafficSetup.result, trafficPoints, viewRange, hasTraffic, theme]);
+
+  /**
+   * Begin drag-pan on a chart plot (legacy shared `chartDrag`).
+   */
+  function handlePointerDown(event: ReactPointerEvent<HTMLDivElement>): void {
+    if (event.button !== 0 || !viewRange) {
+      return;
+    }
+    const width = event.currentTarget.clientWidth || 600;
+    dragRef.current = {
+      pointerId: event.pointerId,
+      x0: event.clientX,
+      width,
+      startT: viewRange[0],
+      endT: viewRange[1],
+      moved: false,
+    };
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function handlePointerMove(event: ReactPointerEvent<HTMLDivElement>): void {
+    const drag = dragRef.current;
+    if (!drag || event.pointerId !== drag.pointerId) {
+      return;
+    }
+    const dx = event.clientX - drag.x0;
+    if (!drag.moved && Math.abs(dx) < 5) {
+      return;
+    }
+    drag.moved = true;
+    const shift = -(dx / Math.max(drag.width, 1)) * (drag.endT - drag.startT);
+    applyPan(drag.startT + shift, drag.endT + shift, false);
+  }
+
+  function handlePointerUp(event: ReactPointerEvent<HTMLDivElement>): void {
+    const drag = dragRef.current;
+    if (!drag || event.pointerId !== drag.pointerId) {
+      return;
+    }
+    const moved = drag.moved;
+    dragRef.current = null;
+    if (moved) {
+      const current = viewRangeRef.current;
+      if (current) {
+        callbacksRef.current.onViewRangeChange(current, true);
+      }
+    }
+  }
+
+  /**
+   * Horizontal wheel / shift+wheel pans the date window (legacy parity).
+   */
+  function handleWheel(event: ReactWheelEvent<HTMLDivElement>): void {
+    if (!viewRange) {
+      return;
+    }
+    const horiz = Math.abs(event.deltaX) > Math.abs(event.deltaY);
+    if (!horiz && !event.shiftKey) {
+      return;
+    }
+    event.preventDefault();
+    const delta = horiz ? event.deltaX : event.deltaY;
+    const width = Math.max(event.currentTarget.clientWidth, 200);
+    const span = viewRange[1] - viewRange[0];
+    const shift = (delta / width) * span;
+    applyPan(viewRange[0] + shift, viewRange[1] + shift, true);
+  }
+
+  const showCharts = Boolean(viewRange && points.length > 0);
+
+  return (
+    <div ref={hostRef} className="series-charts" data-snap-ms={snapMs}>
+      <div className="chart" id="c-z">
+        <div className="title">
+          <b>Risk z</b>
+          <span className="key" style={{ color: "var(--s1)" }}>
+            <i />
+            {signalName}
+          </span>
+          <span className="key" style={{ color: "var(--critical)" }}>
+            ▲ alert
+          </span>
+          <span>
+            clipped at {Z_CLIP} · drag chart or bar to scroll · click ▲ for news
+          </span>
+        </div>
+        {showCharts ? (
+          <div
+            ref={zSetup.ref}
+            className="chart-pan"
+            style={{ height: Z_HEIGHT, width: "100%" }}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerUp}
+            onWheel={handleWheel}
+          />
+        ) : null}
+      </div>
+
+      <div className="chart" id="c-level">
+        <div className="title">
+          <b>Long-run risk level</b>
+          <span>
+            percentile of the current score among all earlier scores; stays high while risk
+            persists
+          </span>
+        </div>
+        {showCharts ? (
+          <div
+            ref={levelSetup.ref}
+            className="chart-pan"
+            style={{ height: LEVEL_HEIGHT, width: "100%" }}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerUp}
+            onWheel={handleWheel}
+          />
+        ) : null}
+      </div>
+
+      <div className="chart" id="c-traffic">
+        <div className="title">
+          <b>{`PortWatch daily ${trafficNoun}`}</b>
+          {hasTraffic ? (
+            <>
+              <span>(ground truth, published weekly)</span>
+              <span className="key" style={{ color: "var(--ink)" }}>
+                <i />
+                {`${smoothDays}-day mean`}
+              </span>
+              <span className="key" style={{ color: "var(--ink-2)" }}>
+                <i className="dash" />
+                baseline
+              </span>
+              <span className="key" style={{ color: "var(--serious)" }}>
+                <i className="box" style={{ background: "var(--shade)" }} />
+                disruption
+              </span>
+            </>
+          ) : null}
+        </div>
+        {showCharts && hasTraffic ? (
+          <div
+            ref={trafficSetup.ref}
+            className="chart-pan"
+            style={{ height: TRAFFIC_HEIGHT, width: "100%" }}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerUp}
+            onWheel={handleWheel}
+          />
+        ) : null}
+        {showCharts && !hasTraffic ? (
+          <p className="empty">
+            No PortWatch data in this window yet: PortWatch publishes weekly, about a week
+            behind. Pick a longer range or scroll earlier to compare with traffic.
+          </p>
+        ) : null}
+      </div>
+
+      <p className="note" id="charts-resolution-note">
+        {`Series resolution: ${resolution}${
+          showCharts ? " · shared cursor across charts · pan/zoom updates the window" : ""
+        }`}
+      </p>
+    </div>
   );
 }

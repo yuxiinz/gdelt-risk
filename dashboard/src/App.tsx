@@ -674,6 +674,7 @@ function DashboardApp(): ReactElement {
             trafficPoints={trafficPts}
             alertsInView={alertsInView}
             viewRange={view.viewRange}
+            fullRange={view.fullRange}
             resolution={String(chartRes)}
             alertZ={meta.alert_z}
             signal={filters.signal}
