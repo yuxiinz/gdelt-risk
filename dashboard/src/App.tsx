@@ -2,6 +2,7 @@ import {
   startTransition,
   useEffect,
   useEffectEvent,
+  useMemo,
   useRef,
   useState,
   type ReactElement,
@@ -27,6 +28,7 @@ import type {
   TrafficPoint,
 } from "./api/types.ts";
 import { AlertsPanel } from "./components/AlertsPanel.tsx";
+import { ChartErrorBoundary } from "./components/ChartErrorBoundary.tsx";
 import { Filters } from "./components/Filters.tsx";
 import { MetricTiles, type MetricTile } from "./components/MetricTiles.tsx";
 import { RankingTable } from "./components/RankingTable.tsx";
@@ -49,7 +51,6 @@ import {
   PAN_FETCH_DEBOUNCE_MS,
   SIGNAL_LABEL,
   signalsForVariant,
-  SNAP_MS,
   syncFiltersFromView,
   VARIANT_LABEL,
   type DashboardFilters,
@@ -142,7 +143,6 @@ function DashboardApp(): ReactElement {
   const panFetchTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const prevLatestRef = useRef<string | null>(null);
-  const panCountRef = useRef(0);
 
   const overview = useOverview(filters.loc, filters.variant, filters.signal);
   const detail = useDetailWindow({
@@ -237,27 +237,6 @@ function DashboardApp(): ReactElement {
         ? Date.parse(series.points[series.points.length - 1]?.time ?? "")
         : null;
 
-    // #region agent log
-    fetch("http://127.0.0.1:7825/ingest/13c4f211-da4f-48ef-89dc-52b4dac68179", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Debug-Session-Id": "b2bfa8" },
-      body: JSON.stringify({
-        sessionId: "b2bfa8",
-        runId: "post-fix",
-        hypothesisId: "H1-fix",
-        location: "App.tsx:seed-viewRange",
-        message: "Seeding fullRange/viewRange",
-        data: {
-          fromOverview: overview.data?.range != null,
-          range,
-          detailPts: series?.points.length ?? 0,
-          overviewPts: overview.data?.series.points.length ?? 0,
-        },
-        timestamp: Date.now(),
-      }),
-    }).catch(() => {});
-    // #endregion
-
     setView((prev) => {
       const nextFull: TimeRange = [range[0], range[1]];
       if (prev.viewRange) {
@@ -337,30 +316,33 @@ function DashboardApp(): ReactElement {
     });
   }, [status?.latest, filters, view.fullRange, view.viewRange, fetchWindow]);
 
-  const detPts = withTime(detail.data?.series.points ?? []);
-  const ovPts = withTime(overview.data?.series.points ?? []);
+  /** Stable point arrays — never rebuild on every viewRange pan frame. */
+  const detPts = useMemo(
+    () => withTime(detail.data?.series.points ?? []),
+    [detail.data?.series.points],
+  );
+  const ovPts = useMemo(
+    () => withTime(overview.data?.series.points ?? []),
+    [overview.data?.series.points],
+  );
   const usedRes =
     detail.data?.series.resolution ?? overview.data?.series.resolution ?? "15min";
 
-  /** Prefer windowed series when it covers the view; else fall back to overview. */
-  let chartPts: Array<SeriesPoint & { t: number }> = detPts;
-  let chartRes = usedRes;
-  if (view.viewRange && ovPts.length > 0) {
-    const [v0, v1] = view.viewRange;
-    const snap = SNAP_MS[String(detail.data?.series.resolution ?? "15min")] ?? 9e5;
-    const detCovers =
-      detPts.length > 0 &&
-      (detPts[0]?.t ?? 0) <= v0 + snap * 2 &&
-      (detPts[detPts.length - 1]?.t ?? 0) >= v1 - 2 * DAY_MS;
-    if (!detCovers) {
-      chartPts = ovPts.filter((point) => point.t >= v0 - DAY_MS && point.t <= v1 + DAY_MS);
-      chartRes = overview.data?.series.resolution ?? usedRes;
+  /**
+   * Chart series source stays referentially stable while dragging.
+   * AmCharts DateAxis window clips; do not re-slice by viewRange each pointermove
+   * (that re-triggered setSeriesData and froze the page).
+   */
+  const chartPts: Array<SeriesPoint & { t: number }> = useMemo(() => {
+    if (detPts.length > 0) {
+      return detPts;
     }
-  }
-  if (chartPts.length === 0 && ovPts.length > 0) {
-    chartPts = ovPts;
-    chartRes = overview.data?.series.resolution ?? usedRes;
-  }
+    return ovPts;
+  }, [detPts, ovPts]);
+  const chartRes =
+    detPts.length > 0
+      ? (detail.data?.series.resolution ?? usedRes)
+      : (overview.data?.series.resolution ?? usedRes);
 
   const allAlerts: Alert[] =
     overview.data?.alerts && overview.data.alerts.length > 0
@@ -381,13 +363,15 @@ function DashboardApp(): ReactElement {
         ] as const)
       : null;
 
-  const alertsInView =
-    xDomain == null
-      ? []
-      : allAlerts.filter((alert) => {
-          const t = Date.parse(alert.time);
-          return t >= xDomain[0] && t < xDomain[1];
-        });
+  const alertsInView = useMemo(() => {
+    if (xDomain == null) {
+      return [];
+    }
+    return allAlerts.filter((alert) => {
+      const t = Date.parse(alert.time);
+      return t >= xDomain[0] && t < xDomain[1];
+    });
+  }, [allAlerts, xDomain]);
 
   const listAlerts =
     alertsInView.length > 0 || filters.from || filters.to
@@ -437,14 +421,11 @@ function DashboardApp(): ReactElement {
     detail.data?.traffic?.points && detail.data.traffic.points.length > 0
       ? detail.data.traffic
       : overview.data?.traffic;
-  const trafficPts: Array<TrafficPoint & { t: number }> = withTime(
-    trafficSrc?.points ?? [],
-  ).filter((point) => {
-    if (!xDomain) {
-      return true;
-    }
-    return point.t >= xDomain[0] - DAY_MS && point.t <= xDomain[1] + DAY_MS;
-  });
+  /** Full traffic series (stable); axis window clips — no per-pan filter. */
+  const trafficPts: Array<TrafficPoint & { t: number }> = useMemo(
+    () => withTime(trafficSrc?.points ?? []),
+    [trafficSrc?.points],
+  );
 
   const locationMeta =
     meta && filters.loc
@@ -468,44 +449,20 @@ function DashboardApp(): ReactElement {
       return;
     }
     const full = view.fullRange;
-    // #region agent log
-    panCountRef.current += 1;
-    const panCount = panCountRef.current;
-    if (panCount <= 5 || panCount % 20 === 0 || debounceFetch) {
-      fetch("http://127.0.0.1:7825/ingest/13c4f211-da4f-48ef-89dc-52b4dac68179", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-Debug-Session-Id": "b2bfa8" },
-        body: JSON.stringify({
-          sessionId: "b2bfa8",
-          runId: "timeline-pan",
-          hypothesisId: "H6-H7",
-          location: "App.tsx:handlePan",
-          message: "Timeline/chart pan",
-          data: {
-            panCount,
-            debounceFetch,
-            next,
-            full,
-            syncFiltersNow: debounceFetch,
-          },
-          timestamp: Date.now(),
-        }),
-      }).catch(() => {});
-    }
-    // #endregion
+    const rounded: TimeRange = [Math.round(next[0]), Math.round(next[1])];
     startTransition(() => {
       setView((prev) => {
         const cur = prev.viewRange;
-        if (cur && cur[0] === next[0] && cur[1] === next[1]) {
+        if (cur && cur[0] === rounded[0] && cur[1] === rounded[1]) {
           return prev;
         }
-        return { ...prev, viewRange: next };
+        return { ...prev, viewRange: rounded };
       });
     });
     if (!debounceFetch) {
       return;
     }
-    const synced = syncFiltersFromView(full, next);
+    const synced = syncFiltersFromView(full, rounded);
     setFilters((prev) => {
       if (
         prev.days === synced.days &&
@@ -677,17 +634,19 @@ function DashboardApp(): ReactElement {
         />
       </header>
       <main>
-        <RiskMap
-          locations={meta.locations}
-          ranking={ranking}
-          selectedLoc={filters.loc}
-          mapMetric={view.mapMetric}
-          alertZ={meta.alert_z}
-          onSelectLocation={selectLocation}
-          onMapMetricChange={(metric: MapMetric) => {
-            setView((prev) => ({ ...prev, mapMetric: metric }));
-          }}
-        />
+        <ChartErrorBoundary label="Risk map">
+          <RiskMap
+            locations={meta.locations}
+            ranking={ranking}
+            selectedLoc={filters.loc}
+            mapMetric={view.mapMetric}
+            alertZ={meta.alert_z}
+            onSelectLocation={selectLocation}
+            onMapMetricChange={(metric: MapMetric) => {
+              setView((prev) => ({ ...prev, mapMetric: metric }));
+            }}
+          />
+        </ChartErrorBoundary>
 
         <RankingTable
           rows={ranking}
@@ -752,26 +711,28 @@ function DashboardApp(): ReactElement {
 
           <MetricTiles tiles={tiles} />
 
-          <SeriesCharts
-            points={chartPts}
-            trafficPoints={trafficPts}
-            alertsInView={alertsInView}
-            viewRange={view.viewRange}
-            fullRange={view.fullRange}
-            resolution={String(chartRes)}
-            alertZ={meta.alert_z}
-            signal={filters.signal}
-            location={locationMeta}
-            selectedAlertKey={view.selectedAlertKey}
-            hoverT={view.hoverT}
-            onHover={(t) => {
-              setView((prev) => ({ ...prev, hoverT: t }));
-            }}
-            onSelectAlert={(key) => {
-              selectAlert(key, false);
-            }}
-            onViewRangeChange={handlePan}
-          />
+          <ChartErrorBoundary label="Series charts">
+            <SeriesCharts
+              points={chartPts}
+              trafficPoints={trafficPts}
+              alertsInView={allAlerts}
+              viewRange={view.viewRange}
+              fullRange={view.fullRange}
+              resolution={String(chartRes)}
+              alertZ={meta.alert_z}
+              signal={filters.signal}
+              location={locationMeta}
+              selectedAlertKey={view.selectedAlertKey}
+              hoverT={view.hoverT}
+              onHover={(t) => {
+                setView((prev) => ({ ...prev, hoverT: t }));
+              }}
+              onSelectAlert={(key) => {
+                selectAlert(key, false);
+              }}
+              onViewRangeChange={handlePan}
+            />
+          </ChartErrorBoundary>
 
           <AlertsPanel
             alerts={listAlerts}

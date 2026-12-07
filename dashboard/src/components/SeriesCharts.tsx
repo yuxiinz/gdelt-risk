@@ -110,6 +110,8 @@ type ChartDrag = {
   startT: number;
   endT: number;
   moved: boolean;
+  /** Latest window during drag; committed to React only on pointerup. */
+  pending: TimeRange | null;
 };
 
 type LineChartHandles = {
@@ -406,6 +408,11 @@ function createLineChart(
     current: { critical: am5.Color; surface: am5.Color } | null;
   } = { current: null };
 
+  /** Skip updates after useAmChart disposes the root (avoids "Template is disposed"). */
+  function alive(): boolean {
+    return !root.isDisposed();
+  }
+
   const handles: LineChartHandles = {
     chart,
     xAxis,
@@ -413,23 +420,36 @@ function createLineChart(
     series: seriesList,
     cursor,
     setWindow(range: TimeRange): void {
+      if (!alive()) {
+        return;
+      }
+      // Only set absolute min/max. Calling zoom() every pan frame can hang/crash AmCharts.
       xAxis.setAll({
         min: range[0],
         max: range[1],
+        strictMinMax: true,
       });
-      xAxis.zoom(0, 1, 0);
     },
     setSeriesData(seriesIndex: number, data: ReadonlyArray<DateValuePoint>): void {
+      if (!alive()) {
+        return;
+      }
       const series = seriesList[seriesIndex];
-      if (!series) {
+      if (!series || series.isDisposed()) {
         return;
       }
       series.data.setAll([...data]);
     },
     setYDomain(min: number, max: number): void {
+      if (!alive()) {
+        return;
+      }
       yAxis.setAll({ min, max });
     },
     setBands(bands: ReadonlyArray<DisruptionBand>, fill: am5.Color): void {
+      if (!alive()) {
+        return;
+      }
       for (const item of bandItems) {
         xAxis.axisRanges.removeValue(item);
       }
@@ -456,6 +476,9 @@ function createLineChart(
       }
     },
     setThreshold(value: number | null, label: string, color: am5.Color): void {
+      if (!alive()) {
+        return;
+      }
       if (thresholdRange) {
         yAxis.axisRanges.removeValue(thresholdRange);
         thresholdRange = null;
@@ -492,9 +515,12 @@ function createLineChart(
       thresholdRange = item;
     },
     setAlertMarkers(markers, colors, onSelect): void {
+      if (!alive()) {
+        return;
+      }
       alertSelectRef.current = onSelect;
       alertColorsRef.current = colors;
-      if (!alertSeries) {
+      if (!alertSeries || alertSeries.isDisposed()) {
         alertSeries = chart.series.push(
           am5xy.LineSeries.new(root, {
             name: "alerts",
@@ -508,6 +534,9 @@ function createLineChart(
         alertSeries.strokes.template.set("visible", false);
         alertSeries.fills.template.set("visible", false);
         alertSeries.bullets.push((_root, _series, dataItem) => {
+          if (!alive()) {
+            return am5.Bullet.new(root, { sprite: am5.Container.new(root, {}) });
+          }
           const context = dataItem.dataContext;
           const selected = isAlertMarkerPoint(context) ? context.selected : false;
           const size = selected ? 12 : 10;
@@ -572,9 +601,12 @@ function createLineChart(
       alertSeries.data.setAll(markers.map((marker) => ({ ...marker })));
     },
     setStrokeColors(colors, dashes): void {
+      if (!alive()) {
+        return;
+      }
       seriesList.forEach((series, index) => {
         const color = colors[index];
-        if (!color) {
+        if (!color || series.isDisposed()) {
           return;
         }
         series.strokes.template.setAll({
@@ -582,21 +614,28 @@ function createLineChart(
           strokeDasharray: dashes?.[index] ? [4, 3] : undefined,
         });
       });
-      cursor.lineX.set("stroke", cssToColor(opts.theme.ink3));
+      if (!cursor.isDisposed()) {
+        cursor.lineX.set("stroke", cssToColor(opts.theme.ink3));
+      }
     },
-    setInterfaceColors(theme: ChartTheme): void {
+    setInterfaceColors(nextTheme: ChartTheme): void {
+      if (!alive()) {
+        return;
+      }
       interfaceColors.setAll({
-        grid: cssToColor(theme.grid),
-        text: cssToColor(theme.ink3),
-        alternativeText: cssToColor(theme.ink),
-        background: cssToColor(theme.surface),
-        alternativeBackground: cssToColor(theme.ink),
+        grid: cssToColor(nextTheme.grid),
+        text: cssToColor(nextTheme.ink3),
+        alternativeText: cssToColor(nextTheme.ink),
+        background: cssToColor(nextTheme.surface),
+        alternativeBackground: cssToColor(nextTheme.ink),
       });
-      xRenderer.labels.template.set("fill", cssToColor(theme.ink3));
-      yRenderer.labels.template.set("fill", cssToColor(theme.ink3));
-      xRenderer.grid.template.set("stroke", cssToColor(theme.grid));
-      yRenderer.grid.template.set("stroke", cssToColor(theme.grid));
-      cursor.lineX.set("stroke", cssToColor(theme.ink3));
+      xRenderer.labels.template.set("fill", cssToColor(nextTheme.ink3));
+      yRenderer.labels.template.set("fill", cssToColor(nextTheme.ink3));
+      xRenderer.grid.template.set("stroke", cssToColor(nextTheme.grid));
+      yRenderer.grid.template.set("stroke", cssToColor(nextTheme.grid));
+      if (!cursor.isDisposed()) {
+        cursor.lineX.set("stroke", cssToColor(nextTheme.ink3));
+      }
     },
   };
 
@@ -615,6 +654,9 @@ function wireCursorHover(
 ): void {
   const { cursor, xAxis, chart } = handles;
   cursor.events.on("cursormoved", () => {
+    if (cursor.isDisposed() || xAxis.isDisposed()) {
+      return;
+    }
     const position = cursor.getPrivate("positionX");
     if (position == null) {
       onHover(null);
@@ -629,6 +671,9 @@ function wireCursorHover(
     onHover(value);
   });
   chart.plotContainer.events.on("pointerout", () => {
+    if (chart.isDisposed()) {
+      return;
+    }
     onHover(null);
   });
 }
@@ -690,6 +735,7 @@ export function SeriesCharts({
     });
   }
 
+  // Remount only when series shape changes — not on theme.key (that disposed templates mid-drag).
   const zSetup = useAmChart(
     (root) => {
       const handles = createLineChart(root, {
@@ -707,7 +753,7 @@ export function SeriesCharts({
       });
       return handles;
     },
-    [theme.key, resolution, alertZ],
+    [resolution],
   );
 
   const levelSetup = useAmChart(
@@ -727,7 +773,7 @@ export function SeriesCharts({
       });
       return handles;
     },
-    [theme.key, resolution],
+    [resolution],
   );
 
   const trafficSetup = useAmChart(
@@ -750,7 +796,7 @@ export function SeriesCharts({
       });
       return handles;
     },
-    [theme.key, smoothDays, hasTraffic],
+    [smoothDays, hasTraffic],
   );
 
   /** Sync vertical cursors across mounted charts. */
@@ -771,7 +817,7 @@ export function SeriesCharts({
     }
   }, [zSetup.result, levelSetup.result, trafficSetup.result, hasTraffic]);
 
-  /** Date-window only — must stay cheap; runs on every timeline drag frame. */
+  /** Date-window only — no marker rebuilds (those crashed AmCharts mid-drag). */
   useEffect(() => {
     if (!viewRange) {
       return;
@@ -783,7 +829,7 @@ export function SeriesCharts({
     }
   }, [zSetup.result, levelSetup.result, trafficSetup.result, viewRange, hasTraffic]);
 
-  /** Push series / markers when data or theme changes (not on every pan). */
+  /** Push series + alert markers when data/theme/selection changes (not every drag frame). */
   useEffect(() => {
     const z = zSetup.result;
     const level = levelSetup.result;
@@ -791,8 +837,6 @@ export function SeriesCharts({
       return;
     }
 
-    // Y-domain from loaded points (already window-scoped by App); avoid viewRange dep
-    // so timeline drag does not rewrite thousands of points every pointermove.
     const domainRange: TimeRange =
       viewRangeRef.current ??
       (points.length > 0
@@ -808,16 +852,25 @@ export function SeriesCharts({
     z.setInterfaceColors(theme);
     z.setStrokeColors([cssToColor(theme.s1)]);
 
-    const markers: AlertMarkerPoint[] = alertsInView.map((alert) => {
-      const key = alertKey(alert);
-      return {
-        date: Date.parse(alert.time),
-        value: alert.z ?? alertZ,
-        key,
-        selected: key === selectedAlertKey,
-        label: `Alert, z ${fmt(alert.z)} · click for news`,
-      };
-    });
+    const window = viewRangeRef.current;
+    const markers: AlertMarkerPoint[] = alertsInView
+      .filter((alert) => {
+        if (!window) {
+          return true;
+        }
+        const t = Date.parse(alert.time);
+        return t >= window[0] && t < window[1];
+      })
+      .map((alert) => {
+        const key = alertKey(alert);
+        return {
+          date: Date.parse(alert.time),
+          value: alert.z ?? alertZ,
+          key,
+          selected: key === selectedAlertKey,
+          label: `Alert, z ${fmt(alert.z)} · click for news`,
+        };
+      });
     z.setAlertMarkers(
       markers,
       { critical: cssToColor(theme.critical), surface: cssToColor(theme.surface) },
@@ -882,6 +935,7 @@ export function SeriesCharts({
       startT: viewRange[0],
       endT: viewRange[1],
       moved: false,
+      pending: null,
     };
     event.currentTarget.setPointerCapture(event.pointerId);
   }
@@ -897,7 +951,19 @@ export function SeriesCharts({
     }
     drag.moved = true;
     const shift = -(dx / Math.max(drag.width, 1)) * (drag.endT - drag.startT);
-    applyPan(drag.startT + shift, drag.endT + shift, false);
+    const full = fullRangeRef.current;
+    const raw: TimeRange = [drag.startT + shift, drag.endT + shift];
+    const next: TimeRange = full
+      ? clampRange(full, Math.round(raw[0]), Math.round(raw[1]))
+      : [Math.round(raw[0]), Math.round(raw[1])];
+    drag.pending = next;
+    viewRangeRef.current = next;
+    // Imperative axis update only — React setState every move blanked the page.
+    zSetup.result?.setWindow(next);
+    levelSetup.result?.setWindow(next);
+    if (hasTraffic) {
+      trafficSetup.result?.setWindow(next);
+    }
   }
 
   function handlePointerUp(event: ReactPointerEvent<HTMLDivElement>): void {
@@ -905,13 +971,10 @@ export function SeriesCharts({
     if (!drag || event.pointerId !== drag.pointerId) {
       return;
     }
-    const moved = drag.moved;
+    const pending = drag.pending;
     dragRef.current = null;
-    if (moved) {
-      const current = viewRangeRef.current;
-      if (current) {
-        callbacksRef.current.onViewRangeChange(current, true);
-      }
+    if (drag.moved && pending) {
+      callbacksRef.current.onViewRangeChange(pending, true);
     }
   }
 
@@ -935,78 +998,6 @@ export function SeriesCharts({
   }
 
   const showCharts = Boolean(viewRange && points.length > 0);
-
-  // #region agent log
-  useEffect(() => {
-    const host = hostRef.current;
-    const zEl = host?.querySelector("#c-z .chart-pan");
-    const canvasCount = host?.querySelectorAll("canvas").length ?? 0;
-    fetch("http://127.0.0.1:7825/ingest/13c4f211-da4f-48ef-89dc-52b4dac68179", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Debug-Session-Id": "b2bfa8" },
-      body: JSON.stringify({
-        sessionId: "b2bfa8",
-        runId: "post-fix",
-        hypothesisId: "H1-H2-H3",
-        location: "SeriesCharts.tsx:showCharts",
-        message: "SeriesCharts gate and DOM mount",
-        data: {
-          showCharts,
-          hasViewRange: viewRange != null,
-          viewRange,
-          pointsLen: points.length,
-          trafficLen: trafficPoints.length,
-          hasTraffic,
-          zResult: Boolean(zSetup.result),
-          levelResult: Boolean(levelSetup.result),
-          trafficResult: Boolean(trafficSetup.result),
-          chartPanMounted: Boolean(zEl),
-          chartPanH: zEl instanceof HTMLElement ? zEl.clientHeight : null,
-          canvasCount,
-          hostH: host?.clientHeight ?? null,
-          resolution,
-        },
-        timestamp: Date.now(),
-      }),
-    }).catch(() => {});
-  }, [
-    showCharts,
-    viewRange,
-    points.length,
-    trafficPoints.length,
-    hasTraffic,
-    zSetup.result,
-    levelSetup.result,
-    trafficSetup.result,
-    resolution,
-  ]);
-  // #endregion
-
-  // #region agent log
-  useEffect(() => {
-    const z = zSetup.result;
-    const level = levelSetup.result;
-    fetch("http://127.0.0.1:7825/ingest/13c4f211-da4f-48ef-89dc-52b4dac68179", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Debug-Session-Id": "b2bfa8" },
-      body: JSON.stringify({
-        sessionId: "b2bfa8",
-        runId: "post-fix",
-        hypothesisId: "H3-H5",
-        location: "SeriesCharts.tsx:data-effect-gate",
-        message: "Data push readiness",
-        data: {
-          hasZ: Boolean(z),
-          hasLevel: Boolean(level),
-          hasViewRange: viewRange != null,
-          pointsLen: points.length,
-          willPush: Boolean(z && level && viewRange),
-        },
-        timestamp: Date.now(),
-      }),
-    }).catch(() => {});
-  }, [zSetup.result, levelSetup.result, viewRange, points.length]);
-  // #endregion
 
   return (
     <div ref={hostRef} className="series-charts" data-snap-ms={snapMs}>

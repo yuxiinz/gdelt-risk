@@ -1,8 +1,8 @@
 import {
-  startTransition,
   useEffect,
   useEffectEvent,
   useRef,
+  useState,
   type PointerEvent as ReactPointerEvent,
   type ReactElement,
 } from "react";
@@ -39,7 +39,8 @@ type ThumbDrag = {
 
 /**
  * History scrubber: pan thumb, click-jump, zoom, jump-to-latest.
- * Parity with `#timeline` / `renderTimeline` / `initTimeline` in index.html.
+ * Thumb drag keeps a local preview and commits to the parent only on pointerup
+ * so AmCharts/React are not updated every pointermove (that blanked the page).
  */
 export function Timeline({
   fullRange,
@@ -52,13 +53,15 @@ export function Timeline({
   const trackRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<ThumbDrag | null>(null);
   const lastRangeRef = useRef<TimeRange | null>(viewRange);
-  lastRangeRef.current = viewRange;
+  /** Local thumb position while dragging — avoids parent re-renders mid-drag. */
+  const [dragPreview, setDragPreview] = useState<TimeRange | null>(null);
 
   const hidden = !fullRange || !viewRange || !(fullRange[1] > fullRange[0]);
+  const visibleRange = dragPreview ?? viewRange;
 
   /** Stable pan callback for window listeners (advanced-effect-event-deps). */
-  const panDuringDrag = useEffectEvent((next: TimeRange, debounceFetch: boolean) => {
-    onPan(next, debounceFetch);
+  const panCommit = useEffectEvent((next: TimeRange) => {
+    onPan(next, true);
   });
 
   /**
@@ -73,10 +76,9 @@ export function Timeline({
       const [f0, f1] = fullRange;
       const dt = ((event.clientX - drag.x0) / Math.max(drag.trackWidth, 1)) * (f1 - f0);
       const next = clampRange(fullRange, drag.v0 + dt, drag.v1 + dt);
-      lastRangeRef.current = next;
-      startTransition(() => {
-        panDuringDrag(next, false);
-      });
+      const rounded: TimeRange = [Math.round(next[0]), Math.round(next[1])];
+      lastRangeRef.current = rounded;
+      setDragPreview(rounded);
     }
 
     function onUp(event: PointerEvent): void {
@@ -86,8 +88,9 @@ export function Timeline({
       }
       dragRef.current = null;
       const latest = lastRangeRef.current;
+      setDragPreview(null);
       if (latest) {
-        panDuringDrag(latest, true);
+        panCommit(latest);
       }
     }
 
@@ -101,13 +104,12 @@ export function Timeline({
     };
   }, [fullRange]);
 
-  if (hidden || !fullRange || !viewRange) {
+  if (hidden || !fullRange || !visibleRange) {
     return null;
   }
 
-  // Local copies so nested handlers see narrowed TimeRange (not TimeRange | null).
   const full: TimeRange = fullRange;
-  const visible: TimeRange = viewRange;
+  const visible: TimeRange = visibleRange;
   const [f0, f1] = full;
   const [v0, v1] = visible;
   const span = f1 - f0;
@@ -122,16 +124,10 @@ export function Timeline({
   const fullyZoomedIn = v1 - v0 <= DAY_MS + 9e5;
   const liveEdge = isAtLatest(filters, full, visible);
 
-  /**
-   * Pan by a delta while optionally scheduling a fetch.
-   */
-  function panDelta(deltaStart: number, deltaEnd: number, debounceFetch: boolean): void {
-    onPan(clampRange(full, v0 + deltaStart, v1 + deltaEnd), debounceFetch);
+  function panDelta(deltaStart: number, deltaEnd: number): void {
+    onPan(clampRange(full, v0 + deltaStart, v1 + deltaEnd), true);
   }
 
-  /**
-   * Zoom around live edge (or mid-window) by a multiplicative span factor.
-   */
   function zoomBy(factor: number): void {
     const mid = liveEdge ? v1 : (v0 + v1) / 2;
     const nextSpan = Math.max(DAY_MS, Math.min(f1 - f0, (v1 - v0) * factor));
@@ -139,29 +135,23 @@ export function Timeline({
     onPan(clampRange(full, nextA, nextA + nextSpan), true);
   }
 
-  /**
-   * Begin thumb drag; track width captured once for fractional mapping.
-   */
   function handleThumbDown(event: ReactPointerEvent<HTMLDivElement>): void {
     event.stopPropagation();
     const track = trackRef.current;
-    if (!track) {
+    if (!track || !viewRange) {
       return;
     }
     dragRef.current = {
       pointerId: event.pointerId,
       x0: event.clientX,
       trackWidth: track.clientWidth,
-      v0,
-      v1,
+      v0: viewRange[0],
+      v1: viewRange[1],
     };
+    lastRangeRef.current = viewRange;
     event.currentTarget.setPointerCapture(event.pointerId);
   }
 
-  /**
-   * Click on the track (not the thumb) jumps the window so its center is under the pointer.
-   * Tick marks use `pointer-events: none`, so they never become the event target.
-   */
   function handleTrackDown(event: ReactPointerEvent<HTMLDivElement>): void {
     if (event.target !== event.currentTarget) {
       return;
@@ -186,7 +176,7 @@ export function Timeline({
         disabled={atStart}
         onClick={() => {
           const step = (v1 - v0) * 0.5;
-          panDelta(-step, -step, true);
+          panDelta(-step, -step);
         }}
       >
         ‹
@@ -226,7 +216,7 @@ export function Timeline({
         disabled={atEnd}
         onClick={() => {
           const step = (v1 - v0) * 0.5;
-          panDelta(step, step, true);
+          panDelta(step, step);
         }}
       >
         ›
