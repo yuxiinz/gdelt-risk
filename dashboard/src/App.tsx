@@ -40,7 +40,6 @@ import { Toast } from "./components/Toast.tsx";
 import {
   alertKey,
   computeOverviewRange,
-  DAY_MS,
   fmt,
   fmtTime,
   hasEvidenceUrls,

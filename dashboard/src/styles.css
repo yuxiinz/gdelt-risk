@@ -213,6 +213,7 @@ main {
     r: 6;
     opacity: 0.9;
   }
+
   100% {
     r: 22;
     opacity: 0;
@@ -292,7 +293,7 @@ tr.loc.selected td:first-child {
   min-width: 50px;
 }
 
-.bar > span {
+.bar>span {
   display: block;
   height: 100%;
   background: var(--seq-1);
@@ -682,4 +683,9 @@ svg text {
   font-size: 11px;
   color: var(--ink-3);
   margin-top: 6px;
+}
+
+/* Hide AmCharts free-license logo overlay. */
+canvas.am5-layer-30 {
+  display: none;
 }

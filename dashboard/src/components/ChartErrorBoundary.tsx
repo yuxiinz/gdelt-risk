@@ -25,7 +25,7 @@ export class ChartErrorBoundary extends Component<
     return { errorMessage: error.message };
   }
 
-  public render(): ReactElement {
+  public override render(): ReactElement {
     if (this.state.errorMessage) {
       return (
         <section className="card">
