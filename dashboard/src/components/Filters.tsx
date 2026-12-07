@@ -16,6 +16,12 @@ export type FiltersProps = {
    * Pass `filters.days` when from/to are empty; `null` otherwise.
    */
   activePreset: number | null;
+  /**
+   * Dates mirrored from the current view window when `filters.from` / `filters.to`
+   * are empty (trailing-day presets keep those blank for live-edge / API mode).
+   */
+  mirrorFrom: string;
+  mirrorTo: string;
   onLocationChange: (locationId: string) => void;
   onVariantChange: (variant: string) => void;
   onSignalChange: (signal: string) => void;
@@ -32,6 +38,8 @@ export function Filters({
   meta,
   filters,
   activePreset,
+  mirrorFrom,
+  mirrorTo,
   onLocationChange,
   onVariantChange,
   onSignalChange,
@@ -42,6 +50,9 @@ export function Filters({
   const allowedSignals = filters.variant
     ? signalsForVariant(meta, filters.variant)
     : meta.signals;
+  /** Show mirrored view-window days until the user picks an explicit from/to. */
+  const fromValue = filters.from || mirrorFrom;
+  const toValue = filters.to || mirrorTo;
 
   /**
    * Select change helpers keep handlers typed without inline casts.
@@ -144,7 +155,7 @@ export function Filters({
         <input
           type="date"
           id="f-from"
-          value={filters.from}
+          value={fromValue}
           onChange={handleFrom}
         />
       </label>
@@ -153,7 +164,7 @@ export function Filters({
         <input
           type="date"
           id="f-to"
-          value={filters.to}
+          value={toValue}
           onChange={handleTo}
         />
       </label>

@@ -48,10 +48,9 @@ import {
   initialViewRange,
   isAtLatest,
   PAN_FETCH_DEBOUNCE_MS,
-  SIGNAL_LABEL,
   signalsForVariant,
   syncFiltersFromView,
-  VARIANT_LABEL,
+  toUtcDay,
   type DashboardFilters,
   type DashboardView,
 } from "./state/dashboard.ts";
@@ -442,6 +441,11 @@ function DashboardApp(): ReactElement {
 
   const activePreset =
     filters.from || filters.to ? null : filters.days;
+  /** Fill empty date inputs from the visible window (presets leave from/to blank). */
+  const mirrorFrom = view.viewRange ? toUtcDay(view.viewRange[0]) : "";
+  const mirrorTo = view.viewRange
+    ? toUtcDay(Math.max(view.viewRange[0], view.viewRange[1] - 9e5))
+    : "";
 
   /**
    * Pan / zoom the view window; optionally debounce the detail fetch key.
@@ -663,6 +667,8 @@ function DashboardApp(): ReactElement {
             meta={meta}
             filters={filters}
             activePreset={activePreset}
+            mirrorFrom={mirrorFrom}
+            mirrorTo={mirrorTo}
             onLocationChange={selectLocation}
             onVariantChange={(variant) => {
               const allowed = signalsForVariant(meta, variant);
@@ -690,13 +696,17 @@ function DashboardApp(): ReactElement {
               }));
             }}
             onFromChange={(from) => {
-              const next = { days: 0, from, to: filters.to };
+              // Promote mirrored To when leaving trailing-days mode via From.
+              const to = filters.to || mirrorTo;
+              const next = { days: 0, from, to };
               setFilters((prev) => ({ ...prev, ...next }));
               commitFetchWindow(next);
               setView((prev) => ({ ...prev, viewRange: null }));
             }}
             onToChange={(to) => {
-              const next = { days: 0, from: filters.from, to };
+              // Promote mirrored From when leaving trailing-days mode via To.
+              const from = filters.from || mirrorFrom;
+              const next = { days: 0, from, to };
               setFilters((prev) => ({ ...prev, ...next }));
               commitFetchWindow(next);
               setView((prev) => ({ ...prev, viewRange: null }));
