@@ -19,42 +19,43 @@ Pass `--config` with the scorer's config so both use the same streams (default w
 | `live` | Polls `lastupdate.txt` and catches up **in order** from the last batch recorded in `--state`. A batch is published only when all files of the configured streams can be downloaded; a file still missing after `--grace-minutes` (default 45) is recorded as missing. Once GDELT has published the same kind of file for a later batch, the wait shortens to `--skip-grace-minutes` (default 10), so one skipped file no longer holds up every batch behind it |
 | `replay --start --end [--pace]` | Sends historical data from `--data` in the same message format, for demos and tests |
 
-## Starting from the cluster's snapshot (Atlas)
+## Start from a cluster snapshot (Atlas)
 
-After `dataproc/run_publish.sh` on the cluster ([dataproc/README.md](../dataproc/README.md), step 4):
-
-```bash
-docker compose up -d
-echo "export RISK_MONGO='mongodb+srv://USER:PASSWORD@cluster0.n27g0fr.mongodb.net/'" > .env && chmod 600 .env   # once; .env is git-ignored
-source .env
-./live/run_live.sh atlas      # snapshot -> Redis, then scorer (writing to Atlas) + producer catching up from T
-RISK_CONFIG=live/run/config.yaml .venv/bin/python -m uvicorn serving.api:app --port 8000   # PortWatch comes from Atlas
-./live/run_live.sh stop
-```
-
-`live/load_snapshot.py` replaces everything under the Redis prefix with the snapshot and writes the cluster's config to `live/run/config.yaml`. The scorer and producer then use exactly the period start (bin numbers), rules, streams and series the cluster used.
-
-**Day to day, the cluster is not needed.** After a stop, a reboot or `docker compose down`:
+After Dataproc publishes to Atlas, copy `.env.example` to `.env` for the first setup and fill in `RISK_MONGO`. Set `RISK_MONGO_DB` there if the published database differs from `gdelt_risk`. Allow the PC's public IP in Atlas Network Access before starting Compose. [Dataproc publish instructions](../dataproc/README.md#step-4-publish-to-mongodb-atlas-for-the-live-machine)
 
 ```bash
-source .env && docker compose up -d && ./live/run_live.sh resume
+docker compose --env-file .env --env-file compose/atlas.env up -d --build
 ```
 
-`resume` keeps the live state in Redis, which persists in a Docker volume, and continues after the last scored batch. The producer catches up from the GDELT archive: a day off is about 96 batches, a few minutes. Use `atlas` again only to take a newer snapshot from the cluster (refreshed history with late GDELT files, new rules or locations), or if the Redis state is gone (`docker compose down -v`).
+`init-local` loads the snapshot into Redis and saves its config and cursor in the run volume. The producer catches up from the snapshot and the scorer writes to Atlas. The [dashboard](http://localhost:8000) reads Atlas scores and PortWatch traffic. The Atlas preset starts Kafka and Redis alongside the application. If a local MongoDB container is running from a previous mode, stop it with `docker compose --profile local-mongo stop mongo`.
+
+Use the same environment files to stop and resume a run.
+
+```bash
+docker compose --env-file .env --env-file compose/atlas.env stop producer scorer web
+docker compose --env-file .env --env-file compose/atlas.env up -d
+```
+
+`stop` preserves the volumes. `up -d` reuses the producer cursor and scorer checkpoint. Resuming requires the saved Redis state and any unscored batches in Kafka.
+
+To load a newer snapshot or recover from lost Redis state or a Kafka batch gap, stop the application and give the new run its own directory, Redis prefix, and Kafka topic prefix.
+
+```bash
+docker compose --env-file .env --env-file compose/atlas.env stop producer scorer web
+mkdir -p live/run/atlas-refresh
+RISK_RUN=./live/run/atlas-refresh RISK_REDIS_PREFIX=atlas-refresh: RISK_TOPIC_PREFIX=gdelt_atlas_refresh \
+  docker compose --env-file .env --env-file compose/atlas.env up -d
+```
+
+Use that same startup command with the custom directory and prefixes for future starts of the refreshed run.
 
 ## Running on the real GDELT feed (everything local)
 
 ```bash
-docker compose up -d
-export RISK_CONFIG=live/config_live.yaml RISK_DATA=live/data
-.venv/bin/python slice_red_sea/fetch_filter.py events && .venv/bin/python slice_red_sea/fetch_filter.py mentions
-.venv/bin/python common/portwatch.py
-unset RISK_CONFIG RISK_DATA
-./live/run_live.sh local    # batch -> snapshot -> scorer (every 30 s) + producer (checks every 60 s)
-./live/run_live.sh stop
+docker compose --env-file compose/live.env up -d --build
 ```
 
-`period` in `config_live.yaml` is the history used for the warm start; `start` must be at least 28 days before `end`. The live config covers all 10 locations, so its download box is the whole world: a local backfill keeps every event (about 1 GB per month on disk). For more than a few weeks, use the cluster path above.
+`init-local` downloads GDELT and PortWatch into the `live-data` volume and scores the history from `period` in `config_live.yaml`. Completed GDELT days are reused after an interrupted download. For a custom period, set `start` at least 28 days before `end`. The local backfill keeps candidate events for the configured locations. Use the cluster path above for the full historical archive.
 
 The first run on the real feed (2026-12-03) showed that:
 - batch stamps can be published before their wall-clock time;

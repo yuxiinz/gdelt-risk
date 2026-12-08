@@ -10,7 +10,7 @@
 4. 收到某批次的 marker 后，对该批次评分。所有决策都调用 `common/scoring.py`。
 
 ```bash
-.venv/bin/python stream/scorer.py --config <cfg> [--once] [--trigger-seconds 30] \
+uv run python stream/scorer.py --config <cfg> [--once] [--trigger-seconds 30] \
   [--topic-prefix gdelt] [--redis redis://...] [--redis-prefix risk:] [--mongo mongodb://...] [--mongo-db gdelt_risk]
 ```
 
@@ -29,6 +29,6 @@
 
 **已知限制**：一个 micro-batch 中途失败后整体重跑时，部分新报道计数可能被重复累加。彻底解决需要把每个批次的 Redis 写入放进一个事务。
 
-在实时机器上，scorer 由 `live/run_live.sh` 启动（有新快照时用 `atlas`，平时用 `resume`）。
+[Compose 的本地实时、Atlas 实时和红海回放模式](../docs/design.zh.md#6-云上部署日常运行与团队协作)会启动各自的 scorer。用同一份环境配置执行 `up -d`，从已有的 Spark checkpoint 续跑。
 
 性能：回放测试中每个 15 分钟批次评分的中位数为 41 ms，p95 为 83 ms；接真实数据流、写 Atlas 时约 40 ms。设计决策和发现的问题见 [docs/design.md](../docs/design.zh.md)。

@@ -8,7 +8,7 @@ Reads only what the pipeline already maintains:
            batches                            per-batch processing log
   PortWatch daily traffic (validation data) from the slice for the traffic panel.
 
-    .venv/bin/python -m uvicorn serving.api:app --port 8000
+    uv run python -m uvicorn serving.api:app --port 8000
 Settings come from environment variables: RISK_CONFIG, RISK_REDIS, RISK_REDIS_PREFIX,
 RISK_MONGO, RISK_MONGO_DB, RISK_TRAFFIC.
 """
@@ -288,8 +288,7 @@ def alerts(location: str | None = None, variant: str | None = None, signal: str 
     return [clean(a) for a in DB.alerts.find(query).sort("time", -1).limit(limit)]
 
 
-# Run directory of the live layer (same default and variable as live/run_live.sh): its archive holds
-# every live batch unfiltered, so alert news can be explained without downloading from GDELT.
+# Use archived batches from the run directory when available to explain alerts.
 RUN_DIR = Path(os.environ.get("RISK_RUN", "live/run"))
 RUN_DIR = RUN_DIR if RUN_DIR.is_absolute() else ROOT / RUN_DIR
 NEWS_THREADS = int(os.environ.get("RISK_NEWS_THREADS", "8"))

@@ -1,0 +1,36 @@
+[project]
+name = "gdelt-risk"
+version = "0.1.0"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "numpy==1.26.4",
+    "pandas==2.2.3",
+    "pyarrow==16.1.0",
+    "pyyaml==6.0.2",
+    "requests==2.32.3",
+]
+
+[dependency-groups]
+producer = ["kafka-python==3.0.13"]
+scorer = [
+    { include-group = "producer" },
+    "pymongo==4.20.2",
+    "pyspark==3.5.3",
+    "redis==8.2.0",
+]
+web = [
+    "fastapi==0.165.0",
+    "pymongo==4.20.2",
+    "redis==8.2.0",
+    "uvicorn==0.55.0",
+]
+dev = [
+    { include-group = "scorer" },
+    { include-group = "web" },
+    "dask[dataframe]==2024.8.0",
+    "matplotlib==3.9.2",
+    "pytest==8.3.4",
+]
+
+[tool.uv]
+package = false

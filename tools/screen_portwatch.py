@@ -1,7 +1,7 @@
 """Screen candidate locations with PortWatch alone: how many traffic disruptions each had, and
 whether the data is complete. Used to pick the platform's locations (no GDELT needed).
 
-    .venv/bin/python tools/screen_portwatch.py --start 2022-01-01 [--end 2026-12-03]
+    uv run python tools/screen_portwatch.py --start 2022-01-01 [--end 2026-12-03]
         -> docs/location_screening/portwatch_<start>_<end>.csv (one row per location)
            docs/location_screening/episodes_<start>_<end>.csv  (one row per disruption)
            and a summary table on stdout

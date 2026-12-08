@@ -5,7 +5,7 @@ checked by hand against the Red Sea case. The Spark job (batch/score_spark.py) i
 what runs at scale. This test runs both on the slice data and compares every
 intermediate output, so any change to either side that alters results fails here.
 
-    .venv/bin/python -m pytest tests/ -q          # about 1.5 minutes
+    uv run python -m pytest tests/ -q          # about 1.5 minutes
 
 Needs the slice data (slice_red_sea/data/candidates, counts, disruptions.csv);
 run slice_red_sea/fetch_filter.py and portwatch_labels.py first.

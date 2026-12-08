@@ -1,8 +1,41 @@
-# Live-path services for local development: Kafka (KRaft, one broker), Redis, MongoDB.
-# The producer and the Spark scorer run on the host (.venv) and reach them on localhost.
-#   docker compose up -d          start
-#   docker compose down           stop (Redis keeps the live state in a volume: ./live/run_live.sh resume)
-#   docker compose down -v        stop and delete data
+# Start Kafka and Redis with docker compose up -d, or add --profile local-mongo for MongoDB.
+# Select an application mode with --env-file compose/live.env, red-sea.env, or atlas.env.
+# See docs/design.md for data preparation and existing state.
+x-live-service: &live-service
+  profiles: [live]
+  init: true
+  restart: unless-stopped
+
+x-live-build: &live-build
+  context: .
+  args:
+    APP_UID: ${RISK_UID:-1000}
+    APP_GID: ${RISK_GID:-1000}
+
+x-spark-build: &spark-build
+  <<: *live-build
+  target: scorer
+
+x-live-environment: &live-environment
+  KAFKA_BOOTSTRAP: kafka:29092
+  RISK_TOPIC_PREFIX: ${RISK_TOPIC_PREFIX:-gdelt}
+  RISK_REDIS: redis://redis:6379/0
+  RISK_REDIS_PREFIX: "${RISK_REDIS_PREFIX:-risk:}"
+  RISK_MONGO: ${RISK_COMPOSE_MONGO-mongodb://mongo:27017}
+  RISK_MONGO_DB: ${RISK_MONGO_DB:-gdelt_risk}
+  RISK_CONFIG: ${RISK_ACTIVE_CONFIG:-/app/live/config_live.yaml}
+
+x-live-config: &live-config
+  type: bind
+  source: ${RISK_CONFIG:-./live/config_live.yaml}
+  target: /app/live/config_live.yaml
+  read_only: true
+  bind:
+    create_host_path: false
+
+x-live-state: &live-state "${RISK_RUN:-live-state}:/app/live/run"
+x-live-data: &live-data "${RISK_DATA:-live-data}:/app/live/data:ro"
+
 services:
   kafka:
     image: apache/kafka:3.8.1
@@ -26,17 +59,132 @@ services:
       KAFKA_LOG_RETENTION_HOURS: 168          # 7 days: enough to replay after a consumer failure
       CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
     volumes: ["kafka-data:/var/lib/kafka/data"]   # topic & offsets survive container restarts
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "kafka:29092", "--list"]
+      interval: 10s
+      timeout: 8s
+      retries: 12
 
   redis:
     image: redis:7.4
     ports: ["127.0.0.1:6379:6379"]
     command: ["redis-server", "--appendonly", "yes"]
     volumes: ["redis-data:/data"]   # live state survives container restarts
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
 
   mongo:
+    profiles: [local-mongo]
     image: mongo:7
     ports: ["127.0.0.1:27017:27017"]
+    volumes: ["mongo-data:/data/db"]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "if (!db.adminCommand({ ping: 1 }).ok) exit(1)"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  init-local:
+    <<: *live-service
+    build: *spark-build
+    restart: "no"
+    depends_on:
+      redis:
+        condition: service_healthy
+      mongo:
+        condition: service_healthy
+        required: ${RISK_MONGO_REQUIRED:-true}
+    environment:
+      <<: *live-environment
+      RISK_HISTORY_END: ${RISK_HISTORY_END:-}
+      RISK_REPLAY_END: ${RISK_REPLAY_END:-}
+      RISK_PREPARE_DATA: ${RISK_PREPARE_DATA:-1}
+    command: ["python", "live/init_local.py", "--mode", "${RISK_MODE:-live}"]
+    volumes:
+      - *live-config
+      - *live-state
+      - "${RISK_DATA:-live-data}:/app/live/data"
+
+  producer:
+    <<: *live-service
+    build:
+      <<: *live-build
+      target: producer
+    depends_on: &live-dependencies
+      kafka:
+        condition: service_healthy
+      init-local:
+        condition: service_completed_successfully
+    restart: ${RISK_PRODUCER_RESTART:-unless-stopped}
+    environment:
+      KAFKA_BOOTSTRAP: kafka:29092
+      RISK_TOPIC_PREFIX: ${RISK_TOPIC_PREFIX:-gdelt}
+    command:
+      - python
+      - live/producer.py
+      - ${RISK_PRODUCER_MODE:-live}
+      - --config
+      - ${RISK_ACTIVE_CONFIG:-/app/live/config_live.yaml}
+      - --state
+      - live/run/last_stamp.txt
+      - --require-state
+      - --data
+      - live/data
+      - --end
+      - "${RISK_REPLAY_END:-}"
+      - --pace
+      - "${RISK_REPLAY_PACE:-0}"
+    volumes:
+      - *live-config
+      - *live-state
+      - *live-data
+
+  scorer:
+    <<: *live-service
+    build: *spark-build
+    depends_on: *live-dependencies
+    environment: *live-environment
+    command:
+      - python
+      - stream/scorer.py
+      - --config
+      - ${RISK_ACTIVE_CONFIG:-/app/live/config_live.yaml}
+      - --checkpoint
+      - live/run/checkpoint
+      - --history-cache
+      - live/run/history_cache
+      - --require-bootstrap
+      - --trigger-seconds
+      - "${RISK_TRIGGER_SECONDS:-30}"
+    volumes:
+      - *live-config
+      - *live-state
+
+  web:
+    <<: *live-service
+    build:
+      <<: *live-build
+      target: web
+    depends_on:
+      init-local:
+        condition: service_completed_successfully
+    environment: *live-environment
+    ports: ["127.0.0.1:${RISK_WEB_PORT:-8000}:8000"]
+    volumes:
+      - *live-config
+      - "${RISK_RUN:-live-state}:/app/live/run:ro"
+      - *live-data
 
 volumes:
   kafka-data:
   redis-data:
+  mongo-data:
+  live-state:
+  live-data:
+  red-sea-state:
+  red-sea-data:
+  atlas-state:
+  atlas-data:

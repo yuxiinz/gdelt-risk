@@ -11,7 +11,7 @@ state as of T (plus the config it used) in MongoDB. This script, run on the live
   5. prints the last covered batch stamp T; the producer resumes right after it and catches up
      from the GDELT archive.
 
-    RISK_MONGO='mongodb+srv://...' .venv/bin/python live/load_snapshot.py --config-out live/run/config.yaml
+    RISK_MONGO='mongodb+srv://...' uv run python live/load_snapshot.py --config-out live/run/config.yaml
 """
 
 from __future__ import annotations

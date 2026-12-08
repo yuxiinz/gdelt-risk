@@ -8,7 +8,7 @@
 - PortWatch 日数据，作为对照：集群发布到 MongoDB `traffic` 时读那里，否则读 `RISK_TRAFFIC` 文件。
 
 ```bash
-.venv/bin/python -m uvicorn serving.api:app --port 8000
+uv run python -m uvicorn serving.api:app --port 8000
 ```
 
 连接设置通过环境变量配置：`RISK_CONFIG`、`RISK_REDIS`、`RISK_REDIS_PREFIX`、`RISK_MONGO`、`RISK_MONGO_DB`、`RISK_TRAFFIC`。
@@ -43,5 +43,5 @@ cd dashboard && npm install && npm run build
 浅色、深色模式和手机宽度都检查过。
 
 **其他脚本**：
-- `run_demo.sh`：回放演示。批处理到 2023-12-10，生成快照，再从 12-11 起每批 0.5 秒回放。可以用 `PACE`、`REPLAY_END` 调整。它用本机 MongoDB，所以启动 API 时不要带 `RISK_MONGO`（`env -u RISK_MONGO ...`）。
-- `check_mongo.py`：检查一个 MongoDB 账号（Atlas 可用；课程提供的只能在 JupyterHub 内部访问）能否连接、读写，并估算容量。用法：`RISK_MONGO='<连接串>' .venv/bin/python serving/check_mongo.py`。
+- 用 `docker compose --env-file compose/red-sea.env up -d --build` 启动红海回放和 Dashboard。见[本机 Replay](../README.zh.md#2-本机-replay)。
+- `check_mongo.py`：检查一个 MongoDB 账号（Atlas 可用；课程提供的只能在 JupyterHub 内部访问）能否连接、读写，并估算容量。用法：`RISK_MONGO='<连接串>' uv run python serving/check_mongo.py`。

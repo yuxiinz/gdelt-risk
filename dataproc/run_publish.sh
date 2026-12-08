@@ -6,7 +6,7 @@
 #   3. bootstrap_live.py --target snapshot: the live state as of END 23:45 UTC, the score
 #      history (day documents), the alerts and the PortWatch traffic -> Atlas. All writes run on the driver, i.e. on
 #      this master node, so only this node's address must be in Atlas' Network Access list.
-# Then on the PC:  source .env && ./live/run_live.sh atlas
+# Then on the PC:  docker compose --env-file .env --env-file compose/atlas.env up -d --build
 #
 #   export RISK_MONGO='mongodb+srv://USER:PASSWORD@cluster0.n27g0fr.mongodb.net/'   # not saved anywhere
 #   dataproc/run_publish.sh 2026-10-01 2026-12-02
@@ -98,4 +98,4 @@ PY
   grep -E "bootstrapped|Error|Exception|Traceback" $PW/publish.log | head -5 || true
   echo "publish seconds: $(( $(date +%s) - t ))"
 } 2>&1 | tee "$OUT"
-echo; echo "Saved to $OUT. On the PC: source .env && ./live/run_live.sh atlas"
+echo; echo "Saved to $OUT. On the PC: docker compose --env-file .env --env-file compose/atlas.env up -d --build"

@@ -12,7 +12,7 @@ Same rules and outputs as slice_red_sea/score.py (the pandas reference), split b
   global volume normalisation
 
 Local:
-    .venv/bin/python batch/score_spark.py --config slice_red_sea/config.yaml \
+    uv run python batch/score_spark.py --config slice_red_sea/config.yaml \
         --events slice_red_sea/data/candidates/events --mentions slice_red_sea/data/candidates/mentions \
         --counts slice_red_sea/data/counts/events --disruptions slice_red_sea/data/disruptions.csv \
         --out slice_red_sea/data/spark

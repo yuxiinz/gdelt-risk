@@ -1,6 +1,6 @@
 """Check whether a MongoDB account (e.g. the one the course gave us) can host the project's data.
 
-    RISK_MONGO='mongodb+srv://USER:PASSWORD@HOST/' .venv/bin/python serving/check_mongo.py
+    RISK_MONGO='mongodb+srv://USER:PASSWORD@HOST/' uv run python serving/check_mongo.py
 
 Put the connection string in the environment (never in a file that goes into git).
 Reports: can we connect, server version, which databases we may use, whether we can

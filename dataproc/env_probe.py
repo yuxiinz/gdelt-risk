@@ -1,7 +1,7 @@
 """Probe what the cluster provides, on the driver AND on the executors.
 
     spark-submit --master yarn --deploy-mode client dataproc/env_probe.py
-    .venv/bin/python dataproc/env_probe.py            # locally, for comparison
+    uv run python dataproc/env_probe.py            # locally, for comparison
 
 Prints one JSON report. Everything the pipeline relies on is checked:
 Python / Spark versions, pandas / pyarrow / numpy / yaml / requests on the executors

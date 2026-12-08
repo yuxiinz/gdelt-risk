@@ -9,8 +9,8 @@ Each batch is written per-stamp (`batch_<stamp>.parquet`, atomic temp-then-renam
 its `marker` arrives, and the Kafka offset is committed only after the files hit disk.
 Replaying a batch after a crash overwrites the same stamp file idempotently.
 
-    .venv/bin/python live/archiver.py --out live/run/archive
-    .venv/bin/python live/archiver.py --out /tmp/arch --once
+    uv run python live/archiver.py --out live/run/archive
+    uv run python live/archiver.py --out /tmp/arch --once
 """
 
 from __future__ import annotations

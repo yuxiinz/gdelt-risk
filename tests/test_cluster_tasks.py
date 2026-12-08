@@ -5,7 +5,7 @@
   * the runner records success, failure, cancellation and rejected documents;
   * the PortWatch refresh uses the published snapshot's config up to today and fills `traffic`.
 
-The validation tests need nothing; the rest need a local MongoDB (docker compose up -d).
+The validation tests need nothing; the rest need a local MongoDB (docker compose up -d mongo).
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ def reachable(port: int) -> bool:
         return s.connect_ex(("localhost", port)) == 0
 
 
-needs_mongo = pytest.mark.skipif(not reachable(27017), reason="needs a local MongoDB (docker compose up -d)")
+needs_mongo = pytest.mark.skipif(not reachable(27017), reason="needs a local MongoDB (docker compose up -d mongo)")
 
 
 @pytest.fixture

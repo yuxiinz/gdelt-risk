@@ -2,7 +2,7 @@
 for the backtest: an alert that coincides with a hazard near the location is "explained" even when
 PortWatch shows no traffic drop (common/evaluation.py, class "hazard").
 
-    .venv/bin/python tools/fetch_gdacs.py --start 2022-01-01 --end 2026-12-03 --out <dir>/gdacs.csv
+    uv run python tools/fetch_gdacs.py --start 2022-01-01 --end 2026-12-03 --out <dir>/gdacs.csv
 
 One row per event (the highest alert level over its episodes): event_type, event_id, name,
 alert_level, start, end, lat, lon, countries. GDACS gives one representative point per event; the

@@ -10,7 +10,7 @@ The platform turns the GDELT global news stream into an **early-warning risk sco
 
 ## Running the system
 
-Everything needed to run the platform is in this section, in order. The system has two halves that meet in MongoDB Atlas:
+This section covers the three ways to run the platform. Remote mode has two halves that meet in MongoDB Atlas:
 
 - **Cluster (NYU Dataproc)**: downloads GDELT history, scores it with Spark and publishes the score history, alerts, PortWatch traffic and a snapshot of the live state to Atlas.
 - **Your PC**: loads that snapshot and follows the live 15-minute GDELT feed (producer → Kafka → Spark Streaming → Redis / Atlas); the dashboard reads Redis and Atlas.
@@ -21,19 +21,22 @@ The cluster covers the history up to the last publish; the PC continues from the
 
 | You want to | Do |
 | --- | --- |
-| Run the whole system as deployed | Steps 1 to 6 |
-| Only see or work on the dashboard, on the data already in Atlas | Steps 1 and 2, then [Dashboard only](#dashboard-only) |
-| Run the whole pipeline on one machine, without the cluster or Atlas | Step 1, then [Everything on one machine](#everything-on-one-machine) |
-| Show the Red Sea case replayed as a live stream | Step 1, then [Replay demo](#replay-demo) |
+| Run the live GDELT feed on one machine | Step 1, then [Local Live](#1-local-live) |
+| Replay the Red Sea case study | Step 1, then [Local Replay](#2-local-replay) |
+| Continue from a Dataproc snapshot in Atlas | Steps 1 and 2, then [Remote](#3-remote). Follow Step 3 if the snapshot is missing. |
 
 ### Step 1. Your PC: tools and code
 
-Install Python 3.11 ([uv](https://docs.astral.sh/uv/) recommended), Docker Desktop and Java 17 (Spark needs it; on a Mac `brew install openjdk@17`, then check with `java -version`). Then:
+Running Compose requires Docker with the Compose plugin. The images provide Python, Node, and Java.
 
 ```bash
 git clone https://github.com/yuxiinz/gdelt-risk.git && cd gdelt-risk
-uv venv --python 3.11 .venv
-uv pip install --python .venv/bin/python -r requirements.txt
+```
+
+For host development, tests, or direct Dataproc task submission, install uv and sync the locked dependencies. uv uses Python 3.11 and downloads it if needed. Spark tests on the host also require Java 17. [Install uv](https://docs.astral.sh/uv/)
+
+```bash
+uv sync --locked
 ```
 
 ### Step 2. MongoDB Atlas: your own account (once per person)
@@ -44,16 +47,16 @@ The project uses one free M0 cluster in Atlas. Accept the project invitation (or
 2. **Network Access** → Add IP Address → Add Current IP Address. Do this again when your network changes.
 3. **Connect** → Drivers: copy the connection string `mongodb+srv://<user>:<password>@<cluster host>/` and fill in your user and password.
 
-Save it in `.env` in the repository root (git-ignored). Never commit it or post it in a chat.
+For the first setup, copy the template and replace the value of `RISK_MONGO` with your connection string. Git ignores the resulting `.env` file.
 
 ```bash
-echo "export RISK_MONGO='mongodb+srv://<user>:<password>@<cluster host>/'" > .env && chmod 600 .env
-source .env && .venv/bin/python serving/check_mongo.py        # connects, reads and writes a test database
+cp .env.example .env
+chmod 600 .env
 ```
 
 ### Step 3. Cluster: publish history to Atlas
 
-One person does this; everyone then shares the result through Atlas. **Skip this step if the data is already in Atlas** (Step 5 shows it).
+One person does this; everyone then shares the result through Atlas. **If a snapshot is already in Atlas, start [Remote](#3-remote).**
 
 1. Open a terminal on the master node: sign in with your NYU Google account at https://dataproc.hpc.nyu.edu/ssh (user `<NetID>_nyu_edu`), or from your own terminal with gcloud signed in to the NYU account: `gcloud compute ssh nyu-dataproc-m --project=hpc-dataproc-19b8 --zone=us-central1-f`. Get the code:
    ```bash
@@ -74,111 +77,127 @@ One person does this; everyone then shares the result through Atlas. **Skip this
    ```
 4. Optional: start cluster jobs without logging in. After a one-time setup on the master (a cron job that polls Atlas; [dataproc/README.md, Step 5](dataproc/README.md#step-5-task-queue-start-cluster-jobs-without-logging-in)), the cluster ingests the past day of GDELT into HDFS every morning by itself, and anyone queues a publish, backtest, benchmark or PortWatch refresh from their own machine:
    ```bash
-   source .env && .venv/bin/python dataproc/cluster_tasks.py submit portwatch
-   .venv/bin/python dataproc/cluster_tasks.py list
+   source .env && uv run python dataproc/cluster_tasks.py submit portwatch
+   uv run python dataproc/cluster_tasks.py list
    ```
 
-### Step 4. Your PC: start the live layer
+### Step 4. Choose a run mode
+
+On a first run, use Init to prepare data, then Run to start the services. Run can also do both. Open the [dashboard](http://localhost:8000) to see the latest scored batch. Use Stop before switching modes. Delete removes the Compose project's containers and networks. Both Stop and Delete preserve the data volumes.
+
+The default commands use each mode's environment file. If your current shell still has overrides from a previous run, clear them first.
 
 ```bash
-source .env
-docker compose up -d              # Kafka, Redis and a local MongoDB, on localhost only
-./live/run_live.sh atlas
+unset RISK_RUN RISK_DATA RISK_CONFIG RISK_REDIS_PREFIX RISK_TOPIC_PREFIX \
+  RISK_MONGO_DB RISK_MONGO RISK_COMPOSE_MONGO
 ```
 
-`atlas` loads the latest snapshot from Atlas into Redis, writes the cluster's config to `live/run/config.yaml`, then starts the producer, the Spark Streaming scorer and a watchdog. (`RISK_ARCHIVE=1` also starts `live/archiver.py`, a second Kafka consumer that keeps a local Parquet copy of every batch; off by default, since HDFS holds the archive.) The producer first catches up from the snapshot's end to now (about 96 batches per day, a few minutes), then publishes each new GDELT batch. Logs are in `live/run/*.log`.
+#### 1. Local Live
 
-**Only one live layer may write to the same Atlas database at a time.** Two machines would each decide which late GDELT files are missing and overwrite each other's scores. To try Step 4 on another machine, stop the running one first (`./live/run_live.sh stop`).
+Follow the live 15-minute GDELT feed and write scores to local MongoDB. On the first start, `init-local` downloads the history and PortWatch data and computes the initial scores. The history period comes from `live/config_live.yaml`. For a custom period, use at least 28 days to warm up the baseline and end before today in UTC.
 
-### Step 5. Dashboard
+**Init**
 
 ```bash
-source .env
-RISK_CONFIG=live/run/config.yaml .venv/bin/python -m uvicorn serving.api:app --port 8000
+docker compose --env-file compose/live.env run --rm --build init-local
 ```
 
-Open http://localhost:8000. The status bar shows the latest scored batch; "Stale" means the scorer has stopped (Step 6).
-
-### Step 6. Day to day
+**Run**
 
 ```bash
-./live/run_live.sh stop                                           # stop the live layer
-source .env && docker compose up -d && ./live/run_live.sh resume  # after a stop, a reboot or docker compose down
+docker compose --env-file compose/live.env up -d --build
 ```
 
-- `resume` keeps the live state in Redis and continues after the last scored batch; the cluster is not needed.
-- If the scorer stops (for example after a network outage), the watchdog restarts the live layer. After 5 quick restarts it gives up and writes "giving up" to `live/run/watchdog.log`; then run the two commands above.
-- Use `./live/run_live.sh atlas` again only after a new publish from the cluster (Step 3), or if the Redis state is gone (`docker compose down -v`).
-- The dashboard's PortWatch traffic changes only when the cluster writes it. PortWatch adds new days about once a week; refresh them with `dataproc/cluster_tasks.py submit portwatch` (Step 3, item 4).
-
-### Dashboard only
-
-For frontend work on the data already in Atlas: Steps 1 and 2, then edit under `dashboard/`, run `npm install && npm run build` (writes into `serving/static/`), then:
+**Stop**
 
 ```bash
-source .env
-RISK_CONFIG=live/config_live.yaml .venv/bin/python -m uvicorn serving.api:app --reload --port 8000
+docker compose --env-file compose/live.env stop
 ```
 
-No Docker, Kafka or Java needed. The SPA lives in `dashboard/` (Vite + React + AmCharts); `npm run build` replaces `serving/static/` so uvicorn can serve it without Node. For hot reload while coding, run `npm run dev` in `dashboard/` (proxies `/api` to `:8000`) with the API up. Without Redis the ranking falls back to the latest point in Atlas and live alert notifications do not arrive.
-
-### Everything on one machine
-
-The same pipeline without the cluster or Atlas: Spark scores about a month of history locally (`period` in `live/config_live.yaml`), takes the snapshot, then the live layer follows the real GDELT feed, writing to the local MongoDB. Needs Step 1 and about 16 GB of memory.
+**Delete**
 
 ```bash
-docker compose up -d
-export RISK_CONFIG=live/config_live.yaml RISK_DATA=live/data
-.venv/bin/python slice_red_sea/fetch_filter.py events      # backfill the period's GDELT events (about 1 GB per month)
-.venv/bin/python slice_red_sea/fetch_filter.py mentions
-.venv/bin/python common/portwatch.py                       # PortWatch traffic and disruption labels
-unset RISK_CONFIG RISK_DATA
-./live/run_live.sh local                                    # batch -> snapshot -> scorer + producer
-env -u RISK_MONGO RISK_CONFIG=live/config_live.yaml RISK_TRAFFIC=live/data/portwatch_daily.parquet \
-  .venv/bin/python -m uvicorn serving.api:app --port 8000   # http://localhost:8000
-./live/run_live.sh stop
+docker compose --env-file compose/live.env down
 ```
 
-- `local` first resets this machine's live state (Redis, the `live/run` directory, the Kafka topic). Do not run it on the machine that runs Step 4.
-- Keep `env -u RISK_MONGO` when starting the dashboard: otherwise the API reads Atlas instead of the local MongoDB.
-- Another period: edit `period` in `live/config_live.yaml`. `start` must be at least 28 days before `end`, and `end` must be before today (UTC). The first 28 days are the baseline warm-up, so z scores and alerts start after them.
+#### 2. Local Replay
 
-### Replay demo
+Replay the Red Sea case study and write scores to local MongoDB. The first start downloads the baseline and replay data. The default run scores history through 2023-12-10 and then replays through 2024-01-15 at 0.5 seconds per batch. The documented Bab el-Mandeb alert occurs at 2023-12-15 18:45 UTC. The dashboard stays available after the replay ends.
 
-The Red Sea case study replayed as a live stream on the local MongoDB: Spark scores history up to 2023-12-10, then the producer replays from 2023-12-11 at 0.5 s per 15-minute batch. Needs Step 1.
+**Init**
 
 ```bash
-.venv/bin/python slice_red_sea/fetch_filter.py events      # case-study data, once: about 15 minutes; streams about 10 GB, stores about 500 MB
-.venv/bin/python slice_red_sea/fetch_filter.py mentions
-.venv/bin/python slice_red_sea/portwatch_labels.py
-docker compose up -d
-./serving/run_demo.sh
-env -u RISK_MONGO RISK_REDIS_PREFIX=demo: RISK_MONGO_DB=gdelt_risk_demo .venv/bin/python -m uvicorn serving.api:app --port 8000
-./serving/run_demo.sh stop
+docker compose --env-file compose/red-sea.env run --rm --build init-local
 ```
 
-When the replay reaches 2023-12-15 18:45 UTC, Bab el-Mandeb raises a live alert. Its evidence includes reports of a cargo ship in the Red Sea hit by a projectile launched from Yemen. The alert comes about 3.5 days before PortWatch traffic starts to fall.
+**Run**
+
+```bash
+docker compose --env-file compose/red-sea.env up -d --build
+```
+
+**Stop**
+
+```bash
+docker compose --env-file compose/red-sea.env stop
+```
+
+**Delete**
+
+```bash
+docker compose --env-file compose/red-sea.env down
+```
+
+#### 3. Remote
+
+Use the `.env` from Step 2 to connect to an Atlas database with a published snapshot. `init-local` loads the snapshot into local Redis. The producer catches up from the snapshot's end, then follows the live GDELT feed. The scorer writes new scores to Atlas. The default database is `gdelt_risk`. If Dataproc published to another database, set the same `RISK_MONGO_DB` in `.env`.
+
+**Init**
+
+```bash
+docker compose --env-file .env --env-file compose/atlas.env run --rm --build init-local
+```
+
+**Run**
+
+```bash
+docker compose --env-file .env --env-file compose/atlas.env up -d --build
+```
+
+**Stop**
+
+```bash
+docker compose --env-file .env --env-file compose/atlas.env stop
+```
+
+**Delete**
+
+```bash
+docker compose --env-file .env --env-file compose/atlas.env down
+```
+
+This stops the live services on your machine. Scheduled Dataproc jobs run independently. Use one live writer at a time for each Atlas database. Dataproc updates PortWatch data in Atlas. You can request a refresh using Step 3, item 4. [Snapshot refresh instructions](live/README.md#start-from-a-cluster-snapshot-atlas)
 
 ### Tests
 
 ```bash
-.venv/bin/python -m pytest tests/test_spark_matches_pandas.py tests/test_streams.py \
+uv run python -m pytest tests/test_spark_matches_pandas.py tests/test_streams.py \
   tests/test_config.py tests/test_producer_wait.py -q                  # no services needed, about 4 min
-docker compose up -d
-.venv/bin/python -m pytest tests/ -q                                    # adds live vs batch, warm start, score store: about 45 min
-RUN_NETWORK_TESTS=1 .venv/bin/python -m pytest tests/test_ingest.py -q  # downloads one real day, about 40 s
+docker compose --profile local-mongo up -d
+uv run python -m pytest tests/ -q                                    # adds live vs batch, warm start, score store: about 45 min
+RUN_NETWORK_TESTS=1 uv run python -m pytest tests/test_ingest.py -q  # downloads one real day, about 40 s
 ```
 
 The tests always use the local MongoDB, even when `RISK_MONGO` points at Atlas.
 
 ### Case-study results (offline)
 
-The Red Sea results in [docs/findings_red_sea.md](docs/findings_red_sea.md), from the case-study data downloaded in [Replay demo](#replay-demo):
+Download the full Red Sea study period before running the scoring and plotting scripts on the host. [Case-study data setup](slice_red_sea/README.md) · [Case-study results](docs/findings_red_sea.md)
 
 ```bash
-.venv/bin/python slice_red_sea/score.py          # pandas reference -> slice_red_sea/data/results/
-.venv/bin/python slice_red_sea/plot.py           # -> slice_red_sea/figures/
-.venv/bin/python batch/score_spark.py --config slice_red_sea/config.yaml \
+uv run python slice_red_sea/score.py          # pandas reference -> slice_red_sea/data/results/
+uv run python slice_red_sea/plot.py           # -> slice_red_sea/figures/
+uv run python batch/score_spark.py --config slice_red_sea/config.yaml \
   --events slice_red_sea/data/candidates/events --mentions slice_red_sea/data/candidates/mentions \
   --counts slice_red_sea/data/counts/events --disruptions slice_red_sea/data/disruptions.csv \
   --out slice_red_sea/data/spark
@@ -208,7 +227,7 @@ Each store has one job: HDFS keeps the full raw data that Spark recomputes from,
 | Live path: producer → Kafka → Spark Streaming → Redis / MongoDB | ✅ | A 36-day replay matches batch at every point, with both GDELT streams and with English only |
 | English-only live path (`streams`) | ✅ | No waiting for the translated feed, which lags by up to an hour; on the case study English alone keeps the lead times |
 | Hand-off: cluster → Atlas → PC | ✅ | 2026-12-04: published 2026-10-01 to 12-02 (12,096 files, none missing; 504 score day documents; 0.2 MB snapshot) in about 16 minutes. The PC loaded the snapshot, caught up 103 batches, then ran 1 minute behind GDELT at about 40 ms of scoring per batch |
-| Day-to-day running | ✅ | `run_live.sh resume` continues after a reboot without the cluster. A file GDELT skips holds the feed for 10 minutes instead of 45 |
+| Day-to-day running | ✅ | Compose continues after a reboot using the saved state. A file GDELT skips holds the feed for 10 minutes instead of 45 |
 | Dashboard | ✅ | Location ranking, z, long-run level, PortWatch traffic, alert evidence; windows of 3 to 120 days, all history, or any dates |
 | Full history in HDFS | 🔄 running | `dataproc/run_ingest.sh 2022-01-01 2026-12-03`: about 400 s per month, so about 6.5 hours; 55 GB |
 
@@ -244,7 +263,7 @@ slice_red_sea/   Red Sea case study: download and filter, PortWatch labels, pand
                  plots, spot check; config.yaml selects two of the shared locations
 batch/           Spark: ingest (ingest_spark.py), scoring and backtest (score_spark.py),
                  live-state snapshot and publishing (bootstrap_live.py)
-live/            Kafka producer, snapshot loader (load_snapshot.py), run script (atlas / resume / local),
+live/            Kafka producer, initialization (init_local.py), snapshot loader (load_snapshot.py),
                  live config (English only, four stored series)
 stream/          Spark Structured Streaming scorer, its Redis / MongoDB state, snapshot format (snapshot.py)
 serving/         Read-only API and dashboard, replay demo, MongoDB account check
