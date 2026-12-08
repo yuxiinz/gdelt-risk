@@ -16,6 +16,8 @@
 | HDFS 配额 | 空间 500 GB，**文件数 30 万个** | 输出改为每个分区一个文件 |
 | 节点 | 4 到 43 个（自动伸缩），每个 56 GB 内存、16 vCore | 空闲后第一个任务会等 3 到 5 分钟扩容，期间出现 `Initial job has not accepted any resources` 属于正常 |
 | Spark 默认值 | cluster 模式，每个任务 2 × 1 核 × 2 GB | 必须通过 `submit.sh` 提交：client 模式，默认 4 × 2 核 × 4 GB，可以用 `SPARK_EXECUTORS`、`SPARK_EXECUTOR_CORES`、`SPARK_EXECUTOR_MEMORY`、`SPARK_SHUFFLE_PARTITIONS` 覆盖 |
+| 从终端登录（2026-12-07 实测） | 在电脑上用 NYU 账号登录 gcloud 后，`gcloud compute ssh nyu-dataproc-m --project=hpc-dataproc-19b8 --zone=us-central1-f` 可以直接登录；主节点没有公网地址，gcloud 自动走 Google 的 IAP 隧道 | 不是只能用浏览器终端 |
+| 后台任务（2026-12-07 实测） | 允许使用 `crontab`；用 `nohup` 启动的进程在 SSH 断开后继续运行（`KillUserProcesses` 未开启）；学生账号不能用 Dataproc 任务接口（`gcloud dataproc jobs ...`） | 长任务用 `nohup`；可以通过[任务队列](#第-5-步任务队列不登录集群也能启动任务)不登录就启动任务 |
 
 ## 第 0 步：拿到代码
 
@@ -116,6 +118,51 @@ dataproc/run_publish.sh 2026-10-01 2026-12-02             # → dataproc/publish
 
 **2026-12-04 结果：通过。** `run_publish.sh 2026-10-01 2026-12-02` 约 16 分钟：下载 524 秒（12,096 个文件，无缺失），评分 231 秒，发布 193 秒。共发布 504 个按天存储的分数文档、25 条 alert，以及 7,448 条操作的快照（0.2 MB）。PC 加载快照、补跑后落后 GDELT 1 分钟。
 
+## 第 5 步：任务队列（不登录集群也能启动任务）
+
+主节点没有公网地址，外面连不进来启动任务。所以改为在主节点上用 cron 每 5 分钟主动连一次 Atlas，取出最早排队的任务，运行对应的脚本。任何有 Atlas 连接字符串的人都能在自己电脑上排队任务（`common/tasks.py`）。
+
+由用来运行任务的那个集群账号，在主节点上设置一次：
+
+```bash
+python3 -m pip install --user pymongo dnspython     # 只需一次；第 4 步装过就不用
+install -m 600 /dev/null ~/.gdelt-risk.env
+nano ~/.gdelt-risk.env            # 只写一行：RISK_MONGO='mongodb+srv://USER:PASSWORD@cluster0.n27g0fr.mongodb.net/'
+dataproc/install_task_runner.sh   # 添加 cron 设置（每 5 分钟一次）；加 --remove 则删除
+systemctl is-active cron          # 应输出 active
+```
+
+这是集群上唯一保存连接字符串的地方。文件只有你自己能读；最好给 runner 单独建一个 Atlas 数据库用户，需要时可以单独撤销。runner 运行的是主节点上当前检出的代码，要更新就在主节点上 `git pull`。
+
+之后在任何一台电脑上（先 `source .env`）：
+
+```bash
+.venv/bin/python dataproc/cluster_tasks.py submit check          # 无害的第一次测试
+.venv/bin/python dataproc/cluster_tasks.py submit portwatch      # 给 dashboard 更新 PortWatch 新数据
+.venv/bin/python dataproc/cluster_tasks.py submit publish 2022-01-01 2026-12-06 --set SKIP_INGEST=1
+.venv/bin/python dataproc/cluster_tasks.py list                  # 最近的任务，以及 runner 上次轮询的时间
+.venv/bin/python dataproc/cluster_tasks.py show <id>             # 状态和日志末尾
+.venv/bin/python dataproc/cluster_tasks.py cancel <id>           # 取消排队中的任务，或停止正在运行的任务
+```
+
+| 类型 | 日期 | 可设置（`--set`） | 运行 |
+| --- | --- | --- | --- |
+| `check` | — | — | `check_env.sh` |
+| `portwatch` | — | — | `refresh_portwatch.py`：按已发布的配置，把 PortWatch 流量更新到今天；不动分数和快照 |
+| `ingest` | START END | `SPARK_EXECUTORS`（1–16）、`SPARK_EXECUTOR_CORES`（1–8） | `run_ingest.sh` |
+| `publish` | START END | 以上两项、`SKIP_INGEST=1`、`PUBLISH_SINCE=YYYY-MM-DD` | `run_publish.sh` |
+| `backtest` | START END | `SPARK_EXECUTORS`、`SPARK_EXECUTOR_CORES` | `run_backtest.sh` |
+| `benchmark` | — | `SIZES`（`1`、`10`、`100`）、`PHASES`（`subtask`、`scoring`） | `run_benchmark.sh` |
+
+- 只有这几种任务。日期和设置必须符合固定格式，排队时检查一次，在集群上运行前再检查一次，而且不经过 shell 启动脚本。Atlas 里的任务文档如果被改成别的内容，只会被标记为失败（"rejected"），不会运行。
+- **每天自动 ingest**：每天 UTC 01:00 之后，runner 自己排一个最近 7 天的 `ingest`（在 `list` 里显示为 `daily-ingest-<日期>`）。只下载 HDFS 里还没有的日期，通常几分钟就完成，也会补上 runner 停机期间漏掉的日期。电脑上不存原始数据，这里就是归档。`task_runner.py --no-schedule` 可以关掉。
+- 同一时间只运行一个任务（`flock`）。运行中每分钟发一次心跳；超过 15 分钟没有心跳的任务（比如主节点重启了）会在下次轮询时标记为失败。任务运行超过 12 小时会被停止。
+- 日志：`~/gdelt-risk-tasks/runner.log`，旁边每个任务各一个日志文件；日志最后 60 行也会存进任务记录（用 `show` 查看）。
+- 如果 `list` 显示 runner 超过 15 分钟没有轮询，要么 cron 停了，要么主节点的出口地址变了、被 Atlas 拒绝。看 `runner.log` 就知道是哪种；地址变了就把新地址（`curl -s https://api.ipify.org`）加进 Atlas 的 Network Access。
+- dashboard 的接口 `/api/tasks` 可以只读查看队列。排队任务只能用 `cluster_tasks.py`，因为 dashboard 没有登录验证。
+
+**2026-12-08 结果：通过。** 在笔记本上排队、在 master 上运行：先手动运行 runner 跑完 `check`（3 分钟）和 `portwatch`（1 分钟）；装好 cron 后，runner 自己排并跑完了 `daily-ingest-2026-12-07`（3 分钟），把截至 2026-12-07 缺的日期存进了 HDFS。
+
 ## 容量
 
 每天约 30 MB（events 14 MB + mentions 16 MB），每年约 11 GB。2019 年至今约 87 GB，按 3 副本约 260 GB，在 500 GB 空间配额内；每个"流 × 日期"一个文件，8 年约 2.3 万个文件，在 30 万个的上限内。
@@ -132,6 +179,7 @@ dataproc/run_publish.sh 2026-10-01 2026-12-02             # → dataproc/publish
 | `run_benchmark.sh` | Benchmark：扩展性与引擎对比（见 [benchmark/README.md](../benchmark/README.zh.md)） |
 | `run_backtest.sh` | 全部地点的回测，两种流设置 |
 | `run_publish.sh` | 第 4 步 |
+| `install_task_runner.sh`、`task_runner.py`、`cluster_tasks.py`、`refresh_portwatch.py` | 第 5 步：cron 设置、主节点上的 runner、排队任务的命令行、只更新 PortWatch 的脚本 |
 | `diagnose_diff.py` | 比较失败时用：按地点、变体、日期列出哪些事件和分数点不一致 |
 | `run_slice.sh` | 可选：把本机的切片数据传上去，与 pandas 参考实现比较 |
 | `build_env.sh`、`requirements-cluster.txt`、`package_code.sh` | 备用：打包 Python 环境、打包代码 |

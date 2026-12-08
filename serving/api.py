@@ -38,7 +38,7 @@ from pymongo.errors import PyMongoError
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from common import score_store  # noqa: E402
+from common import score_store, tasks  # noqa: E402
 from common.config import load_config  # noqa: E402
 from common.gdelt import EVENT_COLUMNS, STREAMS, config_streams, fetch_table  # noqa: E402
 from common.score_store import DEFAULT_MONGO_DB, DEFAULT_PRIMARY, DEFAULT_REDIS_PREFIX  # noqa: E402
@@ -250,6 +250,16 @@ def traffic(location: str, days: int = Query(30, ge=0, le=36500), start: str | N
                               "baseline": _num(b), "disrupted": bool(x)})
                        for d, n, s, b, x in frame[["date", "n_total", "smooth", "baseline", "disrupted"]]
                        .itertuples(index=False)]}
+
+
+@app.get("/api/tasks")
+def cluster_tasks(limit: int = Query(15, ge=1, le=100)):
+    """Read-only view of the cluster task queue (common/tasks.py): recent tasks and the runner's
+    last poll. Tasks are queued with dataproc/cluster_tasks.py, not through this API."""
+    try:
+        return {"runner": tasks.runner_status(DB), "tasks": tasks.recent(DB, limit)}
+    except PyMongoError:
+        return {"runner": None, "tasks": [], "error": "MongoDB unavailable"}
 
 
 @app.get("/api/alerts")

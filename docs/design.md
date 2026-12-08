@@ -12,9 +12,13 @@ The system runs in three places. Each holds only what it needs.
 
 *UML source: [architecture.puml](diagrams/architecture.puml) · Full diagram suite: [docs/diagrams/](diagrams/README.md).*
 
+The same system as a data flow, from the sources to the dashboard:
+
+![Data flow from the data sources to the dashboard](diagrams/data_flow.svg)
+
 | Pipeline in the original design | Implementation |
 | --- | --- |
-| P1 live monitoring and alerts | `live/producer.py` → Kafka → `stream/scorer.py` → Redis (state, ranking, alert push) and MongoDB (history) → `serving/api.py`, plus `live/archiver.py` (independent consumer group archiving live batches to canonical Parquet) |
+| P1 live monitoring and alerts | `live/producer.py` → Kafka → `stream/scorer.py` → Redis (state, ranking, alert push) and MongoDB (history) → `serving/api.py`, plus the optional `live/archiver.py` (`RISK_ARCHIVE=1`; independent consumer group archiving live batches to canonical Parquet) |
 | P2 historical data and baselines | `batch/ingest_spark.py` (archive), `batch/score_spark.py` (scores, baselines), `batch/bootstrap_live.py` (snapshot and history for the speed layer, through Atlas) |
 | P3 backtesting and evaluation | `batch/score_spark.py` computes all historical scores in one batch run, then matches them with PortWatch disruptions. As long as every rule uses only data available at time t, this is equivalent to replaying events one by one, and orders of magnitude faster |
 
@@ -79,7 +83,7 @@ How the rules evolved from v0 through v2, and why, is in [findings_red_sea.md](f
 | HDFS (Parquet) | Canonical Events / Mentions, partitioned by `stream=` and `dt=` with one file per partition; `relevant_events`, `score_15min`, `alerts` | Full scans in Spark for backtests, baselines and benchmarks; the data is larger than one machine. Raw zips are not kept: GDELT itself is the permanent archive |
 | Kafka | One topic with one partition; message kinds `events`, `mentions`, `marker` | Decouples consumers; a failed consumer resumes from its offset; history can be replayed |
 | Redis | Event registry, incident chain state, last sighting of each (unit, URL), per-bin counts, global volume, alert state, current ranking; pub/sub alert push | The scorer needs thousands of millisecond reads and writes per batch. The state can be rebuilt from a batch snapshot, so losing it is harmless |
-| MongoDB (Atlas) | Score history as one document per series per day (`scores_day`, 96 slots: `S_norm`, `level_pct`, `n_events`, plus that day's `mu` / `sigma`; z is derived), alerts with evidence, PortWatch daily traffic, batch log, the latest live-state snapshot | The live baseline and long-run level need each series' history (read incrementally, one new day at a time); the dashboard queries by location and time range; alerts are nested documents; the snapshot carries the cluster's state to the live machine |
+| MongoDB (Atlas) | Score history as one document per series per day (`scores_day`, 96 slots: `S_norm`, `level_pct`, `n_events`, plus that day's `mu` / `sigma`; z is derived), alerts with evidence, PortWatch daily traffic, batch log, the latest live-state snapshot, the cluster task queue (`cluster_tasks`, `cluster_runner`) | The live baseline and long-run level need each series' history (read incrementally, one new day at a time); the dashboard queries by location and time range; alerts are nested documents; the snapshot carries the cluster's state to the live machine; the queue lets the cluster pull jobs, since nothing can connect in to it |
 
 Deliberately not stored: historical raw zips; raw events in MongoDB (they duplicate HDFS and nothing queries them); the full GKG (not used yet).
 
@@ -123,7 +127,9 @@ On NYU Dataproc, `dataproc/run_smoke.sh` uses the same comparison to confirm tha
 **Deployment.** The batch layer (HDFS archive, scoring, backtests, benchmarks) runs on Dataproc. The speed layer does not run on the course cluster:
 - the cluster has no Kafka;
 - a long-running streaming job would hold shared executors indefinitely;
-- processes end when the browser SSH session closes.
+- the master is a shared login node for the whole course: a JVM streaming job and Kafka running there day and night would take memory and CPU from everyone's Spark drivers.
+
+(An earlier version also said processes end when the browser SSH session closes. A test on 2026-12-07 showed otherwise: `nohup` processes survive logout and `crontab` is allowed. That made the task queue below possible; it does not change where the speed layer runs.)
 
 Instead, the speed layer runs on a PC (or a small cloud VM). It only needs to be on while it should score: after a restart the producer catches up in order from the GDELT archive.
 
@@ -134,6 +140,13 @@ Instead, the speed layer runs on a PC (or a small cloud VM). It only needs to be
 - **Configured series** (config key `series`): the live config stores four series per location (gazetteer × three signals, circle × incident); the batch job still computes all twelve into HDFS.
 - **PortWatch** is fetched on the master, which has internet access. Its disruption labels feed the evaluation; its daily traffic goes to Atlas for the dashboard.
 - **The course MongoDB account cannot be used**: its host only resolves inside the course JupyterHub, so neither the PC nor the cluster can reach it.
+
+**Task queue: cluster jobs without logging in (2026-12-07; tested on the cluster 2026-12-08).** Nothing can connect in to the master, but the master can connect out, so jobs are queued in Atlas and pulled by the cluster (`common/tasks.py`).
+- **Daily ingest**: each day after 01:00 UTC the runner queues itself an `ingest` of the last 7 days (id `daily-ingest-<day>`, so once per day); only days missing from HDFS are downloaded. HDFS therefore keeps the full raw archive and the PC keeps none.
+- A cron job on the master (`dataproc/task_runner.py`, every 5 minutes under `flock`) claims the oldest pending task in `cluster_tasks` with one atomic `find_one_and_update` and runs the matching `dataproc/` script: `check`, `portwatch` (PortWatch traffic only, `dataproc/refresh_portwatch.py`), `ingest`, `publish`, `backtest`, `benchmark`.
+- **A fixed menu, not remote execution**: the type picks a script, dates and settings must match fixed patterns, they are checked when queued and again on the cluster, and no shell is involved. Anyone who can write to Atlas can start these jobs and nothing else.
+- **Visible liveness**: the runner records each poll in `cluster_runner` and a heartbeat per minute on the running task; tasks without a heartbeat for 15 minutes are failed, a running task can be cancelled, and the end of each log is stored with the task. A stale poll time points at cron or a changed outbound address that Atlas now refuses.
+- The Dataproc jobs API would be the managed alternative, but students may not use it (`PERMISSION_DENIED`), and a second always-on machine that logs in over SSH would need an NYU login stored on it. The queue needs neither; its one cost is the Atlas connection string stored on the master in a file only its owner can read.
 
 **First real run (2026-12-04).**
 - `run_publish.sh 2026-10-01 2026-12-02` took about 16 minutes: download 524 s (12,096 files, none missing), scoring 231 s, publishing 193 s. It published 504 score day documents, 25 alerts and a snapshot of 7,448 operations (0.2 MB compressed).
@@ -148,6 +161,8 @@ Instead, the speed layer runs on a PC (or a small cloud VM). It only needs to be
 | First start, or to take a newer history (late files, new rules or locations) | `dataproc/run_publish.sh <start> <end>`, then `./live/run_live.sh atlas` | Cluster, then PC |
 | Every day: after a stop or reboot | `./live/run_live.sh resume` (preserves Redis state, Kafka topic/offsets and checkpoints; reloads history from local `--history-cache`) | PC |
 | Incremental publish (late GDELT files) | `PUBLISH_SINCE=<YYYY-MM-DD> dataproc/run_publish.sh <start> <end>` | Cluster |
+| Weekly: new PortWatch days for the dashboard | `dataproc/cluster_tasks.py submit portwatch` | Any machine, through the task queue |
+| Any cluster job without logging in | `dataproc/cluster_tasks.py submit <type> [START END]`, then `list` / `show <id>` | Any machine, through the task queue |
 | Looking at any period | Dashboard window: 3 to 120 days, all history, or From / To dates | Browser |
 
 **Storage budget.** One document per 15-minute point would cost about 220 bytes, i.e. 8 MB per series-year. Day documents measure about 2.7 KB, i.e. **about 1 MB per series-year**, and are still updated every 15 minutes. The planned scope of four series × 10 locations × 5 years is about 200 MB. With alerts, PortWatch traffic and the snapshot, that leaves headroom for live appends. All other variants stay in HDFS.
@@ -156,7 +171,7 @@ Instead, the speed layer runs on a PC (or a small cloud VM). It only needs to be
 
 **Key architectural trade-offs:**
 - **Spark Structured Streaming for ~3,000 rows per 15-minute batch**: running a JVM Spark engine on the PC for small batches adds ~2 s of micro-batch scheduling overhead over the ~40 ms scoring step. We keep it because `stream/scorer.py` directly calls `batch/score_spark.py`'s `prepare_events` and `assign_locations`, guaranteeing batch-live parity at the Spark SQL layer while fulfilling the streaming framework design.
-- **Kafka fan-out and durable replay**: `gdelt.batches` feeds two independent consumer groups—`stream/scorer.py` (scoring) and `live/archiver.py` (canonical Parquet archival, committing offsets only after atomic file flush). `./live/run_live.sh resume` keeps the Kafka topic and consumer checkpoints intact so in-flight batches replay from Kafka; only `./live/run_live.sh atlas` resets Kafka when switching to a new cluster snapshot.
+- **Kafka fan-out and durable replay**: `gdelt.batches` feeds independent consumer groups—`stream/scorer.py` (scoring) and, when enabled with `RISK_ARCHIVE=1`, `live/archiver.py` (canonical Parquet archival, committing offsets only after atomic file flush). The archiver is off by default since 2026-12-07: the PC should hold no raw data, and the cluster's daily ingest keeps the full archive in HDFS. The 7-day topic retention is the window in which a stopped live layer can resume from Kafka alone. `./live/run_live.sh resume` keeps the Kafka topic and consumer checkpoints intact so in-flight batches replay from Kafka; only `./live/run_live.sh atlas` resets Kafka when switching to a new cluster snapshot.
 - **Three synchronized rule implementations**: event filtering, location matching, incident chaining, and 30-day URL de-duplication exist in pandas (`slice_red_sea/score.py`), Spark SQL (`batch/score_spark.py`), and Python/Redis (`stream/state.py`), locked together by differential tests (`tests/`). We keep rule structure frozen at `v2` and tune via config (`locations.yaml`, `alert_min_level`).
 - **5-year cold-start optimization & version isolation**: `LiveState` caches the downloaded `scores_day` arrays locally (`--history-cache`, automatically invalidated when `bootstrap_until` or `rules.version` changes) so restarts do not re-download 5 years of history from Atlas M0, while the dashboard continues querying Atlas directly (with MongoDB `latest_point` fallback if Redis is absent). `snapshot_meta` records `rules_version`, and `bootstrap_live.py` refuses to mix different rule versions in the same MongoDB database unless `--replace-version` or a separate `RISK_MONGO_DB` is used.
 - **Location-screening circularity caveat**: the 10 benchmark locations were chosen after inspecting 2022–2026 PortWatch disruption counts for diversity across event types and quiet controls. To prevent optimistic leakage, gazetteer construction and threshold checks are confined to pre-2025 history while `2025–2026` remains strictly held out for out-of-time evaluation.
