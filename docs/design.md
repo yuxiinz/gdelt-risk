@@ -18,7 +18,7 @@ The same system as a data flow, from the sources to the dashboard:
 
 | Pipeline in the original design | Implementation |
 | --- | --- |
-| P1 live monitoring and alerts | `live/producer.py` → Kafka → `stream/scorer.py` → Redis (state, ranking, alert push) and MongoDB (history) → `serving/api.py`, plus the optional `live/archiver.py` (`RISK_ARCHIVE=1`; independent consumer group archiving live batches to canonical Parquet) |
+| P1 live monitoring and alerts | `live/producer.py` → Kafka → `stream/scorer.py` → Redis (state, ranking, alert push) and MongoDB (history) → `serving/api.py`. `live/archiver.py` can run independently to archive Kafka batches as canonical Parquet. |
 | P2 historical data and baselines | `batch/ingest_spark.py` (archive), `batch/score_spark.py` (scores, baselines), `batch/bootstrap_live.py` (snapshot and history for the speed layer, through Atlas) |
 | P3 backtesting and evaluation | `batch/score_spark.py` computes all historical scores in one batch run, then matches them with PortWatch disruptions. As long as every rule uses only data available at time t, this is equivalent to replaying events one by one, and orders of magnitude faster |
 
@@ -133,6 +133,24 @@ On NYU Dataproc, `dataproc/run_smoke.sh` uses the same comparison to confirm tha
 
 Instead, the speed layer runs on a PC (or a small cloud VM). It only needs to be on while it should score: after a restart the producer catches up in order from the GDELT archive.
 
+**Select the Compose mode with an environment file.**
+
+| Mode | History source | Start |
+| --- | --- | --- |
+| Local live | GDELT and PortWatch downloaded into the `live-data` volume on first start | `docker compose --env-file compose/live.env up -d --build` |
+| Red Sea replay | Case history and replay data downloaded into the `red-sea-data` volume on first start | `docker compose --env-file compose/red-sea.env up -d --build` |
+| Atlas live | Dataproc scores and snapshot published to Atlas | `docker compose --env-file .env --env-file compose/atlas.env up -d --build` |
+
+For local live and Red Sea replay, `init-local` downloads GDELT and PortWatch, scores the history, and seeds local MongoDB and Redis. Completed GDELT days are reused on retry. To use a directory of prepared inputs and skip downloading, set `RISK_DATA=./live/data RISK_PREPARE_DATA=0`. Atlas mode reads `RISK_MONGO` from `.env`, restores the published snapshot into Redis, and uses the config and starting cursor from that snapshot. If Dataproc publishes to a custom database, set the same `RISK_MONGO_DB` in `.env`. Compose starts the producer, scorer, and [dashboard](http://localhost:8000) after initialization. The Red Sea producer exits at the replay end, and the scorer and dashboard stay available.
+
+Run one mode at a time in the same Compose project. To switch, start with the other environment file. Compose recreates the application services and each mode keeps its own Kafka topic, Redis prefix, and run volume. Atlas mode connects directly to the cloud database. When switching from a local mode to Atlas, stop the existing MongoDB container with `docker compose --profile local-mongo stop mongo` to keep its volume for later. Use the same `--env-file` arguments with `logs -f init-local scorer` to follow progress. For infrastructure only, `docker compose up -d` starts Kafka and Redis. Add `--profile local-mongo` to include local MongoDB.
+
+**Stop and resume.** Use the same `--env-file` arguments and run settings. `stop producer scorer web` preserves the volumes. `up -d` reuses the producer cursor and Spark checkpoint. Resuming requires the saved Redis state and any unscored batches in Kafka. If state is lost or Kafka has a batch gap, restore matching state or initialize a fresh run. For Atlas, see the [snapshot startup steps](../live/README.md#start-from-a-cluster-snapshot-atlas).
+
+For Red Sea replay, the preset sets `RISK_HISTORY_END` to 2023-12-10, `RISK_REPLAY_END` to 2024-01-15, and `RISK_REPLAY_PACE` to 0.5 seconds per batch. For a fresh replay, choose a new run directory, Kafka topic prefix, Redis prefix, and local MongoDB database with `RISK_RUN`, `RISK_TOPIC_PREFIX`, `RISK_REDIS_PREFIX`, and `RISK_MONGO_DB`. Exported shell variables take precedence over environment files. Clear temporary overrides before switching modes.
+
+**Custom mounts.** When `RISK_RUN` or `RISK_DATA` points to a host directory, use a `./` prefix or an absolute path. The application images use UID and GID 1000 by default. Set `RISK_UID="$(id -u)" RISK_GID="$(id -g)"` before building when the bind mount belongs to a different user. If port 8000 is in use, set `RISK_WEB_PORT` to a free port. [Atlas snapshot refresh instructions](../live/README.md#start-from-a-cluster-snapshot-atlas)
+
 **Hand-off through MongoDB Atlas (implemented 2026-12-03; first real run 2026-12-04).** The cluster cannot reach the PC and the PC cannot read HDFS, so the two meet in an Atlas M0 cluster (512 MB), which both can reach (diagram in section 1).
 - **The cluster publishes from the driver (master node) only**, so Atlas' Network Access list holds one cluster address instead of the changing executor addresses. A few hundred MB is small enough for one writer.
 - **Batch overwrites live.** Score documents are keyed by series and day, alerts by series and time. Live documents are marked `source: live`, and a later publish of the same days replaces them with complete data (late GDELT files).
@@ -158,8 +176,8 @@ Instead, the speed layer runs on a PC (or a small cloud VM). It only needs to be
 | When | Command | Where |
 | --- | --- | --- |
 | Once: full history into HDFS (independent of locations and rules) | `dataproc/run_ingest.sh 2022-01-01 <yesterday>` | Cluster |
-| First start, or to take a newer history (late files, new rules or locations) | `dataproc/run_publish.sh <start> <end>`, then `./live/run_live.sh atlas` | Cluster, then PC |
-| Every day: after a stop or reboot | `./live/run_live.sh resume` (preserves Redis state, Kafka topic/offsets and checkpoints; reloads history from local `--history-cache`) | PC |
+| First start or a history refresh (late files, new rules or locations) | `dataproc/run_publish.sh <start> <end>`, then load the snapshot with the [Atlas startup steps](../live/README.md#start-from-a-cluster-snapshot-atlas) | Cluster, then PC |
+| After a stop or reboot | `docker compose --env-file .env --env-file compose/atlas.env up -d` reuses the Redis state, Kafka topic, and checkpoint | PC |
 | Incremental publish (late GDELT files) | `PUBLISH_SINCE=<YYYY-MM-DD> dataproc/run_publish.sh <start> <end>` | Cluster |
 | Weekly: new PortWatch days for the dashboard | `dataproc/cluster_tasks.py submit portwatch` | Any machine, through the task queue |
 | Any cluster job without logging in | `dataproc/cluster_tasks.py submit <type> [START END]`, then `list` / `show <id>` | Any machine, through the task queue |
@@ -171,7 +189,7 @@ Instead, the speed layer runs on a PC (or a small cloud VM). It only needs to be
 
 **Key architectural trade-offs:**
 - **Spark Structured Streaming for ~3,000 rows per 15-minute batch**: running a JVM Spark engine on the PC for small batches adds ~2 s of micro-batch scheduling overhead over the ~40 ms scoring step. We keep it because `stream/scorer.py` directly calls `batch/score_spark.py`'s `prepare_events` and `assign_locations`, guaranteeing batch-live parity at the Spark SQL layer while fulfilling the streaming framework design.
-- **Kafka fan-out and durable replay**: `gdelt.batches` feeds independent consumer groups—`stream/scorer.py` (scoring) and, when enabled with `RISK_ARCHIVE=1`, `live/archiver.py` (canonical Parquet archival, committing offsets only after atomic file flush). The archiver is off by default since 2026-12-07: the PC should hold no raw data, and the cluster's daily ingest keeps the full archive in HDFS. The 7-day topic retention is the window in which a stopped live layer can resume from Kafka alone. `./live/run_live.sh resume` keeps the Kafka topic and consumer checkpoints intact so in-flight batches replay from Kafka; only `./live/run_live.sh atlas` resets Kafka when switching to a new cluster snapshot.
+- **Kafka fan-out and durable replay.** `stream/scorer.py` consumes Kafka batches. The standalone `live/archiver.py` can use its own consumer group to write canonical Parquet and commit offsets after the files are saved. Dataproc maintains the full raw-data archive in HDFS. Kafka retains messages for seven days, and the scorer resumes from its checkpoint while those batches are still available.
 - **Three synchronized rule implementations**: event filtering, location matching, incident chaining, and 30-day URL de-duplication exist in pandas (`slice_red_sea/score.py`), Spark SQL (`batch/score_spark.py`), and Python/Redis (`stream/state.py`), locked together by differential tests (`tests/`). We keep rule structure frozen at `v2` and tune via config (`locations.yaml`, `alert_min_level`).
 - **5-year cold-start optimization & version isolation**: `LiveState` caches the downloaded `scores_day` arrays locally (`--history-cache`, automatically invalidated when `bootstrap_until` or `rules.version` changes) so restarts do not re-download 5 years of history from Atlas M0, while the dashboard continues querying Atlas directly (with MongoDB `latest_point` fallback if Redis is absent). `snapshot_meta` records `rules_version`, and `bootstrap_live.py` refuses to mix different rule versions in the same MongoDB database unless `--replace-version` or a separate `RISK_MONGO_DB` is used.
 - **Location-screening circularity caveat**: the 10 benchmark locations were chosen after inspecting 2022–2026 PortWatch disruption counts for diversity across event types and quiet controls. To prevent optimistic leakage, gazetteer construction and threshold checks are confined to pre-2025 history while `2025–2026` remains strictly held out for out-of-time evaluation.

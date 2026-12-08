@@ -4,7 +4,7 @@ producer (replay) -> Kafka -> Spark Structured Streaming scorer -> Redis / Mongo
 compared point by point with the pandas batch reference on the same period:
 2023-11-15 to 2023-12-20 (28-day warm-up, then the Dec 13-17 attacks).
 
-Needs `docker compose up -d` (Kafka, Redis, MongoDB) and the slice data.
+Needs `docker compose --profile local-mongo up -d` and the slice data.
 Each run uses its own topic prefix, Redis prefix and Mongo database, removed afterwards.
 
     .venv/bin/python -m pytest tests/test_live_matches_batch.py -q -s     # several minutes

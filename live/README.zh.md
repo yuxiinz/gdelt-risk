@@ -21,40 +21,41 @@
 
 ## 从集群快照（Atlas）启动
 
-集群上运行 `dataproc/run_publish.sh` 之后（见 [dataproc/README.md](../dataproc/README.zh.md) 第 4 步）：
+Dataproc 发布到 Atlas 后，本机首次使用时将 `.env.example` 复制为 `.env`，填入 `RISK_MONGO` 连接串。发布时若用了自定义库名，也设置同一个 `RISK_MONGO_DB`，默认是 `gdelt_risk`。启动 Compose 前，在 Atlas 的 Network Access 中放行这台电脑的公网出口 IP。 [Dataproc 发布说明](../dataproc/README.zh.md)
 
 ```bash
-docker compose up -d
-echo "export RISK_MONGO='mongodb+srv://USER:PASSWORD@cluster0.n27g0fr.mongodb.net/'" > .env && chmod 600 .env   # 只需一次；.env 不会提交
-source .env
-./live/run_live.sh atlas      # 快照 → Redis，然后 scorer（写入 Atlas）+ producer 从 T 开始补跑
-RISK_CONFIG=live/run/config.yaml .venv/bin/python -m uvicorn serving.api:app --port 8000   # PortWatch 从 Atlas 读取
-./live/run_live.sh stop
+docker compose --env-file .env --env-file compose/atlas.env up -d --build
 ```
 
-`live/load_snapshot.py` 会用快照替换 Redis 前缀下的全部内容，并把集群用的配置写到 `live/run/config.yaml`。之后 scorer 和 producer 用的周期起点（决定 bin 编号）、规则、流和序列都与集群完全一致。
+`init-local` 把快照载入 Redis，并把快照配置和采集起点保存到运行卷。producer 从快照结束处补跑，scorer 把分数写入 Atlas。[Dashboard](http://localhost:8000) 从 Atlas 查询分数和 PortWatch。Atlas 模式启动应用、Kafka 和 Redis。如果之前的本地 MongoDB 容器还在运行，用 `docker compose --profile local-mongo stop mongo` 停止它。
 
-**日常运行不需要集群。** 停止、重启电脑或 `docker compose down` 之后：
+日常停止和续跑使用同一组环境文件。
 
 ```bash
-source .env && docker compose up -d && ./live/run_live.sh resume
+docker compose --env-file .env --env-file compose/atlas.env stop producer scorer web
+docker compose --env-file .env --env-file compose/atlas.env up -d
 ```
 
-`resume` 保留 Redis 里的实时状态（存在 Docker volume 中），从最后一个已评分的批次接着跑。producer 从 GDELT 存档补跑：关机一天约 96 批，几分钟追上。只有要换集群的新快照（补上 GDELT 迟到文件后的历史、新规则或新地点），或者 Redis 状态没了（`docker compose down -v`）时，才需要再用 `atlas`。
+`stop` 保留数据卷，`up -d` 沿用 producer 的采集位置和 scorer 的 checkpoint。续跑需要原来的 Redis 状态和 Kafka 中尚未评分的批次。
+
+要加载新快照，或从 Redis 状态丢失、Kafka 批次缺口中恢复，先停止应用，再给新的运行设置独立的目录、Redis 前缀和 Kafka topic 前缀。
+
+```bash
+docker compose --env-file .env --env-file compose/atlas.env stop producer scorer web
+mkdir -p live/run/atlas-refresh
+RISK_RUN=./live/run/atlas-refresh RISK_REDIS_PREFIX=atlas-refresh: RISK_TOPIC_PREFIX=gdelt_atlas_refresh \
+  docker compose --env-file .env --env-file compose/atlas.env up -d
+```
+
+之后启动该运行时，沿用上面这条带自定义前缀和目录的启动命令。
 
 ## 接入真实 GDELT（全部在本机）
 
 ```bash
-docker compose up -d
-export RISK_CONFIG=live/config_live.yaml RISK_DATA=live/data
-.venv/bin/python slice_red_sea/fetch_filter.py events && .venv/bin/python slice_red_sea/fetch_filter.py mentions
-.venv/bin/python common/portwatch.py
-unset RISK_CONFIG RISK_DATA
-./live/run_live.sh local    # 批处理 → 快照 → scorer（每 30 秒）+ producer（每 60 秒检查一次）
-./live/run_live.sh stop
+docker compose --env-file compose/live.env up -d --build
 ```
 
-`config_live.yaml` 中的 `period` 是用于热启动的历史区间，`start` 至少要比 `end` 早 28 天。实时配置覆盖全部 10 个地点，所以下载框是全世界：本机回填会保留所有事件（每月约 1 GB 磁盘）。超过几周的历史请走上面的集群路径。
+`init-local` 把 GDELT 和 PortWatch 下载到 `live-data` 卷，并按 `config_live.yaml` 的 `period` 计算历史分数。下载中断后会沿用已完成的 GDELT 日期。若要自定义历史窗口，`start` 至少比 `end` 早 28 天。本机回填会保留配置地点的候选事件。全量历史归档使用上面的集群路径。
 
 2026-12-03 第一次接入时观察到：
 - 批次时间戳可能早于当前时间发布；

@@ -189,6 +189,8 @@ def main() -> None:
     parser.add_argument("--checkpoint", default=str(ROOT / "stream" / "checkpoints" / "scorer"))
     parser.add_argument("--history-cache", default=None,
                         help="optional local directory caching loaded scores_day arrays across restarts")
+    parser.add_argument("--require-bootstrap", action="store_true",
+                        help="require initialized scoring state in Redis")
     parser.add_argument("--max-messages", type=int, default=600, help="Kafka messages per micro-batch")
     parser.add_argument("--once", action="store_true", help="process everything available, then stop")
     parser.add_argument("--trigger-seconds", type=int, default=30, help="micro-batch interval when running")
@@ -196,10 +198,12 @@ def main() -> None:
     args = parser.parse_args()
 
     config = load_config(args.config)
+    redis_client = redis.Redis.from_url(args.redis, decode_responses=True)
+    if args.require_bootstrap and not redis_client.get(args.redis_prefix + "bootstrap_until"):
+        parser.error("No bootstrap state for the configured Redis prefix. Initialize it before starting the scorer.")
     ensure_topics(args.bootstrap, args.topic_prefix)   # the scorer may start before the producer
     spark = build_session(args.shuffle_partitions)
-    state = LiveState(config, redis.Redis.from_url(args.redis, decode_responses=True),
-                      MongoClient(args.mongo)[args.mongo_db], prefix=args.redis_prefix,
+    state = LiveState(config, redis_client, MongoClient(args.mongo)[args.mongo_db], prefix=args.redis_prefix,
                       history_cache_dir=args.history_cache)
 
     stream = (spark.readStream.format("kafka")

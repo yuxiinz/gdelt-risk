@@ -30,5 +30,5 @@ dataproc/config_*.yaml
 dataproc/publish_data/
 dataproc/backtest/inputs/
 
-# Secrets
-.env
+# Atlas credentials
+/.env

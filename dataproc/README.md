@@ -114,7 +114,7 @@ dataproc/run_publish.sh 2026-10-01 2026-12-02             # -> dataproc/publish_
 2. scores it with `live/config_live.yaml` (English only, four stored series);
 3. `bootstrap_live.py --target snapshot` writes the live state as of the end date, the score history, the alerts and the PortWatch traffic to Atlas.
 
-All writes run on the driver, i.e. on the master node. Atlas' Network Access list only needs the master's address, which the report prints. Then on the PC: `./live/run_live.sh atlas` ([live/README.md](../live/README.md)).
+All writes run on the driver, i.e. on the master node. Atlas' Network Access list only needs the master's address, which the report prints. Then start the [Atlas mode on the PC](../live/README.md#start-from-a-cluster-snapshot-atlas).
 
 Choose an end date close to today: the PC replays from there to now from the GDELT archive.
 

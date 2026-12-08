@@ -18,7 +18,7 @@
 
 | 原设计中的 pipeline | 实现 |
 | --- | --- |
-| P1 实时监测与报警 | `live/producer.py` → Kafka → `stream/scorer.py` → Redis（状态、排名、alert 推送）与 MongoDB（历史）→ `serving/api.py`，以及可选的独立消费者组 `live/archiver.py`（`RISK_ARCHIVE=1` 开启）同步归档 canonical Parquet |
+| P1 实时监测与报警 | `live/producer.py` → Kafka → `stream/scorer.py` → Redis（状态、排名、alert 推送）与 MongoDB（历史）→ `serving/api.py`。需要本地归档时可独立运行 `live/archiver.py`，将 Kafka 批次保存为 canonical Parquet。 |
 | P2 历史数据与基线 | `batch/ingest_spark.py`（存档）、`batch/score_spark.py`（分数、基线）、`batch/bootstrap_live.py`（经 Atlas 交给实时层的快照和历史） |
 | P3 回测与评估 | `batch/score_spark.py` 一次批处理算出全部历史分数，再与 PortWatch disruption 匹配。只要规则只用 t 时刻之前的数据，这与逐条回放等价，而且快几个数量级 |
 
@@ -133,6 +133,24 @@ v0 → v1 → v2 的演变和原因见 [findings_red_sea.md](findings_red_sea.zh
 
 实时层放在 PC（或小型云虚拟机）上，只需在要打分时开机：重启后 producer 会从 GDELT 存档按顺序补齐。
 
+**用环境文件选择 Compose 运行模式。**
+
+| 模式 | 历史来源 | 启动命令 |
+| --- | --- | --- |
+| 本地实时 | 首次启动下载到 `live-data` 卷的 GDELT 和 PortWatch | `docker compose --env-file compose/live.env up -d --build` |
+| 红海回放 | 首次启动下载到 `red-sea-data` 卷的案例历史和回放数据 | `docker compose --env-file compose/red-sea.env up -d --build` |
+| Atlas 实时 | Dataproc 发布到 Atlas 的历史分数和快照 | `docker compose --env-file .env --env-file compose/atlas.env up -d --build` |
+
+本地实时和红海回放的 `init-local` 先下载 GDELT 和 PortWatch，再计算历史分数并写入本地 MongoDB 和 Redis。重复启动会沿用已下载的 GDELT 日期。使用预先准备好的目录时，可用 `RISK_DATA=./live/data RISK_PREPARE_DATA=0` 指定路径并跳过下载。Atlas 模式读取 `.env` 的 `RISK_MONGO`，把 Dataproc 已发布的快照载入 Redis，并使用快照附带的配置和采集起点。若发布时使用自定义库名，也在 `.env` 里设置相同的 `RISK_MONGO_DB`。初始化完成后启动 producer、scorer 和 [Dashboard](http://localhost:8000)。红海 producer 播到设定日期后退出，scorer 和 Dashboard 继续提供结果。
+
+同一个 Compose 项目一次启动一种模式。切换时改用对应的环境文件，Compose 会重建应用容器。三个模式分别保留 Kafka topic、Redis 前缀和运行卷。Atlas 模式直接连接云端。若从本地模式切换，手动执行 `docker compose --profile local-mongo stop mongo` 停止旧的 MongoDB 容器，数据卷会保留。用当前启动命令中的 `--env-file` 参数执行 `logs -f init-local scorer` 查看进度。单独启动基础服务时，`docker compose up -d` 启动 Kafka 和 Redis，加上 `--profile local-mongo` 可同时启动本地 MongoDB。
+
+**停止与续跑。** 保留同一组 `--env-file` 参数和运行配置。执行 `stop producer scorer web` 后，数据卷仍在。再次执行 `up -d` 时，producer 沿用采集位置，scorer 沿用 Spark checkpoint。续跑需要原来的 Redis 状态和 Kafka 中尚未评分的批次。如果状态丢失或 Kafka 出现批次缺口，恢复匹配的状态，或用新的运行配置重新初始化。Atlas 模式的重新初始化步骤见[快照启动说明](../live/README.zh.md#从集群快照atlas启动)。
+
+红海参数包括 `RISK_HISTORY_END`（预设 2023-12-10）、`RISK_REPLAY_END`（预设 2024-01-15）和 `RISK_REPLAY_PACE`（预设每批 0.5 秒）。要从头回放，用新的运行目录、Kafka topic 前缀、Redis 前缀和本地 MongoDB 库名。对应变量是 `RISK_RUN`、`RISK_TOPIC_PREFIX`、`RISK_REDIS_PREFIX` 和 `RISK_MONGO_DB`。shell 里已导出的变量优先于环境文件，切换模式前清理上一轮的临时覆盖。
+
+**自定义挂载。** `RISK_RUN` 或 `RISK_DATA` 指向宿主机目录时，用带 `./` 的相对路径或绝对路径。镜像默认使用 UID 和 GID 1000。挂载目录属于其他用户时，构建前设置 `RISK_UID="$(id -u)" RISK_GID="$(id -g)"`。如果 8000 端口已被占用，将 `RISK_WEB_PORT` 设为空闲端口。 [Atlas 快照更新说明](../live/README.zh.md#从集群快照atlas启动)
+
 **通过 MongoDB Atlas 交接（2026-12-03 实现，2026-12-04 首次实际运行）**：集群连不到 PC，PC 也读不到 HDFS，所以两边在一个双方都能访问的 Atlas M0 集群（512 MB）里交接（架构图见第 1 节）。
 - **集群只从 driver（master 节点）写入**，Atlas 的 Network Access 里只需一个集群地址，不用管不断变化的 executor 地址。几百 MB 的数据量，单点写入足够。
 - **批处理覆盖实时**：分数文档以"序列 + 日期"为键，alert 以"序列 + 时间"为键。实时写入的文档标记为 `source: live`，之后发布同一天时会用完整数据（含迟到的 GDELT 文件）替换。
@@ -158,8 +176,8 @@ v0 → v1 → v2 的演变和原因见 [findings_red_sea.md](findings_red_sea.zh
 | 什么时候 | 命令 | 在哪里 |
 | --- | --- | --- |
 | 只需一次：把全量历史下载进 HDFS（与地点、规则无关） | `dataproc/run_ingest.sh 2022-01-01 <昨天>` | 集群 |
-| 第一次启动，或需要更新的历史（迟到文件、新规则、新地点） | `dataproc/run_publish.sh <开始> <结束>`，然后 `./live/run_live.sh atlas` | 先集群，再 PC |
-| 每天：停止或重启之后 | `./live/run_live.sh resume`（保留 Redis 状态、Kafka topic/offset 与 checkpoint；历史从本地 `--history-cache` 秒级加载） | PC |
+| 第一次启动，或需要更新的历史（迟到文件、新规则、新地点） | `dataproc/run_publish.sh <开始> <结束>`，然后按 [Atlas 启动步骤](../live/README.zh.md#从集群快照atlas启动)加载快照 | 先集群，再 PC |
+| 停止或重启之后 | `docker compose --env-file .env --env-file compose/atlas.env up -d`，沿用 Redis 状态、Kafka topic 和 checkpoint | PC |
 | 增量发布（补齐迟到 GDELT 文件） | `PUBLISH_SINCE=<YYYY-MM-DD> dataproc/run_publish.sh <开始> <结束>` | 集群 |
 | 每周：给 dashboard 更新 PortWatch 新数据 | `dataproc/cluster_tasks.py submit portwatch` | 任意电脑，通过任务队列 |
 | 不登录集群启动任何集群任务 | `dataproc/cluster_tasks.py submit <类型> [开始 结束]`，然后 `list` / `show <id>` | 任意电脑，通过任务队列 |
@@ -171,7 +189,7 @@ v0 → v1 → v2 的演变和原因见 [findings_red_sea.md](findings_red_sea.zh
 
 **关键架构取舍说明：**
 - **用 JVM Spark Structured Streaming 处理每批约 3,000 行数据**：对单批 40 ms 的计算量而言，Spark 微批调度带来约 2 秒固定开销，从纯单机效率看偏重；但保留它的核心原因是 `stream/scorer.py` 直接调用 `batch/score_spark.py` 的 `prepare_events` 与 `assign_locations`，在 Spark SQL 层保证实时与批处理零口径偏差，同时满足流式计算框架的架构要求。
-- **Kafka 多路分发与持久化重放**：`gdelt.batches` 服务多个独立消费者组——`stream/scorer.py`（实时打分），以及用 `RISK_ARCHIVE=1` 开启时的 `live/archiver.py`（写入与 `ingest_spark.py` 同布局的 canonical Parquet 归档，文件原子落盘后才提交 offset）。2026-12-07 起 archiver 默认关闭：电脑上不存原始数据，完整归档由集群每天的 ingest 保存在 HDFS。topic 保留 7 天，即实时层停机后只靠 Kafka 就能接着跑的时间窗口。`./live/run_live.sh resume` 保留 Kafka topic 和各消费者 checkpoint，实现停机重启后的真正 Kafka offset 重放；仅当用 `./live/run_live.sh atlas` 切换全新集群快照时才重建 topic。
+- **Kafka 多路分发与持久化重放**。`stream/scorer.py` 读取 Kafka 批次，独立运行的 `live/archiver.py` 可以用自己的消费者组把批次写入 canonical Parquet，并在落盘后提交 offset。完整原始数据归档由 Dataproc 每天写入 HDFS。Kafka topic 保留 7 天，scorer 从已有 checkpoint 读取仍在 Kafka 中的批次。
 - **三路同步实现的维护权衡**：事件过滤、地理匹配、incident 串联和 30 天 URL 去重分别实现在 Pandas（`slice_red_sea/score.py`）、Spark SQL（`batch/score_spark.py`）和 Python/Redis（`stream/state.py`）中，由 `tests/` 的逐点微分测试锁死一致性。当前阶段将规则结构锁定在 `v2`，调优仅通过配置参数（`locations.yaml`、`alert_min_level`）进行。
 - **5 年历史冷启动优化与版本隔离**：`LiveState` 通过 `--history-cache` 将下载过的 `scores_day` 数组缓存在本地磁盘（当 `bootstrap_until` 或 `rules.version` 变化时自动失效），重启只向 Atlas 增量读取缺失天数，而 Dashboard 依然直接查询 Atlas 全量（Redis 离线时自动回退至 MongoDB `latest_point`）。`snapshot_meta` 会记录 `rules_version`，跨版本全量发布需切换 `RISK_MONGO_DB`（如 `gdelt_risk_v3`）或显式传入 `--replace-version`，避免新旧规则数据混写。
 - **地点筛选与时间留出隔离说明**：10 个基准地点是结合 2022–2026 年 PortWatch 中断事件类型与安静对照组分布筛选出来的；为避免信息泄漏，所有阈值设定与 gazetteer FeatureID 构建仅限 2025 年前历史，`2025–2026` 年数据严格保留作跨时间盲测。

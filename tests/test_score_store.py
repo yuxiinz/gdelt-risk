@@ -1,6 +1,6 @@
 """Day-document score store (common/score_store.py): what goes in comes out, point for point.
 
-Needs a local MongoDB (`docker compose up -d`); uses a throwaway database.
+Needs a local MongoDB (`docker compose up -d mongo`); uses a throwaway database.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ def reachable(port: int) -> bool:
         return s.connect_ex(("localhost", port)) == 0
 
 
-pytestmark = pytest.mark.skipif(not reachable(27017), reason="needs a local MongoDB (docker compose up -d)")
+pytestmark = pytest.mark.skipif(not reachable(27017), reason="needs a local MongoDB (docker compose up -d mongo)")
 
 
 @pytest.fixture

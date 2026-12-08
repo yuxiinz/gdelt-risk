@@ -112,7 +112,7 @@ dataproc/run_publish.sh 2026-10-01 2026-12-02             # → dataproc/publish
 2. 用 `live/config_live.yaml` 评分（只用英文流，存 4 条序列）；
 3. `bootstrap_live.py --target snapshot` 把截至结束日的实时状态、分数历史、alert 和 PortWatch 流量写进 Atlas。
 
-所有写入都在 driver（即 master 节点）上进行，Atlas 的 Network Access 只需加入 master 的地址，报告里会打印出来。然后在 PC 上运行 `./live/run_live.sh atlas`（见 [live/README.md](../live/README.zh.md)）。
+所有写入都在 driver（即 master 节点）上进行，Atlas 的 Network Access 只需加入 master 的地址，报告里会打印出来。然后在 PC 上[启动 Atlas 模式](../live/README.zh.md#从集群快照atlas启动)。
 
 结束日期尽量接近今天：PC 会从那里开始用 GDELT 存档补跑到当前。
 

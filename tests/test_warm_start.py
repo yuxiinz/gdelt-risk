@@ -10,7 +10,7 @@
 Every score point (bootstrapped history and live continuation) and every alert must equal B.
 This also checks causality: A never saw data after Dec 5, yet its scores must equal B's.
 
-Needs `docker compose up -d` and the slice data.
+Needs `docker compose --profile local-mongo up -d` and the slice data.
 
     .venv/bin/python -m pytest tests/test_warm_start.py -q -s     # about 5 minutes
 """

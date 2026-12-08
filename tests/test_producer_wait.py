@@ -173,6 +173,14 @@ def test_run_replay_emits_export_and_mentions_missing_flags(tmp_path):
     first = next(m for m in markers if m["stamp"] == "20240101000000")
     assert sorted(first["missing"]) == ["english.export", "english.mentions"]
 
+    cursor = tmp_path / "last_stamp.txt"
+    cursor.write_text("20240101233000")
+    markers.clear()
+    producer.run_replay(args, _CaptureProducer(), "gdelt.batches", ["english"], cursor)
+    producer.run_replay(args, _CaptureProducer(), "gdelt.batches", ["english"], cursor)
+    assert [marker["stamp"] for marker in markers] == ["20240101234500"]
+    assert cursor.read_text() == "20240101234500"
+
 
 def test_ensure_topics_retries_when_deleted_topic_still_terminating(monkeypatch):
     from kafka.errors import TopicAlreadyExistsError

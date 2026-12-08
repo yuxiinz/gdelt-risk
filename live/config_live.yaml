@@ -5,8 +5,8 @@ period:
   end: '2026-12-02'
   portwatch_start: '2025-09-01'
   portwatch_end: '2026-12-03'
-# Only used by the local backfill (slice_red_sea/fetch_filter.py, ./live/run_live.sh without
-# arguments). mode: locations keeps events inside any configured location's circle or region_bbox
+# Used by the local backfill (slice_red_sea/fetch_filter.py).
+# mode: locations keeps events inside any configured location's circle or region_bbox
 # (or matching name_patterns) instead of storing the whole globe; the cluster path reads the
 # unfiltered canonical layer instead.
 candidate_filter:

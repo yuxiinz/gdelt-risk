@@ -161,6 +161,13 @@ def stamp_time(stamp: str) -> datetime:
     return datetime.strptime(stamp, STAMP_FORMAT).replace(tzinfo=timezone.utc)
 
 
+def write_cursor(state: Path, stamp: str) -> None:
+    state.parent.mkdir(parents=True, exist_ok=True)
+    pending = state.with_name(state.name + ".tmp")
+    pending.write_text(stamp, encoding="utf-8")
+    pending.replace(state)
+
+
 def moved_on(session: requests.Session, stamp: str, latest: str | None, job: tuple, cache: dict) -> bool:
     """Has GDELT already published this kind of file (stream, table) for a later batch?
     Checks the latest listed batch; a file found there is cached for when its turn comes."""
@@ -229,8 +236,7 @@ def run_live(args, producer, topic, streams: list[str]) -> None:
                     break
                 events, mentions, global_events, missing, reason = batch
                 sent = publish_batch(producer, topic, stamp, events, mentions, global_events, missing, streams)
-                state.parent.mkdir(parents=True, exist_ok=True)
-                state.write_text(stamp)
+                write_cursor(state, stamp)
                 lag = (datetime.now(timezone.utc) - stamp_time(stamp)).total_seconds() / 60
                 print(f"{stamp}: {sent} rows, global {global_events}, missing {missing or '-'}, "
                       f"published {lag:.0f} min after stamp"
@@ -243,10 +249,15 @@ def run_live(args, producer, topic, streams: list[str]) -> None:
 
 # ---------------------------------------------------------------- replay
 
-def run_replay(args, producer, topic, streams: list[str]) -> None:
+def run_replay(args, producer, topic, streams: list[str], state: Path | None = None) -> None:
     data = Path(args.data)
-    lo = args.start.replace("-", "") + "000000"
+    lo = args.start.replace("-", "") + "000000" if args.start else ""
     hi = (datetime.fromisoformat(args.end) + timedelta(days=1)).strftime(STAMP_FORMAT)
+    if state is not None:
+        lo = max(lo, stamp_after(state.read_text(encoding="utf-8").strip()))
+    if lo >= hi:
+        print("Replay already complete.", flush=True)
+        return
     window = [("batch", ">=", lo), ("batch", "<", hi), ("stream", "in", streams)]
     events = pd.read_parquet(data / "candidates" / "events", filters=window)
     mentions = pd.read_parquet(data / "candidates" / "mentions", filters=window)
@@ -280,6 +291,8 @@ def run_replay(args, producer, topic, streams: list[str]) -> None:
         mn = {s: mn_groups.get((stamp, s), empty_m) for s in streams}
         publish_batch(producer, topic, stamp, ev, mn, int(global_by_stamp.get(stamp, 0)),
                       list(missing_by_stamp.get(stamp, [])), streams)
+        if state is not None:
+            write_cursor(state, stamp)
         n += 1
         if n % 500 == 0:
             print(f"replayed {n} batches up to {stamp} ({n / (time.time() - began):.0f}/s)", flush=True)
@@ -297,6 +310,8 @@ def main() -> None:
     parser.add_argument("--bootstrap", default=os.environ.get("KAFKA_BOOTSTRAP", "localhost:9092"))
     parser.add_argument("--topic-prefix", default=os.environ.get("RISK_TOPIC_PREFIX", DEFAULT_TOPIC_PREFIX))
     parser.add_argument("--state", default=str(ROOT / "live" / "state" / "last_stamp.txt"))
+    parser.add_argument("--require-state", action="store_true",
+                        help="require a saved cursor and resume from it")
     parser.add_argument("--poll-seconds", type=int, default=60)
     parser.add_argument("--grace-minutes", type=int, default=45,
                         help="live: how long to wait for a late file before recording it as missing")
@@ -308,6 +323,14 @@ def main() -> None:
     parser.add_argument("--pace", type=float, default=0.0, help="replay: seconds to sleep between batches")
     args = parser.parse_args()
 
+    state = Path(args.state) if args.require_state else None
+    if state is not None:
+        try:
+            stamp_time(state.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            parser.error(f"{state} has no valid cursor. Initialize the live state before starting the producer.")
+    if args.mode == "replay" and (not args.end or (not args.start and state is None)):
+        parser.error("replay needs --end and either --start or --require-state")
     streams = config_streams(load_config(args.config) if args.config else {})
     print(f"streams: {', '.join(streams)}", flush=True)
     ensure_topics(args.bootstrap, args.topic_prefix)
@@ -317,7 +340,7 @@ def main() -> None:
         if args.mode == "live":
             run_live(args, producer, topic, streams)
         else:
-            run_replay(args, producer, topic, streams)
+            run_replay(args, producer, topic, streams, state)
     finally:
         producer.close()
 
