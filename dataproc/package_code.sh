@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 mkdir -p dist
 rm -f dist/gdelt-risk-code.zip
 zip -qr dist/gdelt-risk-code.zip \
-  common batch dataproc tools benchmark requirements.txt \
+  common batch dataproc tools benchmark \
   live/__init__.py live/config_live.yaml \
   stream/__init__.py stream/snapshot.py \
   slice_red_sea/*.py slice_red_sea/config.yaml slice_red_sea/data/disruptions.csv \

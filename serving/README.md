@@ -8,7 +8,7 @@ English · [中文](README.zh.md)
 - PortWatch daily traffic for comparison: MongoDB `traffic` when the cluster published it there, else the `RISK_TRAFFIC` file.
 
 ```bash
-.venv/bin/python -m uvicorn serving.api:app --port 8000
+uv run python -m uvicorn serving.api:app --port 8000
 ```
 
 Connections are set through environment variables: `RISK_CONFIG`, `RISK_REDIS`, `RISK_REDIS_PREFIX`, `RISK_MONGO`, `RISK_MONGO_DB`, `RISK_TRAFFIC`.
@@ -44,4 +44,4 @@ Checked in light mode, dark mode and at phone width.
 
 **Other scripts**:
 - Start the Red Sea replay and its dashboard with `docker compose --env-file compose/red-sea.env up -d --build`. See [Local Replay](../README.md#2-local-replay).
-- `check_mongo.py`: checks whether a MongoDB account (Atlas works; the course-provided one is only reachable inside JupyterHub) can connect, read and write, and estimates capacity. Usage: `RISK_MONGO='<connection string>' .venv/bin/python serving/check_mongo.py`.
+- `check_mongo.py`: checks whether a MongoDB account (Atlas works; the course-provided one is only reachable inside JupyterHub) can connect, read and write, and estimates capacity. Usage: `RISK_MONGO='<connection string>' uv run python serving/check_mongo.py`.

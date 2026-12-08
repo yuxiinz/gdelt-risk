@@ -6,7 +6,7 @@ the shared step function (Spark, per series). The small alert table then goes to
 common/evaluation.py matches it with PortWatch disruptions and GDACS hazards, computes recall,
 three precisions, lead times, the random-alert baseline, and splits the period (tune / test).
 
-    .venv/bin/python batch/evaluate_spark.py --config C --batch-out <score_spark --out> \\
+    uv run python batch/evaluate_spark.py --config C --batch-out <score_spark --out> \\
         --disruptions disruptions.csv [--gdacs gdacs.csv] [--counts <ingest counts/gdelt_events>] --out <local dir>
 
 Outputs in --out (small, local): metrics.csv (one row per location, plus "ALL" pooled, x variant x

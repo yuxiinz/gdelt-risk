@@ -139,12 +139,12 @@ This is the only place the connection string is saved on the cluster. The file i
 Then, from any machine (after `source .env`):
 
 ```bash
-.venv/bin/python dataproc/cluster_tasks.py submit check          # harmless first test
-.venv/bin/python dataproc/cluster_tasks.py submit portwatch      # new PortWatch days for the dashboard
-.venv/bin/python dataproc/cluster_tasks.py submit publish 2022-01-01 2026-12-06 --set SKIP_INGEST=1
-.venv/bin/python dataproc/cluster_tasks.py list                  # recent tasks and when the runner last polled
-.venv/bin/python dataproc/cluster_tasks.py show <id>             # status and the end of the log
-.venv/bin/python dataproc/cluster_tasks.py cancel <id>           # a pending task, or stop a running one
+uv run python dataproc/cluster_tasks.py submit check          # harmless first test
+uv run python dataproc/cluster_tasks.py submit portwatch      # new PortWatch days for the dashboard
+uv run python dataproc/cluster_tasks.py submit publish 2022-01-01 2026-12-06 --set SKIP_INGEST=1
+uv run python dataproc/cluster_tasks.py list                  # recent tasks and when the runner last polled
+uv run python dataproc/cluster_tasks.py show <id>             # status and the end of the log
+uv run python dataproc/cluster_tasks.py cancel <id>           # a pending task, or stop a running one
 ```
 
 | Type | Dates | Settings (`--set`) | Runs |
@@ -160,7 +160,7 @@ Then, from any machine (after `source .env`):
 - **Daily ingest, automatic**: every day after 01:00 UTC the runner queues itself `ingest` of the last 7 days (`daily-ingest-<day>` in `list`). Only days missing from HDFS are downloaded, so it usually takes a few minutes and also fills days missed while the runner was down. The PC keeps no raw data; this is the archive. `task_runner.py --no-schedule` turns it off.
 - One task runs at a time (`flock`). It sends a heartbeat every minute; a running task without a heartbeat for 15 minutes (for example after a reboot of the master) is marked failed at the next poll. A task is stopped after 12 hours.
 - Logs: `~/gdelt-risk-tasks/runner.log`, plus one file per task next to it; the last 60 lines are also stored with the task (`show`).
-- If `list` says the runner has not polled for over 15 minutes, cron stopped or Atlas refuses the master's outbound address because it changed. `runner.log` says which; add the new address (`curl -s https://api.ipify.org`) to Atlas Network Access.
+- If `list` shows the runner has not polled for over 15 minutes, check whether cron is running on the master and look at `runner.log`.
 - The dashboard API shows the queue read-only at `/api/tasks`. Queuing goes only through `cluster_tasks.py`, since the dashboard has no login.
 
 **Result on 2026-12-08: passed.** Queued from a laptop, run on the master: `check` (3 minutes) and `portwatch` (1 minute) by a manual runner, then, once cron was installed, the runner queued and ran `daily-ingest-2026-12-07` by itself (3 minutes), adding the missing days up to 2026-12-07 to HDFS.

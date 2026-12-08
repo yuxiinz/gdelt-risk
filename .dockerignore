@@ -1,5 +1,6 @@
 **
-!requirements.txt
+!pyproject.toml
+!uv.lock
 !common/
 !common/*.py
 !common/*.yaml

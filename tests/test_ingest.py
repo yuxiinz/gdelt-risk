@@ -7,7 +7,7 @@ Downloads one real GDELT day with batch/ingest_spark.py, then checks that
     must not change results).
 
 Downloads about 40 MB, so it only runs when asked:
-    RUN_NETWORK_TESTS=1 .venv/bin/python -m pytest tests/test_ingest.py -q
+    RUN_NETWORK_TESTS=1 uv run python -m pytest tests/test_ingest.py -q
 """
 
 from __future__ import annotations

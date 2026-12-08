@@ -23,8 +23,8 @@ Modes:
           archive with the same columns), with markers carrying the true global counts.
           Used for demos and for the live == batch test.
 
-    .venv/bin/python live/producer.py live --bootstrap localhost:9092
-    .venv/bin/python live/producer.py replay --start 2023-11-15 --end 2023-12-20
+    uv run python live/producer.py live --bootstrap localhost:9092
+    uv run python live/producer.py replay --start 2023-11-15 --end 2023-12-20
 """
 
 from __future__ import annotations

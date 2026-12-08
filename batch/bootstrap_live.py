@@ -28,7 +28,7 @@ Only the configured series (config key `series`, default all) are written. Every
 happens on the driver, never on the executors: on Dataproc the driver runs on the master
 node, whose address is the only one Atlas has to allow.
 
-    .venv/bin/python batch/bootstrap_live.py --config slice_red_sea/config.yaml \\
+    uv run python batch/bootstrap_live.py --config slice_red_sea/config.yaml \\
         --batch-out slice_red_sea/data/spark --mentions slice_red_sea/data/candidates/mentions \\
         --counts slice_red_sea/data/counts/events [--target snapshot --mongo mongodb+srv://...]
 """

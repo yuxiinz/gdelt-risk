@@ -16,11 +16,11 @@
 | `spotcheck.py` | 抽 50 条事件到 `spotcheck_sample.csv`，供人工核查 |
 
 ```bash
-.venv/bin/python slice_red_sea/fetch_filter.py events
-.venv/bin/python slice_red_sea/fetch_filter.py mentions
-.venv/bin/python slice_red_sea/portwatch_labels.py
-.venv/bin/python slice_red_sea/score.py [--config C --out DIR]
-.venv/bin/python slice_red_sea/plot.py
+uv run python slice_red_sea/fetch_filter.py events
+uv run python slice_red_sea/fetch_filter.py mentions
+uv run python slice_red_sea/portwatch_labels.py
+uv run python slice_red_sea/score.py [--config C --out DIR]
+uv run python slice_red_sea/plot.py
 ```
 
 环境变量 `RISK_CONFIG` 和 `RISK_DATA` 可以让同一套脚本（包括 `score.py`）处理另一份数据，实时运行和 `dataproc/run_publish.sh` 就是这样用的（见 [live/README.md](../live/README.zh.md)）。

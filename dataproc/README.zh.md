@@ -137,12 +137,12 @@ systemctl is-active cron          # 应输出 active
 之后在任何一台电脑上（先 `source .env`）：
 
 ```bash
-.venv/bin/python dataproc/cluster_tasks.py submit check          # 无害的第一次测试
-.venv/bin/python dataproc/cluster_tasks.py submit portwatch      # 给 dashboard 更新 PortWatch 新数据
-.venv/bin/python dataproc/cluster_tasks.py submit publish 2022-01-01 2026-12-06 --set SKIP_INGEST=1
-.venv/bin/python dataproc/cluster_tasks.py list                  # 最近的任务，以及 runner 上次轮询的时间
-.venv/bin/python dataproc/cluster_tasks.py show <id>             # 状态和日志末尾
-.venv/bin/python dataproc/cluster_tasks.py cancel <id>           # 取消排队中的任务，或停止正在运行的任务
+uv run python dataproc/cluster_tasks.py submit check          # 无害的第一次测试
+uv run python dataproc/cluster_tasks.py submit portwatch      # 给 dashboard 更新 PortWatch 新数据
+uv run python dataproc/cluster_tasks.py submit publish 2022-01-01 2026-12-06 --set SKIP_INGEST=1
+uv run python dataproc/cluster_tasks.py list                  # 最近的任务，以及 runner 上次轮询的时间
+uv run python dataproc/cluster_tasks.py show <id>             # 状态和日志末尾
+uv run python dataproc/cluster_tasks.py cancel <id>           # 取消排队中的任务，或停止正在运行的任务
 ```
 
 | 类型 | 日期 | 可设置（`--set`） | 运行 |
@@ -158,7 +158,7 @@ systemctl is-active cron          # 应输出 active
 - **每天自动 ingest**：每天 UTC 01:00 之后，runner 自己排一个最近 7 天的 `ingest`（在 `list` 里显示为 `daily-ingest-<日期>`）。只下载 HDFS 里还没有的日期，通常几分钟就完成，也会补上 runner 停机期间漏掉的日期。电脑上不存原始数据，这里就是归档。`task_runner.py --no-schedule` 可以关掉。
 - 同一时间只运行一个任务（`flock`）。运行中每分钟发一次心跳；超过 15 分钟没有心跳的任务（比如主节点重启了）会在下次轮询时标记为失败。任务运行超过 12 小时会被停止。
 - 日志：`~/gdelt-risk-tasks/runner.log`，旁边每个任务各一个日志文件；日志最后 60 行也会存进任务记录（用 `show` 查看）。
-- 如果 `list` 显示 runner 超过 15 分钟没有轮询，要么 cron 停了，要么主节点的出口地址变了、被 Atlas 拒绝。看 `runner.log` 就知道是哪种；地址变了就把新地址（`curl -s https://api.ipify.org`）加进 Atlas 的 Network Access。
+- 如果 `list` 显示 runner 超过 15 分钟没有轮询，检查主节点的 cron 是否在运行，并查看 `runner.log`。
 - dashboard 的接口 `/api/tasks` 可以只读查看队列。排队任务只能用 `cluster_tasks.py`，因为 dashboard 没有登录验证。
 
 **2026-12-08 结果：通过。** 在笔记本上排队、在 master 上运行：先手动运行 runner 跑完 `check`（3 分钟）和 `portwatch`（1 分钟）；装好 cron 后，runner 自己排并跑完了 `daily-ingest-2026-12-07`（3 分钟），把截至 2026-12-07 缺的日期存进了 HDFS。

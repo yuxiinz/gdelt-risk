@@ -10,7 +10,7 @@ English · [中文](README.zh.md)
 4. once a batch's marker arrives, that batch is scored. Every decision calls `common/scoring.py`.
 
 ```bash
-.venv/bin/python stream/scorer.py --config <cfg> [--once] [--trigger-seconds 30] \
+uv run python stream/scorer.py --config <cfg> [--once] [--trigger-seconds 30] \
   [--topic-prefix gdelt] [--redis redis://...] [--redis-prefix risk:] [--mongo mongodb://...] [--mongo-db gdelt_risk]
 ```
 

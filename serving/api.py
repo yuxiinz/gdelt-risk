@@ -8,7 +8,7 @@ Reads only what the pipeline already maintains:
            batches                            per-batch processing log
   PortWatch daily traffic (validation data) from the slice for the traffic panel.
 
-    .venv/bin/python -m uvicorn serving.api:app --port 8000
+    uv run python -m uvicorn serving.api:app --port 8000
 Settings come from environment variables: RISK_CONFIG, RISK_REDIS, RISK_REDIS_PREFIX,
 RISK_MONGO, RISK_MONGO_DB, RISK_TRAFFIC.
 """

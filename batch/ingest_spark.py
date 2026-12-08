@@ -21,7 +21,7 @@ so a month-by-month backfill can be resumed or repaired.
 
     spark-submit --master yarn batch/ingest_spark.py --start 2023-12-01 --end 2023-12-31 \\
         --out hdfs:///user/$USER/gdelt-risk
-    .venv/bin/python batch/ingest_spark.py --start 2023-12-15 --end 2023-12-15 --out /tmp/gdelt-risk
+    uv run python batch/ingest_spark.py --start 2023-12-15 --end 2023-12-15 --out /tmp/gdelt-risk
 """
 
 from __future__ import annotations

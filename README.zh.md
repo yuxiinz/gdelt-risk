@@ -33,11 +33,10 @@
 git clone https://github.com/yuxiinz/gdelt-risk.git && cd gdelt-risk
 ```
 
-如果要直接在宿主机上开发、运行测试或提交 Dataproc 任务，再安装 Python 3.11。宿主机上的 Spark 测试还需要 Java 17。 [uv 安装说明](https://docs.astral.sh/uv/)
+如果要直接在宿主机上开发、运行测试或提交 Dataproc 任务，先安装 uv，再按锁文件同步依赖。uv 会使用 Python 3.11，并在需要时自动下载。宿主机上的 Spark 测试还需要 Java 17。 [uv 安装说明](https://docs.astral.sh/uv/)
 
 ```bash
-uv venv --python 3.11 .venv
-uv pip install --python .venv/bin/python -r requirements.txt
+uv sync --locked
 ```
 
 ### 第 2 步：MongoDB Atlas：你自己的账号（每人一次）
@@ -78,8 +77,8 @@ chmod 600 .env
    ```
 4. 可选：不登录集群也能启动任务。在 master 上设置一次（一个定时轮询 Atlas 的 cron 任务，见 [dataproc/README.zh.md 第 5 步](dataproc/README.zh.md#第-5-步任务队列不登录集群也能启动任务)）之后，集群每天早上自动把前一天的 GDELT 存进 HDFS；任何人也都能在自己电脑上排队发布、回测、benchmark 或 PortWatch 更新：
    ```bash
-   source .env && .venv/bin/python dataproc/cluster_tasks.py submit portwatch
-   .venv/bin/python dataproc/cluster_tasks.py list
+   source .env && uv run python dataproc/cluster_tasks.py submit portwatch
+   uv run python dataproc/cluster_tasks.py list
    ```
 
 ### 第 4 步：选择一种运行方式
@@ -182,11 +181,11 @@ docker compose --env-file .env --env-file compose/atlas.env down
 ### 测试
 
 ```bash
-.venv/bin/python -m pytest tests/test_spark_matches_pandas.py tests/test_streams.py \
+uv run python -m pytest tests/test_spark_matches_pandas.py tests/test_streams.py \
   tests/test_config.py tests/test_producer_wait.py -q                  # 不需要服务，约 4 分钟
 docker compose --profile local-mongo up -d
-.venv/bin/python -m pytest tests/ -q                                    # 加上实时 = 批处理、热启动、分数存储：约 45 分钟
-RUN_NETWORK_TESTS=1 .venv/bin/python -m pytest tests/test_ingest.py -q  # 下载真实的一天，约 40 秒
+uv run python -m pytest tests/ -q                                    # 加上实时 = 批处理、热启动、分数存储：约 45 分钟
+RUN_NETWORK_TESTS=1 uv run python -m pytest tests/test_ingest.py -q  # 下载真实的一天，约 40 秒
 ```
 
 即使 `RISK_MONGO` 指向 Atlas，测试也始终只用本机 MongoDB。
@@ -196,9 +195,9 @@ RUN_NETWORK_TESTS=1 .venv/bin/python -m pytest tests/test_ingest.py -q  # 下载
 按红海案例说明下载完整区间的数据，再在宿主机上运行评分和绘图。 [红海数据准备](slice_red_sea/README.zh.md) · [案例结果](docs/findings_red_sea.zh.md)
 
 ```bash
-.venv/bin/python slice_red_sea/score.py          # pandas 参考实现 → slice_red_sea/data/results/
-.venv/bin/python slice_red_sea/plot.py           # → slice_red_sea/figures/
-.venv/bin/python batch/score_spark.py --config slice_red_sea/config.yaml \
+uv run python slice_red_sea/score.py          # pandas 参考实现 → slice_red_sea/data/results/
+uv run python slice_red_sea/plot.py           # → slice_red_sea/figures/
+uv run python batch/score_spark.py --config slice_red_sea/config.yaml \
   --events slice_red_sea/data/candidates/events --mentions slice_red_sea/data/candidates/mentions \
   --counts slice_red_sea/data/counts/events --disruptions slice_red_sea/data/disruptions.csv \
   --out slice_red_sea/data/spark

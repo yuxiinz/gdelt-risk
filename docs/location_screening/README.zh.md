@@ -5,7 +5,7 @@
 平台应该覆盖哪 10 个地点？一个地点要对评估有用，要么 PortWatch 显示它有**真实、可识别的流量中断**，要么它是流量稳定的**安静对照**。这次筛选只用 PortWatch，不需要 GDELT 数据。
 
 ```bash
-.venv/bin/python tools/screen_portwatch.py --start 2022-01-01 --end 2026-12-03
+uv run python tools/screen_portwatch.py --start 2022-01-01 --end 2026-12-03
 ```
 
 - **候选**：PortWatch 的全部 28 个咽喉点，加上 11 个港口（有已知事件，或作为繁忙的对照）。

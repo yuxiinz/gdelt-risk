@@ -10,7 +10,7 @@
 4. 收到某批次的 marker 后，对该批次评分。所有决策都调用 `common/scoring.py`。
 
 ```bash
-.venv/bin/python stream/scorer.py --config <cfg> [--once] [--trigger-seconds 30] \
+uv run python stream/scorer.py --config <cfg> [--once] [--trigger-seconds 30] \
   [--topic-prefix gdelt] [--redis redis://...] [--redis-prefix risk:] [--mongo mongodb://...] [--mongo-db gdelt_risk]
 ```
 

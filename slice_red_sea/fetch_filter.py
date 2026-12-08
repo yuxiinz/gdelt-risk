@@ -10,8 +10,8 @@ a list of missing files. Nothing else is stored; raw zips stay in memory.
 Each (pass, stream, day) is one unit of work whose output file is written last,
 so the script can be stopped and re-run: finished days are skipped.
 
-    .venv/bin/python fetch_filter.py events
-    .venv/bin/python fetch_filter.py mentions
+    uv run python slice_red_sea/fetch_filter.py events
+    uv run python slice_red_sea/fetch_filter.py mentions
 """
 
 from __future__ import annotations

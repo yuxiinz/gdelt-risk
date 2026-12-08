@@ -10,8 +10,8 @@ Each micro-batch (foreachBatch):
 Kafka offsets and the Spark checkpoint give replay after a crash; LiveState makes
 re-delivered chunks and batches idempotent.
 
-    .venv/bin/python stream/scorer.py                       # keep running, poll every 30 s
-    .venv/bin/python stream/scorer.py --once                # process what is in Kafka, then exit
+    uv run python stream/scorer.py                       # keep running, poll every 30 s
+    uv run python stream/scorer.py --once                # process what is in Kafka, then exit
 """
 
 from __future__ import annotations

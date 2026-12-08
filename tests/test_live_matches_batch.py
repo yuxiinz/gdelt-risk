@@ -7,7 +7,7 @@ compared point by point with the pandas batch reference on the same period:
 Needs `docker compose --profile local-mongo up -d` and the slice data.
 Each run uses its own topic prefix, Redis prefix and Mongo database, removed afterwards.
 
-    .venv/bin/python -m pytest tests/test_live_matches_batch.py -q -s     # several minutes
+    uv run python -m pytest tests/test_live_matches_batch.py -q -s     # several minutes
 """
 
 from __future__ import annotations

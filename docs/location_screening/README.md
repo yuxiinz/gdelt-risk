@@ -5,7 +5,7 @@ English · [中文](README.zh.md)
 Which 10 locations should the platform cover? A location is only useful for evaluation if PortWatch shows **real, recognisable traffic disruptions** in it, or if it is a clean **quiet control** with steady traffic. This screening uses PortWatch alone, so it needs no GDELT data.
 
 ```bash
-.venv/bin/python tools/screen_portwatch.py --start 2022-01-01 --end 2026-12-03
+uv run python tools/screen_portwatch.py --start 2022-01-01 --end 2026-12-03
 ```
 
 - **Candidates**: all 28 PortWatch chokepoints, plus 11 ports chosen for known events or as busy controls.

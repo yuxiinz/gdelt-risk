@@ -16,11 +16,11 @@ One location (Bab el-Mandeb, with Suez as a control), eight months (Aug 2023 to 
 | `spotcheck.py` | Samples 50 events into `spotcheck_sample.csv` for manual review |
 
 ```bash
-.venv/bin/python slice_red_sea/fetch_filter.py events
-.venv/bin/python slice_red_sea/fetch_filter.py mentions
-.venv/bin/python slice_red_sea/portwatch_labels.py
-.venv/bin/python slice_red_sea/score.py [--config C --out DIR]
-.venv/bin/python slice_red_sea/plot.py
+uv run python slice_red_sea/fetch_filter.py events
+uv run python slice_red_sea/fetch_filter.py mentions
+uv run python slice_red_sea/portwatch_labels.py
+uv run python slice_red_sea/score.py [--config C --out DIR]
+uv run python slice_red_sea/plot.py
 ```
 
 The environment variables `RISK_CONFIG` and `RISK_DATA` point the same scripts (including `score.py`) at another dataset; the live run and `dataproc/run_publish.sh` use this (see [live/README.md](../live/README.md)).

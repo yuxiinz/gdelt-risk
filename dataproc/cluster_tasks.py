@@ -11,11 +11,11 @@ The cron runner on the Dataproc master picks a task up within about 5 minutes
     benchmark               timing runs (SIZES="1 10", PHASES="subtask scoring")
 
     source .env
-    .venv/bin/python dataproc/cluster_tasks.py submit check
-    .venv/bin/python dataproc/cluster_tasks.py submit publish 2022-01-01 2026-12-06 --set SKIP_INGEST=1 --note "weekly"
-    .venv/bin/python dataproc/cluster_tasks.py list
-    .venv/bin/python dataproc/cluster_tasks.py show <id>        # status and the end of the log
-    .venv/bin/python dataproc/cluster_tasks.py cancel <id>
+    uv run python dataproc/cluster_tasks.py submit check
+    uv run python dataproc/cluster_tasks.py submit publish 2022-01-01 2026-12-06 --set SKIP_INGEST=1 --note "weekly"
+    uv run python dataproc/cluster_tasks.py list
+    uv run python dataproc/cluster_tasks.py show <id>        # status and the end of the log
+    uv run python dataproc/cluster_tasks.py cancel <id>
 """
 
 from __future__ import annotations

@@ -12,10 +12,10 @@ English · [中文](README.zh.md)
 In `score_spark.py`, the steps that grow with data volume run in Spark SQL: event filtering, location matching (broadcast join), incident chaining (window functions), the mention join, 24-hour window expansion, and global volume aggregation. Each series is small (about 245k points for 7 years), so the per-series steps run through `groupBy().applyInPandas()` calling `common/scoring.py`: baseline, long-run level, alert hysteresis, normalisation.
 
 ```bash
-.venv/bin/python batch/ingest_spark.py --start 2023-12-15 --end 2023-12-15 --out /tmp/gdelt-risk
-.venv/bin/python batch/score_spark.py --config slice_red_sea/config.yaml \
+uv run python batch/ingest_spark.py --start 2023-12-15 --end 2023-12-15 --out /tmp/gdelt-risk
+uv run python batch/score_spark.py --config slice_red_sea/config.yaml \
   --events <events> --mentions <mentions> --counts <counts> --disruptions slice_red_sea/data/disruptions.csv --out <dir>
-.venv/bin/python batch/bootstrap_live.py --config <cfg> --batch-out <dir> --mentions <mentions> --counts <counts>
+uv run python batch/bootstrap_live.py --config <cfg> --batch-out <dir> --mentions <mentions> --counts <counts>
 ```
 
 - Run with plain `python`, the jobs use `local[*]`. On the cluster, submit them through `dataproc/submit.sh` (YARN, client mode, UTC).

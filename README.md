@@ -33,11 +33,10 @@ Running Compose requires Docker with the Compose plugin. The images provide Pyth
 git clone https://github.com/yuxiinz/gdelt-risk.git && cd gdelt-risk
 ```
 
-For host development, tests, or direct Dataproc task submission, install Python 3.11. Spark tests on the host also require Java 17. [Install uv](https://docs.astral.sh/uv/)
+For host development, tests, or direct Dataproc task submission, install uv and sync the locked dependencies. uv uses Python 3.11 and downloads it if needed. Spark tests on the host also require Java 17. [Install uv](https://docs.astral.sh/uv/)
 
 ```bash
-uv venv --python 3.11 .venv
-uv pip install --python .venv/bin/python -r requirements.txt
+uv sync --locked
 ```
 
 ### Step 2. MongoDB Atlas: your own account (once per person)
@@ -78,8 +77,8 @@ One person does this; everyone then shares the result through Atlas. **If a snap
    ```
 4. Optional: start cluster jobs without logging in. After a one-time setup on the master (a cron job that polls Atlas; [dataproc/README.md, Step 5](dataproc/README.md#step-5-task-queue-start-cluster-jobs-without-logging-in)), the cluster ingests the past day of GDELT into HDFS every morning by itself, and anyone queues a publish, backtest, benchmark or PortWatch refresh from their own machine:
    ```bash
-   source .env && .venv/bin/python dataproc/cluster_tasks.py submit portwatch
-   .venv/bin/python dataproc/cluster_tasks.py list
+   source .env && uv run python dataproc/cluster_tasks.py submit portwatch
+   uv run python dataproc/cluster_tasks.py list
    ```
 
 ### Step 4. Choose a run mode
@@ -182,11 +181,11 @@ This stops the live services on your machine. Scheduled Dataproc jobs run indepe
 ### Tests
 
 ```bash
-.venv/bin/python -m pytest tests/test_spark_matches_pandas.py tests/test_streams.py \
+uv run python -m pytest tests/test_spark_matches_pandas.py tests/test_streams.py \
   tests/test_config.py tests/test_producer_wait.py -q                  # no services needed, about 4 min
 docker compose --profile local-mongo up -d
-.venv/bin/python -m pytest tests/ -q                                    # adds live vs batch, warm start, score store: about 45 min
-RUN_NETWORK_TESTS=1 .venv/bin/python -m pytest tests/test_ingest.py -q  # downloads one real day, about 40 s
+uv run python -m pytest tests/ -q                                    # adds live vs batch, warm start, score store: about 45 min
+RUN_NETWORK_TESTS=1 uv run python -m pytest tests/test_ingest.py -q  # downloads one real day, about 40 s
 ```
 
 The tests always use the local MongoDB, even when `RISK_MONGO` points at Atlas.
@@ -196,9 +195,9 @@ The tests always use the local MongoDB, even when `RISK_MONGO` points at Atlas.
 Download the full Red Sea study period before running the scoring and plotting scripts on the host. [Case-study data setup](slice_red_sea/README.md) · [Case-study results](docs/findings_red_sea.md)
 
 ```bash
-.venv/bin/python slice_red_sea/score.py          # pandas reference -> slice_red_sea/data/results/
-.venv/bin/python slice_red_sea/plot.py           # -> slice_red_sea/figures/
-.venv/bin/python batch/score_spark.py --config slice_red_sea/config.yaml \
+uv run python slice_red_sea/score.py          # pandas reference -> slice_red_sea/data/results/
+uv run python slice_red_sea/plot.py           # -> slice_red_sea/figures/
+uv run python batch/score_spark.py --config slice_red_sea/config.yaml \
   --events slice_red_sea/data/candidates/events --mentions slice_red_sea/data/candidates/mentions \
   --counts slice_red_sea/data/counts/events --disruptions slice_red_sea/data/disruptions.csv \
   --out slice_red_sea/data/spark

@@ -12,10 +12,10 @@
 `score_spark.py` 中，随数据量增长的步骤在 Spark SQL 里完成：事件过滤、地点关联（broadcast）、incident 链式合并（窗口函数）、报道关联、24 小时窗口展开、全球量聚合。每个序列都很小（7 年约 24.5 万个点），按序列的步骤用 `groupBy().applyInPandas()` 调用 `common/scoring.py`：基线、长期水平、报警滞回、归一化。
 
 ```bash
-.venv/bin/python batch/ingest_spark.py --start 2023-12-15 --end 2023-12-15 --out /tmp/gdelt-risk
-.venv/bin/python batch/score_spark.py --config slice_red_sea/config.yaml \
+uv run python batch/ingest_spark.py --start 2023-12-15 --end 2023-12-15 --out /tmp/gdelt-risk
+uv run python batch/score_spark.py --config slice_red_sea/config.yaml \
   --events <events> --mentions <mentions> --counts <counts> --disruptions slice_red_sea/data/disruptions.csv --out <dir>
-.venv/bin/python batch/bootstrap_live.py --config <cfg> --batch-out <dir> --mentions <mentions> --counts <counts>
+uv run python batch/bootstrap_live.py --config <cfg> --batch-out <dir> --mentions <mentions> --counts <counts>
 ```
 
 - 用 `python` 直接运行时自动使用 `local[*]`。在集群上通过 `dataproc/submit.sh` 提交（YARN，client 模式，UTC）。
