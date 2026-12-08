@@ -58,6 +58,7 @@ from batch.score_spark import BIN_SECONDS, build_session, new_sightings  # noqa:
 from common import score_store  # noqa: E402
 from common.config import load_config  # noqa: E402
 from common.gdelt import config_streams  # noqa: E402
+from common.score_store import publish_traffic  # noqa: E402
 from common.score_store import DEFAULT_MONGO_DB, DEFAULT_PRIMARY, DEFAULT_REDIS_PREFIX, GC_SECONDS, SIGNALS, VARIANTS  # noqa: E402
 from common.scoring import alert_step  # noqa: E402
 from stream import snapshot  # noqa: E402
@@ -221,23 +222,6 @@ def publish_alerts(alerts, db, version: str, location_ids: list[str], series: li
             stale_query["_id"] = {"$nin": list(keep_ids)}
         db.alerts.delete_many(stale_query)
     db.alerts.create_index([("time", 1)])
-    return len(ops)
-
-
-def publish_traffic(path: str, db) -> int:
-    """PortWatch daily transits and disruption flags, one document per location and day (tiny)."""
-    from pymongo import ReplaceOne
-    frame = pd.read_parquet(path)
-    ops = []
-    for row in frame[["location_id", "date", "n_total", "smooth", "baseline", "disrupted"]].itertuples(index=False):
-        date = pd.Timestamp(row.date).to_pydatetime()
-        doc = {"location_id": row.location_id, "date": date, "n_total": score_store._value(row.n_total),
-               "smooth": score_store._value(row.smooth), "baseline": score_store._value(row.baseline),
-               "disrupted": bool(row.disrupted)}
-        ops.append(ReplaceOne({"_id": f"{row.location_id}|{date:%Y-%m-%d}"}, doc, upsert=True))
-    if ops:
-        db.traffic.bulk_write(ops, ordered=False)
-    db.traffic.create_index([("location_id", 1), ("date", 1)])
     return len(ops)
 
 

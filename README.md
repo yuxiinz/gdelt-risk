@@ -15,6 +15,10 @@ Everything needed to run the platform is in this section, in order. The system h
 - **Cluster (NYU Dataproc)**: downloads GDELT history, scores it with Spark and publishes the score history, alerts, PortWatch traffic and a snapshot of the live state to Atlas.
 - **Your PC**: loads that snapshot and follows the live 15-minute GDELT feed (producer → Kafka → Spark Streaming → Redis / Atlas); the dashboard reads Redis and Atlas.
 
+![Data flow from the data sources to the dashboard](docs/diagrams/data_flow.svg)
+
+The cluster covers the history up to the last publish; the PC continues from there, so Atlas holds one continuous series. Raw GDELT data never goes to Atlas and the PC keeps no copy of it: the full archive is in HDFS on the cluster, kept current by a daily ingest (Step 3, item 4).
+
 | You want to | Do |
 | --- | --- |
 | Run the whole system as deployed | Steps 1 to 6 |
@@ -51,7 +55,7 @@ source .env && .venv/bin/python serving/check_mongo.py        # connects, reads 
 
 One person does this; everyone then shares the result through Atlas. **Skip this step if the data is already in Atlas** (Step 5 shows it).
 
-1. Open a terminal on the master node: sign in with your NYU Google account at https://dataproc.hpc.nyu.edu/ssh (user `<NetID>_nyu_edu`). Get the code:
+1. Open a terminal on the master node: sign in with your NYU Google account at https://dataproc.hpc.nyu.edu/ssh (user `<NetID>_nyu_edu`), or from your own terminal with gcloud signed in to the NYU account: `gcloud compute ssh nyu-dataproc-m --project=hpc-dataproc-19b8 --zone=us-central1-f`. Get the code:
    ```bash
    git clone https://github.com/yuxiinz/gdelt-risk.git ~/gdelt-risk && cd ~/gdelt-risk
    ```
@@ -59,7 +63,7 @@ One person does this; everyone then shares the result through Atlas. **Skip this
 2. Publish a period to Atlas. `START` must be at least 28 days before `END` (the baseline warm-up), and `END` must be yesterday or earlier (UTC): today's GDELT is not complete yet. Days not yet in HDFS are downloaded first.
    ```bash
    python3 -m pip install --user pymongo dnspython                 # once
-   export RISK_MONGO='mongodb+srv://<user>:<password>@<cluster host>/'   # type it; do not save it on the shared cluster
+   export RISK_MONGO='mongodb+srv://<user>:<password>@<cluster host>/'   # type it; do not save it on the shared cluster (except for step 4 below)
    dataproc/run_publish.sh 2026-10-01 2026-12-02                   # about 16 minutes for two months
    ```
    All writes to Atlas come from the master node. If the publish cannot reach Atlas, add the address the report prints ("this node's address for Atlas Network Access") to Network Access and run it again. The report is in `dataproc/publish_report.txt`.
@@ -67,6 +71,11 @@ One person does this; everyone then shares the result through Atlas. **Skip this
    ```bash
    nohup env SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_ingest.sh 2022-01-01 2026-12-03 > ~/ingest.log 2>&1 &
    nohup env SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_backtest.sh 2022-01-01 2026-12-02 > ~/backtest.log 2>&1 &
+   ```
+4. Optional: start cluster jobs without logging in. After a one-time setup on the master (a cron job that polls Atlas; [dataproc/README.md, Step 5](dataproc/README.md#step-5-task-queue-start-cluster-jobs-without-logging-in)), the cluster ingests the past day of GDELT into HDFS every morning by itself, and anyone queues a publish, backtest, benchmark or PortWatch refresh from their own machine:
+   ```bash
+   source .env && .venv/bin/python dataproc/cluster_tasks.py submit portwatch
+   .venv/bin/python dataproc/cluster_tasks.py list
    ```
 
 ### Step 4. Your PC: start the live layer
@@ -77,7 +86,7 @@ docker compose up -d              # Kafka, Redis and a local MongoDB, on localho
 ./live/run_live.sh atlas
 ```
 
-`atlas` loads the latest snapshot from Atlas into Redis, writes the cluster's config to `live/run/config.yaml`, then starts the producer, the Spark Streaming scorer, the archiver and a watchdog. The producer first catches up from the snapshot's end to now (about 96 batches per day, a few minutes), then publishes each new GDELT batch. Logs are in `live/run/*.log`.
+`atlas` loads the latest snapshot from Atlas into Redis, writes the cluster's config to `live/run/config.yaml`, then starts the producer, the Spark Streaming scorer and a watchdog. (`RISK_ARCHIVE=1` also starts `live/archiver.py`, a second Kafka consumer that keeps a local Parquet copy of every batch; off by default, since HDFS holds the archive.) The producer first catches up from the snapshot's end to now (about 96 batches per day, a few minutes), then publishes each new GDELT batch. Logs are in `live/run/*.log`.
 
 **Only one live layer may write to the same Atlas database at a time.** Two machines would each decide which late GDELT files are missing and overwrite each other's scores. To try Step 4 on another machine, stop the running one first (`./live/run_live.sh stop`).
 
@@ -100,6 +109,7 @@ source .env && docker compose up -d && ./live/run_live.sh resume  # after a stop
 - `resume` keeps the live state in Redis and continues after the last scored batch; the cluster is not needed.
 - If the scorer stops (for example after a network outage), the watchdog restarts the live layer. After 5 quick restarts it gives up and writes "giving up" to `live/run/watchdog.log`; then run the two commands above.
 - Use `./live/run_live.sh atlas` again only after a new publish from the cluster (Step 3), or if the Redis state is gone (`docker compose down -v`).
+- The dashboard's PortWatch traffic changes only when the cluster writes it. PortWatch adds new days about once a week; refresh them with `dataproc/cluster_tasks.py submit portwatch` (Step 3, item 4).
 
 ### Dashboard only
 

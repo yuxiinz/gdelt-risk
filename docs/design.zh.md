@@ -12,9 +12,13 @@
 
 *PlantUML 源码：[architecture.puml](diagrams/architecture.puml) · 完整 UML 图集：[docs/diagrams/](diagrams/README.md)。*
 
+同一个系统按数据流向画，从数据源到 dashboard：
+
+![从数据源到 dashboard 的数据流向](diagrams/data_flow.svg)
+
 | 原设计中的 pipeline | 实现 |
 | --- | --- |
-| P1 实时监测与报警 | `live/producer.py` → Kafka → `stream/scorer.py` → Redis（状态、排名、alert 推送）与 MongoDB（历史）→ `serving/api.py`，并由独立消费者组 `live/archiver.py` 同步归档 canonical Parquet |
+| P1 实时监测与报警 | `live/producer.py` → Kafka → `stream/scorer.py` → Redis（状态、排名、alert 推送）与 MongoDB（历史）→ `serving/api.py`，以及可选的独立消费者组 `live/archiver.py`（`RISK_ARCHIVE=1` 开启）同步归档 canonical Parquet |
 | P2 历史数据与基线 | `batch/ingest_spark.py`（存档）、`batch/score_spark.py`（分数、基线）、`batch/bootstrap_live.py`（经 Atlas 交给实时层的快照和历史） |
 | P3 回测与评估 | `batch/score_spark.py` 一次批处理算出全部历史分数，再与 PortWatch disruption 匹配。只要规则只用 t 时刻之前的数据，这与逐条回放等价，而且快几个数量级 |
 
@@ -79,7 +83,7 @@ v0 → v1 → v2 的演变和原因见 [findings_red_sea.md](findings_red_sea.zh
 | HDFS（Parquet） | canonical Events/Mentions（按 `stream=`、`dt=` 分区，每个分区一个文件）；`relevant_events`、`score_15min`、`alerts` | Spark 全量扫描：回测、基线、基准测试。数据量超过单机。原始 zip 不存，GDELT 本身就是永久存档 |
 | Kafka | 一个 topic、一个分区，消息分 `events`、`mentions`、`marker` 三种 | 多个消费者解耦；消费者失败后从 offset 续读；可以回放 |
 | Redis | 事件登记表、incident 链式状态、(单位, URL) 最后出现时间、每个分箱的计数、全球量、报警状态、当前排名；pub/sub 推送 alert | scorer 每批需要几千次毫秒级读写；可以从批处理快照重建，丢失不怕 |
-| MongoDB（Atlas） | 分数历史，每个序列每天一个文档（`scores_day`，96 个时间格：`S_norm`、`level_pct`、`n_events`，加当天的 `mu` / `sigma`；z 由此计算）、alert 和证据、PortWatch 日度流量、批次日志、最新的实时状态快照 | 实时基线和长期水平需要各序列的历史（增量读取，每次只读新的一天）；dashboard 按地点和时间范围查询；alert 是嵌套文档；快照把集群的状态带给实时机器 |
+| MongoDB（Atlas） | 分数历史，每个序列每天一个文档（`scores_day`，96 个时间格：`S_norm`、`level_pct`、`n_events`，加当天的 `mu` / `sigma`；z 由此计算）、alert 和证据、PortWatch 日度流量、批次日志、最新的实时状态快照、集群任务队列（`cluster_tasks`、`cluster_runner`） | 实时基线和长期水平需要各序列的历史（增量读取，每次只读新的一天）；dashboard 按地点和时间范围查询；alert 是嵌套文档；快照把集群的状态带给实时机器；外面连不进集群，任务队列让集群自己来取任务 |
 
 不存的数据：历史 raw zip、MongoDB 中的原始事件（与 HDFS 重复，也没有人查询）、全量 GKG（尚未使用）。
 
@@ -123,7 +127,9 @@ v0 → v1 → v2 的演变和原因见 [findings_red_sea.md](findings_red_sea.zh
 **部署**：批处理层（HDFS 存档、评分、回测、benchmark）在 Dataproc 上。实时层不放在课程集群上：
 - 集群上没有 Kafka；
 - 常驻的流处理任务会长期占用共享的 executor；
-- 浏览器 SSH 关闭后进程会结束。
+- master 是全课程共用的登录节点：在上面日夜运行 JVM 流处理和 Kafka，会挤占大家 Spark driver 的内存和 CPU。
+
+（早先版本还写了"浏览器 SSH 关闭后进程会结束"。2026-12-07 实测并非如此：用 `nohup` 启动的进程在退出登录后继续运行，也允许使用 `crontab`。这使下面的任务队列成为可能，但不改变实时层放在哪里。）
 
 实时层放在 PC（或小型云虚拟机）上，只需在要打分时开机：重启后 producer 会从 GDELT 存档按顺序补齐。
 
@@ -134,6 +140,13 @@ v0 → v1 → v2 的演变和原因见 [findings_red_sea.md](findings_red_sea.zh
 - **配置的序列**（配置项 `series`）：实时配置每个地点存 4 条序列（gazetteer × 3 种信号、circle × incident）；批处理仍把全部 12 条算进 HDFS。
 - **PortWatch** 在能上网的 master 上拉取：中断标签用于评估，日度流量写进 Atlas 给 dashboard。
 - **课程的 MongoDB 账号用不了**：它的主机名只在课程 JupyterHub 内部能解析，PC 和集群都连不上。
+
+**任务队列：不登录也能启动集群任务（2026-12-07）**：外面连不进 master，但 master 能主动连出去，所以把任务排在 Atlas 里，由集群自己来取（`common/tasks.py`）。
+- **每天自动 ingest**：每天 UTC 01:00 之后，runner 自己排一个最近 7 天的 `ingest`（id 为 `daily-ingest-<日期>`，所以每天只排一次）；只下载 HDFS 里还没有的日期。完整的原始归档因此只在 HDFS，电脑上不存。
+- master 上的 cron 任务（`dataproc/task_runner.py`，每 5 分钟一次，用 `flock` 保证只有一个在跑）用一次原子的 `find_one_and_update` 领取 `cluster_tasks` 里最早的待办任务，运行对应的 `dataproc/` 脚本：`check`、`portwatch`（只更新 PortWatch 流量，`dataproc/refresh_portwatch.py`）、`ingest`、`publish`、`backtest`、`benchmark`。
+- **固定菜单，不是远程执行命令**：任务类型决定运行哪个脚本；日期和设置必须符合固定格式，排队时检查一次、在集群上再检查一次；不经过 shell。能写 Atlas 的人只能启动这几种任务，别的都不行。
+- **能看出是否正常运行**：runner 每次轮询都记录在 `cluster_runner` 里，运行中的任务每分钟发一次心跳；15 分钟没有心跳的任务标记为失败；运行中的任务可以取消；每个任务的日志末尾存在任务记录里。轮询时间过旧，说明 cron 停了，或者出口地址变了、被 Atlas 拒绝。
+- Dataproc 的任务接口本是托管的替代方案，但学生账号没有权限（`PERMISSION_DENIED`）；另找一台常开的机器通过 SSH 登录集群，则要在那台机器上存 NYU 登录凭据。任务队列两者都不需要，唯一的代价是 Atlas 连接字符串要存在 master 上一个只有本人能读的文件里。
 
 **首次实际运行（2026-12-04）**：
 - `run_publish.sh 2026-10-01 2026-12-02` 约 16 分钟：下载 524 秒（12,096 个文件，无缺失），评分 231 秒，发布 193 秒。共发布 504 个按天存储的分数文档、25 条 alert，以及 7,448 条操作的快照（压缩后 0.2 MB）。
@@ -148,6 +161,8 @@ v0 → v1 → v2 的演变和原因见 [findings_red_sea.md](findings_red_sea.zh
 | 第一次启动，或需要更新的历史（迟到文件、新规则、新地点） | `dataproc/run_publish.sh <开始> <结束>`，然后 `./live/run_live.sh atlas` | 先集群，再 PC |
 | 每天：停止或重启之后 | `./live/run_live.sh resume`（保留 Redis 状态、Kafka topic/offset 与 checkpoint；历史从本地 `--history-cache` 秒级加载） | PC |
 | 增量发布（补齐迟到 GDELT 文件） | `PUBLISH_SINCE=<YYYY-MM-DD> dataproc/run_publish.sh <开始> <结束>` | 集群 |
+| 每周：给 dashboard 更新 PortWatch 新数据 | `dataproc/cluster_tasks.py submit portwatch` | 任意电脑，通过任务队列 |
+| 不登录集群启动任何集群任务 | `dataproc/cluster_tasks.py submit <类型> [开始 结束]`，然后 `list` / `show <id>` | 任意电脑，通过任务队列 |
 | 查看任意时间段 | dashboard 的时间窗口：3 到 120 天、全部历史或任意起止日期 | 浏览器 |
 
 **存储预算**：如果每个 15 分钟点存一个文档，约 220 字节，即每个序列一年 8 MB。按天存储的文档实测约 2.7 KB，即**每个序列一年约 1 MB**，并且仍然每 15 分钟更新。计划范围 4 条序列 × 10 个地点 × 5 年约 200 MB，加上 alert、PortWatch 流量和快照，仍给实时追加留出余量。其他变体留在 HDFS。
@@ -156,7 +171,7 @@ v0 → v1 → v2 的演变和原因见 [findings_red_sea.md](findings_red_sea.zh
 
 **关键架构取舍说明：**
 - **用 JVM Spark Structured Streaming 处理每批约 3,000 行数据**：对单批 40 ms 的计算量而言，Spark 微批调度带来约 2 秒固定开销，从纯单机效率看偏重；但保留它的核心原因是 `stream/scorer.py` 直接调用 `batch/score_spark.py` 的 `prepare_events` 与 `assign_locations`，在 Spark SQL 层保证实时与批处理零口径偏差，同时满足流式计算框架的架构要求。
-- **Kafka 多路分发与持久化重放**：`gdelt.batches` 同时服务两个独立消费者组——`stream/scorer.py`（实时打分）与 `live/archiver.py`（写入与 `ingest_spark.py` 同布局的 canonical Parquet 归档，文件原子落盘后才提交 offset）。`./live/run_live.sh resume` 保留 Kafka topic 和各消费者 checkpoint，实现停机重启后的真正 Kafka offset 重放；仅当用 `./live/run_live.sh atlas` 切换全新集群快照时才重建 topic。
+- **Kafka 多路分发与持久化重放**：`gdelt.batches` 服务多个独立消费者组——`stream/scorer.py`（实时打分），以及用 `RISK_ARCHIVE=1` 开启时的 `live/archiver.py`（写入与 `ingest_spark.py` 同布局的 canonical Parquet 归档，文件原子落盘后才提交 offset）。2026-12-07 起 archiver 默认关闭：电脑上不存原始数据，完整归档由集群每天的 ingest 保存在 HDFS。topic 保留 7 天，即实时层停机后只靠 Kafka 就能接着跑的时间窗口。`./live/run_live.sh resume` 保留 Kafka topic 和各消费者 checkpoint，实现停机重启后的真正 Kafka offset 重放；仅当用 `./live/run_live.sh atlas` 切换全新集群快照时才重建 topic。
 - **三路同步实现的维护权衡**：事件过滤、地理匹配、incident 串联和 30 天 URL 去重分别实现在 Pandas（`slice_red_sea/score.py`）、Spark SQL（`batch/score_spark.py`）和 Python/Redis（`stream/state.py`）中，由 `tests/` 的逐点微分测试锁死一致性。当前阶段将规则结构锁定在 `v2`，调优仅通过配置参数（`locations.yaml`、`alert_min_level`）进行。
 - **5 年历史冷启动优化与版本隔离**：`LiveState` 通过 `--history-cache` 将下载过的 `scores_day` 数组缓存在本地磁盘（当 `bootstrap_until` 或 `rules.version` 变化时自动失效），重启只向 Atlas 增量读取缺失天数，而 Dashboard 依然直接查询 Atlas 全量（Redis 离线时自动回退至 MongoDB `latest_point`）。`snapshot_meta` 会记录 `rules_version`，跨版本全量发布需切换 `RISK_MONGO_DB`（如 `gdelt_risk_v3`）或显式传入 `--replace-version`，避免新旧规则数据混写。
 - **地点筛选与时间留出隔离说明**：10 个基准地点是结合 2022–2026 年 PortWatch 中断事件类型与安静对照组分布筛选出来的；为避免信息泄漏，所有阈值设定与 gazetteer FeatureID 构建仅限 2025 年前历史，`2025–2026` 年数据严格保留作跨时间盲测。

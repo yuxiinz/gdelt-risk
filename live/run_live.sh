@@ -33,6 +33,9 @@ TOPIC="${TOPIC_PREFIX}.batches"
 RUN=${RISK_RUN:-live/run}
 CONFIG=${RISK_CONFIG:-live/config_live.yaml}
 D=${RISK_DATA:-live/data}
+# Optional second Kafka consumer: live/archiver.py keeps a local Parquet copy of every batch in $RUN/archive.
+# Off by default: the full archive lives in HDFS on the cluster (the runner's daily ingest, common/tasks.py).
+ARCHIVE=${RISK_ARCHIVE:-0}
 
 CMD=${1:-}
 case "$CMD" in
@@ -69,16 +72,21 @@ PY
   rm -rf $RUN/checkpoint
 }
 
-start_live() {   # $1 = last batch stamp already in the live state; scorer + archiver + producer continue after it
+start_archiver() {
+  [[ "$ARCHIVE" == "1" ]] || return 0
+  echo "live archiver, writing canonical Parquet from Kafka (log: $RUN/archiver.log)"
+  nohup $PY live/archiver.py --bootstrap "$KAFKA_BOOTSTRAP" --topic-prefix "$TOPIC_PREFIX" \
+    --group "${TOPIC_PREFIX}-archive" --out "$RUN/archive" > $RUN/archiver.log 2>&1 & echo $! > $RUN/archiver.pid
+}
+
+start_live() {   # $1 = last batch stamp already in the live state; scorer (+ archiver) + producer continue after it
   echo "$1" > $RUN/last_stamp.txt
   echo "live scorer, writing to MongoDB (log: $RUN/scorer.log)"
   nohup $PY stream/scorer.py --config $CONFIG --bootstrap "$KAFKA_BOOTSTRAP" --topic-prefix "$TOPIC_PREFIX" \
     --redis "$REDIS_URL" --redis-prefix "$REDIS_PREFIX" --mongo-db "$MONGO_DB" \
     --history-cache "$RUN/history_cache" --checkpoint $RUN/checkpoint --trigger-seconds "${RISK_TRIGGER_SECONDS:-30}" \
     > $RUN/scorer.log 2>&1 & echo $! > $RUN/scorer.pid
-  echo "live archiver, writing canonical Parquet from Kafka (log: $RUN/archiver.log)"
-  nohup $PY live/archiver.py --bootstrap "$KAFKA_BOOTSTRAP" --topic-prefix "$TOPIC_PREFIX" \
-    --group "${TOPIC_PREFIX}-archive" --out "$RUN/archive" > $RUN/archiver.log 2>&1 & echo $! > $RUN/archiver.pid
+  start_archiver
   echo "producer, live GDELT feed after $1 (log: $RUN/producer.log)"
   nohup $PY live/producer.py live --config $CONFIG --bootstrap "$KAFKA_BOOTSTRAP" --topic-prefix "$TOPIC_PREFIX" \
     --state $RUN/last_stamp.txt --poll-seconds "${RISK_POLL_SECONDS:-60}" > $RUN/producer.log 2>&1 & echo $! > $RUN/producer.pid
@@ -273,12 +281,11 @@ tail -1 $RUN/bootstrap.log
 UNTIL=$($PY -c "import sys, redis; print(redis.Redis.from_url(sys.argv[1], decode_responses=True).get(sys.argv[2] + 'bootstrap_until'))" "$REDIS_URL" "$REDIS_PREFIX")
 echo "$UNTIL" > $RUN/last_stamp.txt          # producer resumes right after the snapshot
 
-echo "3/4 live scorer + archiver (logs: $RUN/scorer.log, $RUN/archiver.log)"
+echo "3/4 live scorer (log: $RUN/scorer.log)"
 nohup $PY stream/scorer.py --mongo "$LOCAL_MONGO" --mongo-db "$MONGO_DB" --bootstrap "$KAFKA_BOOTSTRAP" --topic-prefix "$TOPIC_PREFIX" \
   --redis "$REDIS_URL" --redis-prefix "$REDIS_PREFIX" --config $CONFIG --history-cache "$RUN/history_cache" \
   --checkpoint $RUN/checkpoint --trigger-seconds 30 > $RUN/scorer.log 2>&1 & echo $! > $RUN/scorer.pid
-nohup $PY live/archiver.py --bootstrap "$KAFKA_BOOTSTRAP" --topic-prefix "$TOPIC_PREFIX" \
-  --group "${TOPIC_PREFIX}-archive" --out "$RUN/archive" > $RUN/archiver.log 2>&1 & echo $! > $RUN/archiver.pid
+start_archiver
 echo "4/4 producer, live GDELT feed from $UNTIL (log: $RUN/producer.log)"
 nohup $PY live/producer.py live --config $CONFIG --bootstrap "$KAFKA_BOOTSTRAP" --topic-prefix "$TOPIC_PREFIX" \
   --state $RUN/last_stamp.txt --poll-seconds 60 > $RUN/producer.log 2>&1 & echo $! > $RUN/producer.pid

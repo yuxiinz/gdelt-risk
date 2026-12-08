@@ -15,6 +15,10 @@
 - **集群（NYU Dataproc）**：下载 GDELT 历史，用 Spark 评分，把分数历史、alert、PortWatch 流量和实时状态快照发布到 Atlas。
 - **你的电脑**：加载这份快照，接上 GDELT 每 15 分钟的实时流（producer → Kafka → Spark Streaming → Redis / Atlas）；dashboard 读取 Redis 和 Atlas。
 
+![从数据源到 dashboard 的数据流向](docs/diagrams/data_flow.svg)
+
+集群负责到最后一次发布为止的历史，电脑从那里接着算，所以 Atlas 里是一条连续的序列。原始 GDELT 数据不进 Atlas，电脑上也不存副本：完整归档在集群的 HDFS 里，由每天的自动 ingest 保持最新（第 3 步第 4 项）。
+
 | 你想要 | 做法 |
 | --- | --- |
 | 按部署方式跑完整系统 | 第 1 到 6 步 |
@@ -51,7 +55,7 @@ source .env && .venv/bin/python serving/check_mongo.py        # 连接，并在�
 
 一个人做即可，其他人通过 Atlas 共用结果。**如果 Atlas 里已经有数据，跳过这一步**（第 5 步打开 dashboard 就能看到）。
 
-1. 打开 master 节点的终端：用 NYU Google 账号登录 https://dataproc.hpc.nyu.edu/ssh（用户名 `<NetID>_nyu_edu`）。获取代码：
+1. 打开 master 节点的终端：用 NYU Google 账号登录 https://dataproc.hpc.nyu.edu/ssh（用户名 `<NetID>_nyu_edu`）；或者在自己的终端里用登录了 NYU 账号的 gcloud：`gcloud compute ssh nyu-dataproc-m --project=hpc-dataproc-19b8 --zone=us-central1-f`。获取代码：
    ```bash
    git clone https://github.com/yuxiinz/gdelt-risk.git ~/gdelt-risk && cd ~/gdelt-risk
    ```
@@ -59,7 +63,7 @@ source .env && .venv/bin/python serving/check_mongo.py        # 连接，并在�
 2. 把一段时间发布到 Atlas。`START` 至少比 `END` 早 28 天（基线预热），`END` 必须是昨天或更早（UTC）：当天的 GDELT 还不完整。HDFS 里还没有的日期会先下载。
    ```bash
    python3 -m pip install --user pymongo dnspython                 # 只需一次
-   export RISK_MONGO='mongodb+srv://<用户名>:<密码>@<集群地址>/'      # 手动输入，不要存在共用的集群上
+   export RISK_MONGO='mongodb+srv://<用户名>:<密码>@<集群地址>/'      # 手动输入，不要存在共用的集群上（下面第 4 项除外）
    dataproc/run_publish.sh 2026-10-01 2026-12-02                   # 两个月约 16 分钟
    ```
    写入 Atlas 都从 master 节点发出。如果连不上 Atlas，把报告里打印的地址（"this node's address for Atlas Network Access"）加进 Network Access 再跑一次。报告在 `dataproc/publish_report.txt`。
@@ -67,6 +71,11 @@ source .env && .venv/bin/python serving/check_mongo.py        # 连接，并在�
    ```bash
    nohup env SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_ingest.sh 2022-01-01 2026-12-03 > ~/ingest.log 2>&1 &
    nohup env SPARK_EXECUTORS=8 SPARK_EXECUTOR_CORES=4 dataproc/run_backtest.sh 2022-01-01 2026-12-02 > ~/backtest.log 2>&1 &
+   ```
+4. 可选：不登录集群也能启动任务。在 master 上设置一次（一个定时轮询 Atlas 的 cron 任务，见 [dataproc/README.zh.md 第 5 步](dataproc/README.zh.md#第-5-步任务队列不登录集群也能启动任务)）之后，集群每天早上自动把前一天的 GDELT 存进 HDFS；任何人也都能在自己电脑上排队发布、回测、benchmark 或 PortWatch 更新：
+   ```bash
+   source .env && .venv/bin/python dataproc/cluster_tasks.py submit portwatch
+   .venv/bin/python dataproc/cluster_tasks.py list
    ```
 
 ### 第 4 步：你的电脑：启动实时层
@@ -77,7 +86,7 @@ docker compose up -d              # Kafka、Redis 和本机 MongoDB，只监听 
 ./live/run_live.sh atlas
 ```
 
-`atlas` 把 Atlas 里最新的快照载入 Redis，把集群用的配置写到 `live/run/config.yaml`，然后启动 producer、Spark Streaming scorer、archiver 和 watchdog。producer 先从快照结束处补到现在（每天约 96 个批次，几分钟），之后每来一批新的 GDELT 就发布一批。日志在 `live/run/*.log`。
+`atlas` 把 Atlas 里最新的快照载入 Redis，把集群用的配置写到 `live/run/config.yaml`，然后启动 producer、Spark Streaming scorer 和 watchdog。（设 `RISK_ARCHIVE=1` 还会启动 `live/archiver.py`：第二个 Kafka 消费者，在本地存一份每批数据的 Parquet 副本；默认关闭，因为归档在 HDFS 里。）producer 先从快照结束处补到现在（每天约 96 个批次，几分钟），之后每来一批新的 GDELT 就发布一批。日志在 `live/run/*.log`。
 
 **同一个 Atlas 数据库同一时间只能有一个实时层在写。** 两台电脑会各自判断哪些迟到的 GDELT 文件算缺失，互相覆盖分数。想在另一台电脑上试第 4 步，先停掉正在跑的那个（`./live/run_live.sh stop`）。
 
@@ -100,6 +109,7 @@ source .env && docker compose up -d && ./live/run_live.sh resume  # 停止、重
 - `resume` 保留 Redis 里的实时状态，从最后一个评分的批次接着跑，不需要集群。
 - scorer 停了（例如断网后），watchdog 会自动重启实时层。连续快速重启 5 次后放弃，并在 `live/run/watchdog.log` 写下 "giving up"；这时运行上面两条命令。
 - 只有集群重新发布之后（第 3 步），或 Redis 状态没了（`docker compose down -v`），才需要再跑 `./live/run_live.sh atlas`。
+- dashboard 上的 PortWatch 流量只在集群写入时更新。PortWatch 大约每周新增一次数据，用 `dataproc/cluster_tasks.py submit portwatch` 更新（第 3 步第 4 项）。
 
 ### 只跑 dashboard
 

@@ -67,6 +67,23 @@ def _value(v):
     return None if math.isnan(v) else v
 
 
+def publish_traffic(path: str, db) -> int:
+    """PortWatch daily transits and disruption flags, one document per location and day (tiny)."""
+    from pymongo import ReplaceOne
+    frame = pd.read_parquet(path)
+    ops = []
+    for row in frame[["location_id", "date", "n_total", "smooth", "baseline", "disrupted"]].itertuples(index=False):
+        date = pd.Timestamp(row.date).to_pydatetime()
+        doc = {"location_id": row.location_id, "date": date, "n_total": _value(row.n_total),
+               "smooth": _value(row.smooth), "baseline": _value(row.baseline),
+               "disrupted": bool(row.disrupted)}
+        ops.append(ReplaceOne({"_id": f"{row.location_id}|{date:%Y-%m-%d}"}, doc, upsert=True))
+    if ops:
+        db.traffic.bulk_write(ops, ordered=False)
+    db.traffic.create_index([("location_id", 1), ("date", 1)])
+    return len(ops)
+
+
 def day_documents(frame: pd.DataFrame, source: str = "batch") -> Iterator[dict]:
     """Pack 15-minute rows (location_id, loc_variant, signal, time, S_norm, level_pct, n_events,
     mu, sigma) into day documents."""

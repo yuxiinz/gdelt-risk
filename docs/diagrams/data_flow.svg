@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="680" height="610" viewBox="0 0 680 610" role="img" font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+<title>Data flow: from the data sources to the dashboard</title>
+<desc>The Dataproc cluster is run on demand (by hand or from the task queue) to download GDELT and PortWatch history into HDFS, score it and publish the history and a snapshot to MongoDB Atlas. The PC loads the snapshot once, then fetches each new 15-minute GDELT batch, scores it and writes the results to Atlas. The dashboard reads Atlas, and live notifications from the PC's Redis.</desc>
+<defs>
+<marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M2 1L8 5L2 9" fill="none" stroke="#475569" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<style>
+.th{font-size:14px;font-weight:600}
+.ts{font-size:12px;fill:#475569}
+.gray rect{fill:#F1EFE8;stroke:#5F5E5A}
+.gray .th{fill:#444441}
+.gray .ts{fill:#5F5E5A}
+.purple rect{fill:#EEEDFE;stroke:#534AB7}
+.purple .th{fill:#3C3489}
+.teal rect{fill:#E1F5EE;stroke:#0F6E56}
+.teal .th{fill:#085041}
+.lane{fill:none;stroke:#94A3B8;stroke-dasharray:4 4}
+.lane-title{font-size:14px;font-weight:600;fill:#0F172A}
+.arr{stroke:#475569;stroke-width:1.2;fill:none}
+</style>
+</defs>
+<rect width="680" height="610" fill="#FFFFFF"/>
+<g class="gray"><rect x="40" y="30" width="180" height="56" rx="8" stroke-width="0.8"/><text class="th" x="130" y="52" text-anchor="middle">IMF PortWatch</text><text class="ts" x="130" y="72" text-anchor="middle">daily port traffic</text></g>
+<g class="gray"><rect x="260" y="30" width="380" height="56" rx="8" stroke-width="0.8"/><text class="th" x="450" y="52" text-anchor="middle">GDELT 2.0</text><text class="ts" x="450" y="72" text-anchor="middle">a new batch of files every 15 minutes; old files stay online</text></g>
+<line x1="130" y1="86" x2="130" y2="128" class="arr" marker-end="url(#arrow)"/>
+<line x1="290" y1="86" x2="290" y2="128" class="arr" marker-end="url(#arrow)"/>
+<text class="ts" x="298" y="112">history</text>
+<line x1="500" y1="86" x2="500" y2="128" class="arr" marker-end="url(#arrow)"/>
+<text class="ts" x="508" y="112">latest batches</text>
+<rect x="40" y="130" width="280" height="230" rx="12" class="lane"/>
+<text class="lane-title" x="60" y="156">NYU Dataproc cluster · on demand</text>
+<rect x="360" y="130" width="280" height="230" rx="12" class="lane"/>
+<text class="lane-title" x="380" y="156">Your PC · always on</text>
+<g class="purple"><rect x="60" y="176" width="240" height="44" rx="8" stroke-width="0.8"/><text class="th" x="180" y="203" text-anchor="middle">Download into HDFS</text></g>
+<line x1="180" y1="220" x2="180" y2="234" class="arr" marker-end="url(#arrow)"/>
+<g class="purple"><rect x="60" y="236" width="240" height="44" rx="8" stroke-width="0.8"/><text class="th" x="180" y="263" text-anchor="middle">Score the whole history</text></g>
+<line x1="180" y1="280" x2="180" y2="294" class="arr" marker-end="url(#arrow)"/>
+<g class="purple"><rect x="60" y="296" width="240" height="44" rx="8" stroke-width="0.8"/><text class="th" x="180" y="323" text-anchor="middle">Publish to Atlas</text></g>
+<g class="teal"><rect x="380" y="176" width="240" height="44" rx="8" stroke-width="0.8"/><text class="th" x="500" y="203" text-anchor="middle">producer → Kafka</text></g>
+<line x1="500" y1="220" x2="500" y2="234" class="arr" marker-end="url(#arrow)"/>
+<g class="teal"><rect x="380" y="236" width="240" height="44" rx="8" stroke-width="0.8"/><text class="th" x="500" y="263" text-anchor="middle">scorer (state in Redis)</text></g>
+<line x1="500" y1="280" x2="500" y2="294" class="arr" marker-end="url(#arrow)"/>
+<g class="teal"><rect x="380" y="296" width="240" height="44" rx="8" stroke-width="0.8"/><text class="th" x="500" y="323" text-anchor="middle">Write new scores and alerts</text></g>
+<line x1="240" y1="340" x2="240" y2="418" class="arr" marker-end="url(#arrow)"/>
+<text class="ts" x="248" y="394">history + snapshot (once)</text>
+<line x1="440" y1="340" x2="440" y2="418" class="arr" marker-end="url(#arrow)"/>
+<text class="ts" x="448" y="394">every 15 min</text>
+<g class="gray"><rect x="160" y="420" width="360" height="56" rx="8" stroke-width="0.8"/><text class="th" x="340" y="442" text-anchor="middle">MongoDB Atlas</text><text class="ts" x="340" y="462" text-anchor="middle">scores, alerts, snapshot, port traffic</text></g>
+<path d="M520 448 L600 448 L600 344" class="arr" stroke-dasharray="4 3" marker-end="url(#arrow)"/>
+<text class="ts" x="532" y="472">load snapshot at start</text>
+<line x1="340" y1="476" x2="340" y2="518" class="arr" marker-end="url(#arrow)"/>
+<g class="gray"><rect x="160" y="520" width="360" height="56" rx="8" stroke-width="0.8"/><text class="th" x="340" y="542" text-anchor="middle">Dashboard (FastAPI + web page)</text><text class="ts" x="340" y="562" text-anchor="middle">reads Atlas; live notifications from Redis</text></g>
+</svg>
