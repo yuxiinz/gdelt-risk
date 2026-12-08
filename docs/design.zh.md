@@ -141,7 +141,7 @@ v0 → v1 → v2 的演变和原因见 [findings_red_sea.md](findings_red_sea.zh
 - **PortWatch** 在能上网的 master 上拉取：中断标签用于评估，日度流量写进 Atlas 给 dashboard。
 - **课程的 MongoDB 账号用不了**：它的主机名只在课程 JupyterHub 内部能解析，PC 和集群都连不上。
 
-**任务队列：不登录也能启动集群任务（2026-12-07）**：外面连不进 master，但 master 能主动连出去，所以把任务排在 Atlas 里，由集群自己来取（`common/tasks.py`）。
+**任务队列：不登录也能启动集群任务（2026-12-07；2026-12-08 在集群上实测通过）**：外面连不进 master，但 master 能主动连出去，所以把任务排在 Atlas 里，由集群自己来取（`common/tasks.py`）。
 - **每天自动 ingest**：每天 UTC 01:00 之后，runner 自己排一个最近 7 天的 `ingest`（id 为 `daily-ingest-<日期>`，所以每天只排一次）；只下载 HDFS 里还没有的日期。完整的原始归档因此只在 HDFS，电脑上不存。
 - master 上的 cron 任务（`dataproc/task_runner.py`，每 5 分钟一次，用 `flock` 保证只有一个在跑）用一次原子的 `find_one_and_update` 领取 `cluster_tasks` 里最早的待办任务，运行对应的 `dataproc/` 脚本：`check`、`portwatch`（只更新 PortWatch 流量，`dataproc/refresh_portwatch.py`）、`ingest`、`publish`、`backtest`、`benchmark`。
 - **固定菜单，不是远程执行命令**：任务类型决定运行哪个脚本；日期和设置必须符合固定格式，排队时检查一次、在集群上再检查一次；不经过 shell。能写 Atlas 的人只能启动这几种任务，别的都不行。

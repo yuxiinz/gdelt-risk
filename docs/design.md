@@ -141,7 +141,7 @@ Instead, the speed layer runs on a PC (or a small cloud VM). It only needs to be
 - **PortWatch** is fetched on the master, which has internet access. Its disruption labels feed the evaluation; its daily traffic goes to Atlas for the dashboard.
 - **The course MongoDB account cannot be used**: its host only resolves inside the course JupyterHub, so neither the PC nor the cluster can reach it.
 
-**Task queue: cluster jobs without logging in (2026-12-07).** Nothing can connect in to the master, but the master can connect out, so jobs are queued in Atlas and pulled by the cluster (`common/tasks.py`).
+**Task queue: cluster jobs without logging in (2026-12-07; tested on the cluster 2026-12-08).** Nothing can connect in to the master, but the master can connect out, so jobs are queued in Atlas and pulled by the cluster (`common/tasks.py`).
 - **Daily ingest**: each day after 01:00 UTC the runner queues itself an `ingest` of the last 7 days (id `daily-ingest-<day>`, so once per day); only days missing from HDFS are downloaded. HDFS therefore keeps the full raw archive and the PC keeps none.
 - A cron job on the master (`dataproc/task_runner.py`, every 5 minutes under `flock`) claims the oldest pending task in `cluster_tasks` with one atomic `find_one_and_update` and runs the matching `dataproc/` script: `check`, `portwatch` (PortWatch traffic only, `dataproc/refresh_portwatch.py`), `ingest`, `publish`, `backtest`, `benchmark`.
 - **A fixed menu, not remote execution**: the type picks a script, dates and settings must match fixed patterns, they are checked when queued and again on the cluster, and no shell is involved. Anyone who can write to Atlas can start these jobs and nothing else.

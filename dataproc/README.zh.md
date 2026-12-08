@@ -161,6 +161,8 @@ systemctl is-active cron          # 应输出 active
 - 如果 `list` 显示 runner 超过 15 分钟没有轮询，要么 cron 停了，要么主节点的出口地址变了、被 Atlas 拒绝。看 `runner.log` 就知道是哪种；地址变了就把新地址（`curl -s https://api.ipify.org`）加进 Atlas 的 Network Access。
 - dashboard 的接口 `/api/tasks` 可以只读查看队列。排队任务只能用 `cluster_tasks.py`，因为 dashboard 没有登录验证。
 
+**2026-12-08 结果：通过。** 在笔记本上排队、在 master 上运行：先手动运行 runner 跑完 `check`（3 分钟）和 `portwatch`（1 分钟）；装好 cron 后，runner 自己排并跑完了 `daily-ingest-2026-12-07`（3 分钟），把截至 2026-12-07 缺的日期存进了 HDFS。
+
 ## 容量
 
 每天约 30 MB（events 14 MB + mentions 16 MB），每年约 11 GB。2019 年至今约 87 GB，按 3 副本约 260 GB，在 500 GB 空间配额内；每个"流 × 日期"一个文件，8 年约 2.3 万个文件，在 30 万个的上限内。

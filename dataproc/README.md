@@ -163,6 +163,8 @@ Then, from any machine (after `source .env`):
 - If `list` says the runner has not polled for over 15 minutes, cron stopped or Atlas refuses the master's outbound address because it changed. `runner.log` says which; add the new address (`curl -s https://api.ipify.org`) to Atlas Network Access.
 - The dashboard API shows the queue read-only at `/api/tasks`. Queuing goes only through `cluster_tasks.py`, since the dashboard has no login.
 
+**Result on 2026-12-08: passed.** Queued from a laptop, run on the master: `check` (3 minutes) and `portwatch` (1 minute) by a manual runner, then, once cron was installed, the runner queued and ran `daily-ingest-2026-12-07` by itself (3 minutes), adding the missing days up to 2026-12-07 to HDFS.
+
 ## Capacity
 
 - About 30 MB per day (events 14 MB + mentions 16 MB), or about 11 GB per year.
