@@ -83,7 +83,7 @@ One person does this; everyone then shares the result through Atlas. **If a snap
 
 ### Step 4. Choose a run mode
 
-On a first run, use Init to prepare data, then Run to start the services. Run can also do both. Open the [dashboard](http://localhost:8000) to see the latest scored batch. Use Stop before switching modes. Delete removes the Compose project's containers and networks. Both Stop and Delete preserve the data volumes.
+Choose a mode and use Run. The first run prepares the data automatically. Open the [dashboard](http://localhost:8000) to see the latest scored batch. Use Stop before switching modes. Delete removes the Compose project's containers and networks. Both Stop and Delete preserve the data volumes.
 
 The default commands use each mode's environment file. If your current shell still has overrides from a previous run, clear them first.
 
@@ -94,13 +94,7 @@ unset RISK_RUN RISK_DATA RISK_CONFIG RISK_REDIS_PREFIX RISK_TOPIC_PREFIX \
 
 #### 1. Local Live
 
-Follow the live 15-minute GDELT feed and write scores to local MongoDB. On the first start, `init-local` downloads the history and PortWatch data and computes the initial scores. The history period comes from `live/config_live.yaml`. For a custom period, use at least 28 days to warm up the baseline and end before today in UTC.
-
-**Init**
-
-```bash
-docker compose --env-file compose/live.env run --rm --build init-local
-```
+Follow the live 15-minute GDELT feed and write scores to local MongoDB. The first run downloads the history and PortWatch data and computes the initial scores. The history period comes from `live/config_live.yaml`. For a custom period, use at least 28 days to warm up the baseline and end before today in UTC.
 
 **Run**
 
@@ -124,12 +118,6 @@ docker compose --env-file compose/live.env down
 
 Replay the Red Sea case study and write scores to local MongoDB. The first start downloads the baseline and replay data. The default run scores history through 2023-12-10 and then replays through 2024-01-15 at 0.5 seconds per batch. The documented Bab el-Mandeb alert occurs at 2023-12-15 18:45 UTC. The dashboard stays available after the replay ends.
 
-**Init**
-
-```bash
-docker compose --env-file compose/red-sea.env run --rm --build init-local
-```
-
 **Run**
 
 ```bash
@@ -150,13 +138,7 @@ docker compose --env-file compose/red-sea.env down
 
 #### 3. Remote
 
-Use the `.env` from Step 2 to connect to an Atlas database with a published snapshot. `init-local` loads the snapshot into local Redis. The producer catches up from the snapshot's end, then follows the live GDELT feed. The scorer writes new scores to Atlas. The default database is `gdelt_risk`. If Dataproc published to another database, set the same `RISK_MONGO_DB` in `.env`.
-
-**Init**
-
-```bash
-docker compose --env-file .env --env-file compose/atlas.env run --rm --build init-local
-```
+Use the `.env` from Step 2 to connect to an Atlas database with a published snapshot. The first run loads the snapshot into local Redis. The producer catches up from the snapshot's end, then follows the live GDELT feed. The scorer writes new scores to Atlas. The default database is `gdelt_risk`. If Dataproc published to another database, set the same `RISK_MONGO_DB` in `.env`.
 
 **Run**
 

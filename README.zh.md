@@ -83,7 +83,7 @@ chmod 600 .env
 
 ### 第 4 步：选择一种运行方式
 
-首次可以用 Init 准备数据，再用 Run 启动服务，或直接用 Run 完成初始化和启动。启动后打开 [Dashboard](http://localhost:8000) 查看最新评分批次。切换模式前先执行 Stop。Delete 会删除当前 Compose 项目的容器和网络。Stop 和 Delete 都保留数据卷。
+选择一种模式并执行 Run。首次运行会自动准备数据。启动后打开 [Dashboard](http://localhost:8000) 查看最新评分批次。切换模式前先执行 Stop。Delete 会删除当前 Compose 项目的容器和网络。Stop 和 Delete 都保留数据卷。
 
 默认命令使用各模式的环境文件。若当前终端曾导出过自定义配置，先清理旧值。
 
@@ -94,13 +94,7 @@ unset RISK_RUN RISK_DATA RISK_CONFIG RISK_REDIS_PREFIX RISK_TOPIC_PREFIX \
 
 #### 1. 本机 Live
 
-跟踪 GDELT 的 15 分钟实时数据，分数写入本机 MongoDB。首次启动时，`init-local` 下载 GDELT 和 PortWatch 数据并计算历史分数，历史区间由 `live/config_live.yaml` 指定。若调整历史区间，为预热评分基线，至少覆盖 28 天，结束日期早于当前 UTC 日期。
-
-**Init**
-
-```bash
-docker compose --env-file compose/live.env run --rm --build init-local
-```
+跟踪 GDELT 的 15 分钟实时数据，分数写入本机 MongoDB。首次运行会下载 GDELT 和 PortWatch 数据并计算历史分数，历史区间由 `live/config_live.yaml` 指定。若调整历史区间，为预热评分基线，至少覆盖 28 天，结束日期早于当前 UTC 日期。
 
 **Run**
 
@@ -124,12 +118,6 @@ docker compose --env-file compose/live.env down
 
 回放红海案例，分数写入本机 MongoDB。首次启动会下载预热期和回放期的数据，耗时取决于网络速度。默认先计算截至 2023-12-10 的历史分数，再以每批 0.5 秒回放至 2024-01-15。曼德海峡告警预计在回放到 2023-12-15 18:45 UTC 时出现。回放完毕后仍可在 Dashboard 查看结果。
 
-**Init**
-
-```bash
-docker compose --env-file compose/red-sea.env run --rm --build init-local
-```
-
 **Run**
 
 ```bash
@@ -150,13 +138,7 @@ docker compose --env-file compose/red-sea.env down
 
 #### 3. Remote
 
-按第 2 步配置好根目录 `.env`，连接已发布快照的 Atlas 库。`init-local` 把快照载入本机 Redis，producer 从快照结束处补跑，再跟踪实时 GDELT。scorer 把新分数写回 Atlas。默认库名是 `gdelt_risk`，若 Dataproc 发布到了其他库，在 `.env` 里设置对应的 `RISK_MONGO_DB`。
-
-**Init**
-
-```bash
-docker compose --env-file .env --env-file compose/atlas.env run --rm --build init-local
-```
+按第 2 步配置好根目录 `.env`，连接已发布快照的 Atlas 库。首次运行会把快照载入本机 Redis，producer 从快照结束处补跑，再跟踪实时 GDELT。scorer 把新分数写回 Atlas。默认库名是 `gdelt_risk`，若 Dataproc 发布到了其他库，在 `.env` 里设置对应的 `RISK_MONGO_DB`。
 
 **Run**
 

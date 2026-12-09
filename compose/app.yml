@@ -1,0 +1,8 @@
+# Application presets access backend services over the Compose network.
+services:
+  kafka:
+    ports: !reset []
+  redis:
+    ports: !reset []
+  mongo:
+    ports: !reset []
