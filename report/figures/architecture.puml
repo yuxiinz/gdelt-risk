@@ -1,0 +1,30 @@
+@startuml architecture
+!include ../../docs/diagrams/_theme.puml
+skinparam dpi 108
+skinparam defaultFontSize 16
+skinparam ArrowFontSize 14
+skinparam nodesep 30
+skinparam ranksep 32
+
+cloud "**IMF PortWatch**\nDaily vessel traffic" as traffic #F8FAFC
+cloud "**GDELT**\nNews events and mentions" as news #F8FAFC
+component "**NYU Dataproc**\nSpark batch jobs and HDFS archive" as batch #EFF6FF
+database "**MongoDB Atlas**\nScores, alerts, evidence and traffic" as history #F0FDFA
+
+package "**Docker Compose on a PC or VM**" as host #FFFBEB {
+  component "**Live scoring**\nProducer → Kafka → Spark scorer" as live #FEF3C7
+  database "**Redis**\nRolling state and current ranking" as redis #F0FDFA
+  component "**Analyst dashboard**\nFastAPI and React" as dashboard #F5F3FF
+  live --> redis : update
+  redis --> dashboard : ranking and new alerts
+}
+
+traffic -[hidden]right-> news
+traffic --> batch : daily counts
+news --> batch : archived news
+news --> host : new 15-minute batches
+batch --> history : publish history and snapshot
+live --> history : append scores and alerts
+history ..> redis : restore snapshot at startup
+history --> dashboard : history and evidence
+@enduml
